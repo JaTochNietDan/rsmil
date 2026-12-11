@@ -21,11 +21,12 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 
 | Area | Current support |
 | --- | --- |
-| Structure and scheduling | Sequential `body` and `seq`, parallel `par`, and nested containers. Concurrent visuals use separate windows. |
+| Structure and scheduling | Sequential `body` and `seq`, parallel `par`, and nested containers. Concurrent visuals use separate windows. A single full-canvas layout region is supported. |
 | Timing and synchronization | `begin`, `end`, `dur`, clock offsets, and `wallclock(...)` with local time, UTC, or a numeric offset. Put absolute starts inside a `par`. Integer and indefinite `repeatCount` require an explicit positive duration. |
 | Media and clipping | `video`, `audio`, and `img` with relative or absolute sources. Supports `clipBegin` and `clipEnd` in normal play time. Late joins and clipping depend on seekable media. |
+| Daily signage schedules | An `excl` can contain ordered `priorityClass` elements with one looping sequence each. Same-day local `wallclock(R/…/P1D)` windows take priority over a final unscheduled loop. The selected sequence starts on entry. Proof-of-play metadata is ignored. |
 | Content control | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
-| Outside current coverage | Layout regions, transitions, animation, smilText, linking, state, conditional selection, exclusive containers, event and syncbase timing, and fractional repeats. |
+| Outside current coverage | Multi-region layouts, transitions, animation, smilText, linking, state, conditional selection, general exclusive-container arbitration, event and syncbase timing, and fractional repeats. |
 
 To check whether a playlist uses the supported syntax before putting it on a screen, run `mise exec -- cargo run --locked -- --check path/to/playlist.smil`.
 

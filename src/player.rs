@@ -47,6 +47,7 @@ enum State<'a> {
         cursor: Tick,
         child: Option<Box<Active<'a>>>,
     },
+    Priority(crate::priority::Running<'a>),
     Par(Vec<Active<'a>>),
     Done(Tick),
 }
@@ -142,6 +143,7 @@ impl<'a> Active<'a> {
                     cursor: self.start,
                     child: None,
                 },
+                Kind::Priority(_) => State::Priority(Default::default()),
                 Kind::Par(items) => State::Par(
                     items
                         .iter()
@@ -194,6 +196,12 @@ impl<'a> Active<'a> {
                     }
                 }
                 *cursor
+            }
+            State::Priority(running) => {
+                let Kind::Priority(schedule) = &self.item.kind else {
+                    unreachable!()
+                };
+                return running.step(schedule, now, self.limit, decoder);
             }
             State::Par(children) => {
                 let mut wake: Option<Tick> = None;

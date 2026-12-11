@@ -5,6 +5,7 @@ mod gui;
 mod media;
 mod player;
 mod playlist;
+mod priority;
 mod source;
 mod timing;
 

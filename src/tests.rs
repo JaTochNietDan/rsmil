@@ -227,3 +227,44 @@ fn end_truncates_a_repeated_interval() {
     assert_eq!(decoder.starts.borrow()[0].1, 1000);
     assert_eq!(active.step(12_000, &decoder).unwrap(), Step::Done(12_000));
 }
+
+#[test]
+fn daily_priority_windows_interrupt_and_release_the_fallback() {
+    use chrono::{Local, TimeZone};
+    let epoch = Local
+        .with_ymd_and_hms(2026, 12, 10, 14, 42, 59)
+        .single()
+        .unwrap()
+        .to_utc();
+    let xml = r#"<smil><head><meta name="title" content="Test"/><meta http-equiv="Refresh" content="60" timeOut="5000"/></head>
+      <body><par dur="indefinite"><excl>
+      <priorityClass higher="stop" lower="defer" peers="stop">
+      <seq begin="wallclock(R/2026-01-01T14:43:00/P1D)" end="wallclock(R/2026-01-01T14:44:00/P1D)" repeatCount="indefinite"><video src="menu"/></seq></priorityClass>
+      <priorityClass><seq repeatCount="indefinite"><video src="ad"/></seq></priorityClass>
+      </excl></par></body></smil>"#;
+    let base = Url::parse("https://example.org/show").unwrap();
+    let item = playlist::parse(xml, &base, epoch).unwrap();
+    assert_eq!(item.refresh_seconds, Some(60));
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    for (t, next, name) in [
+        (0, 1000, "ad"),
+        (1000, 61000, "menu"),
+        (61000, 86401000, "ad"),
+        (86401000, 86461000, "menu"),
+    ] {
+        assert_eq!(active.step(t, &decoder).unwrap(), Step::Wake(next));
+        assert_eq!(
+            decoder.starts.borrow().last().unwrap().0,
+            base.join(name).unwrap().as_str()
+        );
+    }
+    decoder.eof.set(true);
+    assert_eq!(
+        active.step(86409000, &decoder).unwrap(),
+        Step::Wake(86409000)
+    );
+    decoder.eof.set(false);
+    active.step(86409000, &decoder).unwrap();
+    assert_eq!(decoder.starts.borrow().len(), 5);
+}
