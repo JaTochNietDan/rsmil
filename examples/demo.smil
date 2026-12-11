@@ -1,7 +1,0 @@
-<smil xmlns="http://www.w3.org/ns/SMIL">
-  <body>
-    <img src="card.png" dur="1s"/>
-    <video src="pattern.webm"/>
-    <video src="pattern.webm" begin="250ms" clipBegin="1s" dur="1500ms"/>
-  </body>
-</smil>

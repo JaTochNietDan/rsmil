@@ -1,5 +1,4 @@
 [tools]
-caddy = "2.11.9"
 rust = "1.100.1"
 python = "3.13.15"
 "conda:gst-plugins-bad" = { version = "1.28.9", os = ["macos"] }
@@ -14,7 +13,3 @@ DYLD_FALLBACK_LIBRARY_PATH = { value = "{{ tools['conda:gst-plugins-good'].path 
 [tasks.bundle-macos]
 description = "Assemble a relocatable macOS player for this CPU architecture"
 run = "python packaging/macos.py"
-
-[tasks.serve-cafeteria]
-description = "Serve the cafeteria playlist and media over loopback HTTP"
-run = "caddy file-server --listen 127.0.0.1:8787 --root examples/cafeteria --access-log"

@@ -188,31 +188,31 @@ fn redirected_network_playlist_resolves_relative_media_at_destination() {
 }
 
 #[test]
-fn cafeteria_joins_current_iteration_and_changes_on_clock_boundaries() {
-    let base = Url::parse("http://127.0.0.1/cafeteria.smil").unwrap();
-    let midnight = "2026-12-10T00:00:00Z"
-        .parse::<chrono::DateTime<Utc>>()
-        .unwrap();
-    let item = playlist::parse(
-        include_str!("../examples/cafeteria/cafeteria.smil"),
-        &base,
-        midnight,
+fn repeated_schedule_joins_current_iteration_and_changes_on_clock_boundaries() {
+    let item = parse(
+        r#"<par><seq begin="wallclock(2025-03-01T13:00:00Z)" dur="3min" repeatCount="indefinite">
+            <seq dur="15s" repeatCount="4">
+                <video src="a" dur="8s"/><video src="b" dur="7s"/>
+            </seq>
+            <img src="c" dur="1min"/>
+            <video src="d" dur="7.5s" repeatCount="8"/>
+        </seq></par>"#,
     )
     .unwrap();
     let mut active = Active::new(&item, 0, Tick::MAX);
     let decoder = Fake::default();
     for (now, wake, file, offset) in [
-        (54_000, 60_000, "pizza.webm", 1_000),
-        (60_000, 120_000, "winter-lunch.png", 0),
-        (120_000, 127_500, "snow-menu.webm", 0),
-        (179_000, 180_000, "snow-menu.webm", 6_500),
-        (180_000, 188_000, "coffee.webm", 0),
-        (86_400_000, 86_408_000, "coffee.webm", 0),
+        (54_000, 60_000, "b", 1_000),
+        (60_000, 120_000, "c", 0),
+        (120_000, 127_500, "d", 0),
+        (179_000, 180_000, "d", 6_500),
+        (180_000, 188_000, "a", 0),
+        (86_400_000, 86_408_000, "a", 0),
     ] {
         assert_eq!(active.step(now, &decoder).unwrap(), Step::Wake(wake));
         assert_eq!(
             decoder.starts.borrow().last(),
-            Some(&(format!("http://127.0.0.1/assets/{file}"), offset))
+            Some(&(format!("file:///demo/{file}"), offset))
         );
     }
 }

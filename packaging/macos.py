@@ -116,7 +116,6 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec "$root/RSMIL Player.app/Contents/MacOS/rsmil" "$@"
 ''')
 cli.chmod(0o755)
-shutil.copytree("examples", distribution / "examples")
 for dest in sorted(sources):
     inventory.append({"file": str(dest.relative_to(distribution)),
                       "sha256": hashlib.sha256(dest.read_bytes()).hexdigest()})
