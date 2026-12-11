@@ -1,0 +1,27 @@
+[package]
+name = "rsmil"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+dirs = "7"
+http = "1"
+http-cache-semantics = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = "0.15"
+ureq = "2.12"
+gstreamer = { version = "0.25", features = ["v1_26"] }
+gstreamer-app = { version = "0.25", features = ["v1_26"] }
+chrono = "0.4"
+ctrlc = "3"
+roxmltree = "0.21"
+url = "2"
+
+[profile.release]
+lto = "thin"
+strip = true

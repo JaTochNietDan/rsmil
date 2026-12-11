@@ -1,0 +1,9 @@
+<smil xmlns="http://www.w3.org/ns/SMIL">
+  <body>
+    <par>
+      <!-- Local time on the day the presentation starts. -->
+      <video src="pattern.webm" begin="wallclock(09:00)" dur="3s"/>
+      <video src="pattern.webm" begin="wallclock(17:00)" dur="3s"/>
+    </par>
+  </body>
+</smil>

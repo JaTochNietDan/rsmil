@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<smil xmlns="http://www.w3.org/ns/SMIL">
+  <head>
+    <meta http-equiv="Refresh" content="60"/>
+  </head>
+  <body>
+    <par>
+      <!-- A fixed wall-clock origin keeps every screen in the same phase. -->
+      <seq begin="wallclock(2000-01-01T00:00:00Z)" dur="3min" repeatCount="indefinite">
+        <!-- First minute: two spots, four times through. -->
+        <seq dur="15s" repeatCount="4">
+          <video src="assets/coffee.webm" dur="8s"/>
+          <video src="assets/pizza.webm" dur="7s"/>
+        </seq>
+        <img src="assets/winter-lunch.png" dur="1min"/>
+        <video src="assets/snow-menu.webm" dur="7.5s" repeatCount="8"/>
+      </seq>
+    </par>
+  </body>
+</smil>
