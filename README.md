@@ -31,7 +31,7 @@ To check whether a playlist uses the supported syntax before putting it on a scr
 
 ## Network playback
 
-- **Cache and offline playback.** Eligible images, audio, and video download on first use. Fresh files are reused. Cached playlists and assets can play offline when their HTTP cache policies permit. The disk cache targets 1 GiB. Media over 256 MiB or of unknown length streams directly. Select **Stream media without caching** to bypass media caching.
+- **Cache and offline playback.** Eligible images, audio, and video download on first use. Fresh files are reused. Cached playlists and assets can play offline when their HTTP cache policies permit. Set **Disk cache target** (default 1024 MiB) and **Cache folder** before playback, or pass `--cache-size-mib 4096 --cache-dir /path/to/cache`. For a persistent folder choice, set `RSMIL_CACHE_DIR`. These are device settings. RSMIL trims older cached files first and keeps files in use, so disk usage can temporarily exceed the target. New media larger than the target or 256 MiB, and media of unknown length, stream directly. Select **Stream media without caching** to bypass media caching.
 - **Playlist refresh.** Add `<meta http-equiv="Refresh" content="60"/>` to the playlist head to check every 60 seconds. Unchanged content keeps playing. A valid changed playlist takes effect at the current wall-clock position. Override the interval in the GUI or with `--refresh-seconds N` (`0` disables polling). SMIL defines the metadata element. Periodic polling follows a digital signage convention. [W3C metainformation](https://www.w3.org/TR/SMIL3/smil-metadata.html) · [signageOS playlist updates](https://docs.signageos.io/smil/guides/content-management/updating-content/)
 
 ## Deployment

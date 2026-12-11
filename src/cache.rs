@@ -15,12 +15,13 @@ use tempfile::{Builder, NamedTempFile};
 use url::Url;
 
 const MEDIA_LIMIT: u64 = 256 << 20;
-const BUDGET: u64 = 1024 << 20;
+pub const DEFAULT_CACHE_MIB: u32 = 1024;
 pub const XML_LIMIT: u64 = 8 << 20;
 
 #[derive(Clone)]
 pub struct Cache {
     root: PathBuf,
+    budget: u64,
     agent: ureq::Agent,
 }
 
@@ -70,16 +71,18 @@ impl Asset {
 }
 
 impl Cache {
-    pub fn open() -> Result<Self> {
-        let root = std::env::var_os("RSMIL_CACHE_DIR")
-            .map(|p| PathBuf::from(p).join("http-v1"))
+    pub fn open(directory: Option<PathBuf>, size_mib: u32) -> Result<Self> {
+        let root = directory
+            .or_else(|| std::env::var_os("RSMIL_CACHE_DIR").map(PathBuf::from))
+            .map(|p| p.join("http-v1"))
             .or_else(|| dirs::cache_dir().map(|d| d.join("rsmil").join("http-v1")))
             .context("no application cache directory")?;
-        Self::at(root)
+        Self::at(root, size_mib)
     }
-    pub fn at(root: PathBuf) -> Result<Self> {
+    pub fn at(root: PathBuf, size_mib: u32) -> Result<Self> {
         let cache = Self {
             root: std::path::absolute(root)?,
+            budget: u64::from(size_mib) << 20,
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(4))
@@ -287,7 +290,7 @@ impl Cache {
             if kind == Resource::Media
                 && (!cacheable
                     || !finite_media(&current, &response)
-                    || length.is_none_or(|n| n > MEDIA_LIMIT))
+                    || length.is_none_or(|n| n > MEDIA_LIMIT.min(self.budget)))
             {
                 let _ = fs::remove_file(&index);
                 return Ok(Asset {
@@ -397,12 +400,12 @@ impl Cache {
                 total += m.len();
             }
         }
-        if total <= BUDGET {
+        if total <= self.budget {
             return;
         }
         bodies.sort_unstable();
         for (_, name, size) in bodies {
-            if total <= BUDGET {
+            if total <= self.budget {
                 break;
             }
             if let Some(shard) = name.get(..2)
@@ -524,7 +527,7 @@ mod tests {
     #[test]
     fn fresh_disk_hits_then_conditional_refresh_and_offline_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::at(dir.path().into()).unwrap();
+        let cache = Cache::at(dir.path().into(), DEFAULT_CACHE_MIB).unwrap();
         let (url,server)=serve(vec![ok("max-age=3600","video"),"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=0\r\nConnection: close\r\n\r\n".into()]);
         let first = cache
             .fetch(&url, Resource::Media, false)
@@ -550,7 +553,7 @@ mod tests {
         );
         let requests = server.join().unwrap();
         assert!(requests[1].contains("if-none-match: \"v1\""));
-        let reopened = Cache::at(dir.path().into()).unwrap();
+        let reopened = Cache::at(dir.path().into(), DEFAULT_CACHE_MIB).unwrap();
         assert_eq!(
             reopened
                 .fetch(&url, Resource::Media, false)
@@ -564,7 +567,7 @@ mod tests {
     #[test]
     fn invalid_playlist_update_preserves_offline_copy() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::at(dir.path().into()).unwrap();
+        let cache = Cache::at(dir.path().into(), DEFAULT_CACHE_MIB).unwrap();
         let xml = "<smil><body><img src='menu.png' dur='5s'/></body></smil>";
         let (url, server) = serve(vec![ok("max-age=0", xml), ok("max-age=0", "broken XML")]);
         assert_eq!(
@@ -592,7 +595,7 @@ mod tests {
     #[test]
     fn honors_no_store_and_mandatory_validation() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::at(dir.path().into()).unwrap();
+        let cache = Cache::at(dir.path().into(), DEFAULT_CACHE_MIB).unwrap();
         let (url, server) = serve(vec![ok("no-store", "video"), ok("no-cache", "video")]);
         assert!(matches!(
             cache.fetch(&url, Resource::Media, false).unwrap().body,

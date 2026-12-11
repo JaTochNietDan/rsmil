@@ -3,7 +3,7 @@ use eframe::egui::{self, Color32, RichText};
 use std::{
     ffi::OsString,
     io::{BufRead, BufReader},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -22,7 +22,10 @@ pub fn open() -> Result<()> {
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::<Window>::default())
+            Ok(Box::new(Window {
+                cache_size: crate::cache::DEFAULT_CACHE_MIB,
+                ..Default::default()
+            }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("opening playlist window: {e}"))
@@ -40,8 +43,18 @@ struct Session {
 }
 
 impl Session {
-    fn start(source: OsString, refresh: Option<u32>, stream: bool) -> Result<Self> {
+    fn start(
+        source: OsString,
+        refresh: Option<u32>,
+        stream: bool,
+        cache_size: u32,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
+        command.arg("--cache-size-mib").arg(cache_size.to_string());
+        if let Some(dir) = cache_dir {
+            command.arg("--cache-dir").arg(dir);
+        }
         if let Some(seconds) = refresh {
             command.arg("--refresh-seconds").arg(seconds.to_string());
         }
@@ -102,6 +115,8 @@ struct Window {
     refresh: Refresh,
     seconds: u32,
     stream: bool,
+    cache_size: u32,
+    cache_dir: Option<PathBuf>,
     network: bool,
     file: Option<PathBuf>,
     url: String,
@@ -129,6 +144,8 @@ impl Window {
                 Refresh::Off => Some(0),
             },
             self.stream,
+            self.cache_size,
+            self.cache_dir.as_deref(),
         )?);
         self.status = "Opening playlist…".into();
         Ok(())
@@ -253,6 +270,33 @@ impl eframe::App for Window {
                                         .suffix(" s"),
                                 );
                             }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Disk cache target");
+                            ui.add(
+                                egui::DragValue::new(&mut self.cache_size)
+                                    .range(1..=u32::MAX)
+                                    .suffix(" MiB"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Cache folder…").clicked()
+                                && let Some(path) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.cache_dir = Some(path);
+                            }
+                            if self.cache_dir.is_some() && ui.button("Reset").clicked() {
+                                self.cache_dir = None;
+                            }
+                            let folder = self
+                                .cache_dir
+                                .clone()
+                                .or_else(|| std::env::var_os("RSMIL_CACHE_DIR").map(PathBuf::from));
+                            let label = folder
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "System cache folder".into());
+                            ui.add(egui::Label::new(&label).truncate())
+                                .on_hover_text(label);
                         });
                         ui.checkbox(&mut self.stream, "Stream media without caching");
                     });

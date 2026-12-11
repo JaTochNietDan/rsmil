@@ -166,7 +166,7 @@ fn redirected_network_playlist_resolves_relative_media_at_destination() {
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    let cache = cache::Cache::at(dir.path().into()).unwrap();
+    let cache = cache::Cache::at(dir.path().into(), cache::DEFAULT_CACHE_MIB).unwrap();
     let (xml, base) = source::load(OsStr::new(&format!("{origin}/start")), &cache, false).unwrap();
     worker.join().unwrap();
     let parsed = playlist::parse(&xml, &base, epoch()).unwrap();

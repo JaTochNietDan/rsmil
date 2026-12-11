@@ -23,7 +23,7 @@ use std::{
 #[cfg(test)]
 use url::Url;
 
-const USAGE: &str = "Usage: rsmil [--check | --headless] [--refresh-seconds N] [--stream-media] [PLAYLIST.smil | URL]\n  With no arguments, open the playlist window.\n  --check      Validate the SMIL profile without opening media\n  --headless   Decode with synchronized headless sinks\n  --refresh-seconds N   Recheck the playlist periodically (0 disables)\n  --stream-media        Bypass media caching and prefetch";
+const USAGE: &str = "Usage: rsmil [--check | --headless] [--refresh-seconds N] [--stream-media] [--cache-size-mib N] [--cache-dir PATH] [PLAYLIST.smil | URL]\n  With no arguments, open the playlist window.\n  --check      Validate the SMIL profile without opening media\n  --headless   Decode with synchronized headless sinks\n  --refresh-seconds N   Recheck the playlist periodically (0 disables)\n  --stream-media        Bypass media caching and prefetch\n  --cache-size-mib N    Target disk cache size in MiB (default 1024)\n  --cache-dir PATH      Use this cache directory (overrides RSMIL_CACHE_DIR)";
 
 fn main() -> Result<()> {
     if std::env::args_os().len() == 1 {
@@ -45,6 +45,8 @@ fn run() -> Result<()> {
     let mut path = None;
     let mut options = true;
     let mut refresh_override = None;
+    let mut cache_size = cache::DEFAULT_CACHE_MIB;
+    let mut cache_dir = None;
     let mut stream = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -61,6 +63,20 @@ fn run() -> Result<()> {
                         .context("--refresh-seconds requires a nonnegative integer")?,
                 )
             }
+            Some("--cache-size-mib") => {
+                cache_size = args
+                    .next()
+                    .and_then(|v| v.to_str()?.parse::<std::num::NonZeroU32>().ok())
+                    .context("--cache-size-mib requires a positive integer")?
+                    .get();
+            }
+            Some("--cache-dir") => {
+                cache_dir = Some(PathBuf::from(
+                    args.next()
+                        .filter(|p| !p.is_empty())
+                        .context("--cache-dir requires a path")?,
+                ));
+            }
             Some("--check") => check = true,
             Some("--headless") => headless = true,
             Some("--") => options = false,
@@ -70,7 +86,7 @@ fn run() -> Result<()> {
     }
     ensure!(!(check && headless), "{USAGE}");
     let path = path.context(USAGE)?;
-    let cache = cache::Cache::open()?;
+    let cache = cache::Cache::open(cache_dir, cache_size)?;
     let mut document = source::load(path.as_os_str(), &cache, false)?;
     if check {
         playlist::parse(&document.0, &document.1, Utc::now())?;
