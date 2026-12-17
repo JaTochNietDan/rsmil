@@ -11,6 +11,9 @@ pub(super) struct Hit {
     pub bounds: Rect,
     pub visible: Rect,
     pub captures: bool,
+    pub audio: bool,
+    pub region: usize,
+    pub activation: crate::timing::Tick,
 }
 
 impl Default for Hit {
@@ -22,7 +25,28 @@ impl Default for Hit {
             bounds: Rect::NOTHING,
             visible: Rect::NOTHING,
             captures: false,
+            audio: false,
+            region: 0,
+            activation: 0,
         }
+    }
+}
+
+impl Hit {
+    pub fn link(area: &crate::area::Area, visual: crate::transition::Visual, audio: bool) -> Self {
+        Self {
+            node: (!area.nohref).then_some(area.node),
+            key: area.key,
+            tab: area.tab,
+            audio,
+            region: visual.region.index,
+            activation: area.activation(visual),
+            ..Self::default()
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.audio || self.visible.is_positive()
     }
 }
 
@@ -126,11 +150,22 @@ impl Router {
             Event::Text(text) if text.chars().count() == 1 => {
                 let key = text.chars().next().unwrap();
                 self.emit(Input::Key(key));
-                if let Some(id) = hits
-                    .iter()
+                // Hits are in paint order. Unassigned media outrank named
+                // regions. Within one region prefer the earliest active link,
+                // breaking simultaneous activations in document order.
+                let matching = || {
+                    hits.iter()
+                        .filter(|h| h.key == Some(key) && h.available() && h.node.is_some())
+                };
+                if let Some(front) = matching()
                     .rev()
-                    .find(|h| h.key == Some(key) && h.visible.is_positive())
-                    .and_then(|h| h.node)
+                    .find(|h| h.region == 0)
+                    .or_else(|| matching().next_back())
+                    && let Some(id) = matching()
+                        .filter(|h| h.region == front.region)
+                        .filter_map(|h| h.node.map(|id| (h.activation, id)))
+                        .min_by_key(|&(start, id)| (start, id.get()))
+                        .map(|(_, id)| id)
                 {
                     self.emit(Input::Activate(id));
                 }
@@ -144,7 +179,7 @@ impl Router {
             } => {
                 let mut order: Vec<_> = hits
                     .iter()
-                    .filter(|hit| hit.visible.is_positive())
+                    .filter(|hit| hit.available())
                     .filter_map(|hit| hit.node.map(|id| (hit.tab, id)))
                     .filter(|(_, id)| self.focusable(*id))
                     .collect();
@@ -177,9 +212,7 @@ impl Router {
 
     pub fn route(&mut self, ui: &egui::Ui, hits: &[Hit], fullscreen: bool) -> Option<NodeId> {
         if let Some(id) = self.focus
-            && !hits
-                .iter()
-                .any(|h| h.node == Some(id) && h.visible.is_positive())
+            && !hits.iter().any(|h| h.node == Some(id) && h.available())
         {
             self.focus(None, false);
         }
@@ -365,6 +398,71 @@ mod tests {
         assert_eq!(
             read.try_iter().map(|e| e.0).collect::<Vec<_>>(),
             [Input::Activate(b)]
+        );
+    }
+
+    #[test]
+    fn audio_shortcuts_follow_region_age_and_document_order_without_pointer_capture() {
+        let [a, b, c] = [1, 2, 3].map(NodeId::new);
+        let (mut r, read, _) = router(&[a, b, c].map(Input::Activate));
+        let audio = |node| Hit {
+            audio: true,
+            key: Some('x'),
+            node: Some(node),
+            ..Default::default()
+        };
+        let mut hits = [audio(a), audio(b), hit(3, 0.)];
+        hits[2].key = Some('x');
+        hits[2].region = 2;
+        hits[2].activation = -100;
+        let key = Event::Text("x".into());
+        r.key(&key, &hits);
+        hits[1].activation = -1;
+        r.key(&key, &hits);
+        assert!(r.pointer(Some(pos2(1., 1.)), &hits, true));
+        hits[0].region = 1;
+        hits[1].region = 1;
+        r.key(&key, &hits);
+        assert!(!r.pointer(Some(pos2(1., 1.)), &hits[..2], true));
+        assert_eq!(
+            read.try_iter().map(|e| e.0).collect::<Vec<_>>(),
+            [a, b, c, c].map(Input::Activate)
+        );
+    }
+
+    #[test]
+    fn audio_focus_is_cleared_before_enter_when_the_link_expires() {
+        let id = NodeId::new(1);
+        let (mut r, read, _) = router(&[Input::Focus(id), Input::Activate(id), Input::Blur(id)]);
+        let audio = Hit {
+            audio: true,
+            node: Some(id),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        for (hits, key) in [(&[audio][..], Key::Tab), (&[][..], Key::Enter)] {
+            let event = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        r.route(ui, hits, false);
+                    });
+                },
+            );
+        }
+        assert_eq!(
+            read.try_iter().map(|e| e.0).collect::<Vec<_>>(),
+            [Input::Focus(id), Input::Blur(id)]
         );
     }
 

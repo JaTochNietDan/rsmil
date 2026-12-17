@@ -1425,6 +1425,7 @@ fn pan_zoom_uses_region_defaults_and_per_item_overrides() {
             natural_active_end: false,
             minimum_duration: 0,
             link_offset: 0,
+            simple_start: 0,
             simple_offset: 0,
             frozen_time: Some(ms),
         };
@@ -1874,6 +1875,7 @@ fn moving_subregion_tracks_clipped_parent_at_each_scale() {
             natural_active_end: false,
             minimum_duration: 0,
             link_offset: 0,
+            simple_start: 0,
             simple_offset: 0,
             frozen_time: Some(time),
         };
@@ -2243,12 +2245,55 @@ fn automatic_wrapper_fires_once_across_children_and_chains_to_another_link() {
 }
 
 #[test]
+fn audio_areas_and_wrappers_bind_keyboard_links_without_a_video() {
+    let xml = r##"<smil><body><par dur="5s">
+      <a href="#next" accesskey="n" title="Next track" begin="500ms">
+        <audio src="song.wav" dur="2s" repeatCount="2">
+          <area href="#info" begin="1s" dur="500ms" accesskey="i" tabindex="1" alt="Track info"/>
+        </audio>
+      </a>
+      <img id="info" begin="indefinite" src="info" dur="100ms"/>
+      <img id="next" begin="indefinite" src="next" dur="100ms"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 1000);
+    let mut v = d.last_visual.get().unwrap();
+    v.paused = Some((Pause::Show, v.started));
+    let links = &scene.areas[&v.node];
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0].sample(v), (true, Some(500)));
+    assert_eq!(links[1].sample(v), (true, None));
+    assert_eq!(links[0].tab, 1);
+    for (i, key, label, destination) in [
+        (0, 'i', "Track info", "info"),
+        (1, 'n', "Next track", "next"),
+    ] {
+        let link = &links[i];
+        assert!(link.temporal());
+        assert_eq!(link.key, Some(key));
+        assert_eq!(scene.link_labels[&link.node], label);
+        a.input(timing::Input::Activate(link.node), 1000);
+        settle(&mut a, &d, 1000);
+        assert!(d.starts.borrow().last().unwrap().0.ends_with(destination));
+    }
+    settle(&mut a, &d, 2000);
+    let mut repeated = d.last_visual.get().unwrap();
+    repeated.paused = Some((Pause::Show, repeated.started));
+    assert_eq!(links[0].sample(repeated), (false, Some(1000)));
+    assert_eq!(links[1].sample(repeated), (true, None));
+}
+
+#[test]
 fn automatic_links_reject_cycles_missing_destinations_and_spatial_audio() {
     for xml in [
         r##"<par><img src="a" id="x" begin="indefinite"><area href="#x" actuate="onLoad"/></img></par>"##,
         r##"<par><seq id="x" begin="indefinite"><a href="#y" actuate="onLoad"><img src="a"/></a></seq>
         <video src="b" id="y" begin="indefinite"><area href="#x" actuate="onLoad"/></video></par>"##,
         r##"<audio src="a"><area actuate="onLoad"/></audio>"##,
+        r##"<par><audio src="a"><area coords="0,0,20,20" href="#x" accesskey="x"/></audio><brush id="x" begin="indefinite"/></par>"##,
         r##"<par><audio src="a"><area coords="0,0,20,20" href="#x" actuate="onLoad"/></audio><brush id="x" begin="indefinite"/></par>"##,
     ] {
         assert!(parse(xml).is_err(), "{xml}");

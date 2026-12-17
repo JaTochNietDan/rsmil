@@ -190,7 +190,7 @@ pub fn validate_link(n: Node) -> Result<()> {
 
 impl Area {
     pub fn temporal(&self) -> bool {
-        self.automatic && self.coords.is_empty()
+        self.coords.is_empty()
     }
 
     pub fn enclosing(media: Node) -> Result<Option<Self>> {
@@ -292,6 +292,18 @@ impl Area {
             });
         }
         Ok(areas)
+    }
+
+    // Compare logical starts, so rendering or decoder startup jitter cannot
+    // change the winner of two simultaneous shortcuts between frames.
+    pub fn activation(&self, visual: crate::transition::Visual) -> Tick {
+        let mut start = visual.simple_start;
+        if self.parent_clock {
+            start = start
+                .saturating_add(visual.simple_offset)
+                .saturating_sub(visual.link_offset);
+        }
+        start.saturating_add(self.begin)
     }
 
     pub fn sample(&self, visual: crate::transition::Visual) -> (bool, Option<Tick>) {

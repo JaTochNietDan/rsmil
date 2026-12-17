@@ -377,11 +377,13 @@ impl Engine {
                 element.set_property(name, sink);
             }
         }
-        let output = self
-            .display
-            .as_ref()
-            .filter(|_| media_type != MediaType::Audio)
-            .map(|display| display.attach(&element, visual, media_type == MediaType::Image));
+        let output = self.display.as_ref().and_then(|display| {
+            if media_type == MediaType::Audio {
+                display.audio_links(visual)
+            } else {
+                Some(display.attach(&element, visual, media_type == MediaType::Image))
+            }
+        });
         let (sender, events) = mpsc::channel();
         let wake = self.wake.clone();
         element

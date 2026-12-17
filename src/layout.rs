@@ -662,9 +662,7 @@ impl Layout {
     ) -> Result<Region> {
         let mut areas = crate::area::Area::parse(n)?;
         // Explicit areas (including nohref masks) precede the enclosing link.
-        if media != Some(crate::playlist::MediaType::Audio)
-            && let Some(link) = crate::area::Area::enclosing(n)?
-        {
+        if let Some(link) = crate::area::Area::enclosing(n)? {
             areas.push(link);
         }
         if !areas.is_empty() {

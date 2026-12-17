@@ -61,8 +61,14 @@ enum Content {
     Text(Arc<Caption>),
 }
 
+enum Source {
+    Video,
+    Inline(Content),
+    Audio,
+}
+
 struct Layer {
-    inline: Option<Content>,
+    source: Source,
     visual: Mutex<Visual>,
     frame: Mutex<Option<gst::Sample>>,
 }
@@ -100,7 +106,7 @@ impl Output {
 
     pub fn freeze_text(&self) {
         if let Some(layer) = &self.layer
-            && let Some(Content::Text(text)) = &layer.inline
+            && let Source::Inline(Content::Text(text)) = &layer.source
         {
             let _ = text.frozen.set(text.elapsed(*layer.visual.lock().unwrap()));
             self.ctx.request_repaint();
@@ -163,7 +169,7 @@ impl Display {
                 frozen: Default::default(),
             })),
         };
-        let layer = self.add(visual, Some(inline));
+        let layer = self.add(visual, Source::Inline(inline));
         self.ctx.request_repaint();
         Output {
             layer: Some(layer),
@@ -171,9 +177,30 @@ impl Display {
         }
     }
 
-    fn add(&self, visual: Visual, inline: Option<Content>) -> Arc<Layer> {
+    // Only interactive audio needs a clock in the presentation. It never
+    // acquires a texture, video sink or pointer hit box.
+    pub fn audio_links(&self, visual: Visual) -> Option<Output> {
+        if !self
+            .state
+            .lock()
+            .unwrap()
+            .scene
+            .areas
+            .contains_key(&visual.node)
+        {
+            return None;
+        }
+        let layer = self.add(visual, Source::Audio);
+        self.ctx.request_repaint();
+        Some(Output {
+            layer: Some(layer),
+            ctx: self.ctx.clone(),
+        })
+    }
+
+    fn add(&self, visual: Visual, source: Source) -> Arc<Layer> {
         let layer = Arc::new(Layer {
-            inline,
+            source,
             visual: Mutex::new(visual),
             frame: Default::default(),
         });
@@ -186,7 +213,7 @@ impl Display {
     }
 
     pub fn attach(&self, playbin: &gst::Element, visual: Visual, image: bool) -> Output {
-        let layer = self.add(visual, None);
+        let layer = self.add(visual, Source::Video);
         let target = Arc::downgrade(&layer);
         let ctx = self.ctx.clone();
         let publish = move |sample: gst::Sample| {
@@ -405,7 +432,7 @@ struct Presentation {
     textures: Vec<Texture>,
     shader: Option<Shader>,
     scratch: Vec<u8>,
-    previous: Vec<(Content, Visual)>,
+    previous: Vec<(Option<Content>, Visual)>,
     run: u64,
     scene: Arc<Scene>,
     activation: Vec<usize>,
@@ -420,7 +447,7 @@ struct Presentation {
 }
 
 impl Presentation {
-    fn present(&mut self, run: u64, scene: Arc<Scene>, ready: Vec<(Content, Visual)>) {
+    fn present(&mut self, run: u64, scene: Arc<Scene>, ready: Vec<(Option<Content>, Visual)>) {
         // Replays can share immutable layout data. Each run still needs
         // independent region activation order and input focus.
         let changed = self.run != run;
@@ -428,7 +455,8 @@ impl Presentation {
         if changed {
             self.activation.clear();
         }
-        let indices = |(_, visual): &(Content, Visual)| (visual.region.index, visual.region.z);
+        let indices =
+            |(_, visual): &(Option<Content>, Visual)| (visual.region.index, visual.region.z);
         if changed
             || self
                 .previous
@@ -474,9 +502,16 @@ impl Presentation {
             if matches!(visual.paused, Some((Pause::Hide, _))) {
                 continue;
             }
-            if let Some(content) = &layer.inline {
-                ready.push((content.clone(), visual));
-                continue;
+            match &layer.source {
+                Source::Video => {}
+                Source::Inline(content) => {
+                    ready.push((Some(content.clone()), visual));
+                    continue;
+                }
+                Source::Audio => {
+                    ready.push((None, visual));
+                    continue;
+                }
             }
             let owner = Arc::downgrade(layer);
             let slot = self
@@ -514,7 +549,7 @@ impl Presentation {
             } else if !texture.owner.ptr_eq(&owner) {
                 continue;
             }
-            ready.push((Content::Texture(slot), visual));
+            ready.push((Some(Content::Texture(slot)), visual));
         }
         for (_, visual) in &mut ready {
             if let Some(delay) = scene.stack_level(visual)
@@ -526,7 +561,7 @@ impl Presentation {
         }
         // Bridge short decoder handoffs with the last frame. A scheduled gap must
         // still clear a previous creative even if the decoder sends no more events.
-        if ready.is_empty() && !self.previous.is_empty() {
+        if ready.is_empty() && self.previous.iter().any(|(c, _)| c.is_some()) {
             let elapsed = self.blank_since.get_or_insert_with(Instant::now).elapsed();
             let grace = Duration::from_millis(120);
             if elapsed < grace {
@@ -582,16 +617,31 @@ impl Presentation {
                 Paint::Media(index) => &self.previous[index],
             };
             let mut visual = *visual;
-            let (background, motion_wake) = self.scene.move_media(&mut visual);
-            let (brush, wake, draw) = self.scene.animate(&mut visual);
+
+            let paused = visual.paused.is_some();
             let schedule = |wake: Option<i64>| {
-                if visual.paused.is_none()
-                    && let Some(ms) = wake
-                {
+                if !paused && let Some(ms) = wake {
                     ui.ctx()
                         .request_repaint_after(Duration::from_millis(ms as u64));
                 }
             };
+            let Some(content) = content else {
+                if interactive
+                    && !matches!(visual.paused, Some((Pause::Disable, _)))
+                    && let Some(areas) = self.scene.areas.get(&visual.node)
+                {
+                    for area in areas.iter().rev().filter(|a| a.temporal() && !a.nohref) {
+                        let (active, wake) = area.sample(visual);
+                        schedule(wake);
+                        if active {
+                            hits.push(Hit::link(area, visual, true));
+                        }
+                    }
+                }
+                continue;
+            };
+            let (background, motion_wake) = self.scene.move_media(&mut visual);
+            let (brush, wake, draw) = self.scene.animate(&mut visual);
             schedule(motion_wake);
             schedule(wake);
             let region = visual.region;
@@ -766,12 +816,10 @@ impl Presentation {
                         continue;
                     }
                     hits.push(Hit {
-                        node: (!area.nohref).then_some(area.node),
-                        key: area.key,
-                        tab: area.tab,
                         bounds: if inside { visible } else { egui::Rect::NOTHING },
                         visible,
                         captures: sensitive && inside,
+                        ..Hit::link(area, visual, false)
                     });
                 }
                 schedule(next);
@@ -787,17 +835,26 @@ impl Presentation {
             {
                 let focused = router.route(ui, &hits, self.fullscreen);
                 drop(state);
-                if let Some(id) = focused
-                    && let Some(label) = self.scene.link_labels.get(&id)
-                    && let Some(hit) = hits
+                if let Some(id) = focused {
+                    let label = self.scene.link_labels.get(&id);
+                    if let Some(hit) = hits
                         .iter()
                         .find(|h| h.node == Some(id) && h.visible.is_positive())
-                {
-                    input::focus_label(ui, label, hit.visible);
+                    {
+                        if let Some(label) = label {
+                            input::focus_label(ui, label, hit.visible);
+                        }
+                    } else if let Some(hit) = hits.iter().find(|h| h.node == Some(id) && h.audio) {
+                        let fallback = hit.key.map_or_else(
+                            || "Audio link".to_owned(),
+                            |k| format!("Audio link · {k}"),
+                        );
+                        input::focus_label(ui, label.unwrap_or(&fallback), screen);
+                    }
                 }
             }
         }
-        let visible = !self.previous.is_empty();
+        let visible = self.previous.iter().any(|(c, _)| c.is_some());
         if self.controller && self.last_visible != Some(visible) {
             self.last_visible = Some(visible);
             eprintln!(
@@ -813,7 +870,11 @@ impl Presentation {
             ui.painter().text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "Waiting for content",
+                if hits.iter().any(|h| h.audio && h.node.is_some()) {
+                    "Press Tab to explore audio links"
+                } else {
+                    "Waiting for content"
+                },
                 egui::FontId::proportional(18.),
                 egui::Color32::from_gray(138),
             );

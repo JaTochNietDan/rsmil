@@ -182,6 +182,7 @@ pub struct Visual {
     pub minimum_duration: Tick,
     pub natural_active_end: bool,
     pub link_offset: Tick,
+    pub simple_start: Tick,
     pub simple_offset: Tick,
     pub frozen_time: Option<Tick>,
 }

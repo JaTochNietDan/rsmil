@@ -444,6 +444,7 @@ impl<'a> Active<'a> {
             natural_active_end,
             paused: None,
             link_offset,
+            simple_start: self.start,
             simple_offset: now.saturating_sub(self.start),
             frozen_time: None,
             node: self.item.node,
