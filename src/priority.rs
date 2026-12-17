@@ -2,7 +2,7 @@
 use crate::{
     player::{Active, Decoder, Step},
     playlist::Item,
-    timing::Tick,
+    timing::{Tick, deadline, local_datetime},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Days, Local, NaiveDateTime, TimeDelta, TimeZone, Utc};
@@ -27,34 +27,40 @@ impl Window {
                 .strip_prefix("wallclock(R/")
                 .and_then(|v| v.strip_suffix("/P1D)"))
                 .context("expected a recurring daily local wallclock window")?;
-            Ok(NaiveDateTime::parse_from_str(
-                local,
-                "%Y-%m-%dT%H:%M:%S%.f",
-            )?)
+            local_datetime(local)
         }
         let first = instant(begin)?;
         let end = instant(end)?;
         ensure!(
-            first.date() == end.date() && first < end,
-            "expected a same-day window with end after begin"
+            first < end && end - first <= TimeDelta::days(1),
+            "daily window must end after begin and within one calendar day"
         );
         Ok(Self { first, end })
     }
 
-    // Return today's active interval or the next valid local-calendar occurrence.
+    // A window spanning midnight may still be active from yesterday.
+    // Resolve each boundary separately so a DST change preserves local times.
     fn interval(&self, now: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
-        let mut date = now
-            .with_timezone(&Local)
-            .date_naive()
+        let span = Days::new(u64::from(self.first.date() != self.end.date()));
+        let today = now.with_timezone(&Local).date_naive();
+        let mut date = today
+            .checked_sub_days(span)
+            .unwrap_or(today)
             .max(self.first.date());
         loop {
-            let local = |time| {
+            let end_date = date
+                .checked_add_days(span)
+                .context("daily end date overflow")?;
+            let local = |instant| {
                 Local
-                    .from_local_datetime(&date.and_time(time))
+                    .from_local_datetime(&instant)
                     .earliest()
                     .map(|t| t.to_utc())
             };
-            if let (Some(start), Some(end)) = (local(self.first.time()), local(self.end.time()))
+            if let (Some(start), Some(end)) = (
+                local(date.and_time(self.first.time())),
+                local(end_date.and_time(self.end.time())),
+            ) && start < end
                 && now < end
             {
                 return Ok((start, end));
@@ -102,10 +108,10 @@ impl<'a> Running<'a> {
             if let Some(window) = &class.window {
                 let (start, end) = window.interval(instant)?;
                 if instant < start {
-                    boundary = boundary.min((start - schedule.epoch).num_milliseconds());
+                    boundary = boundary.min(deadline(start - schedule.epoch));
                     continue;
                 }
-                boundary = boundary.min((end - schedule.epoch).num_milliseconds());
+                boundary = boundary.min(deadline(end - schedule.epoch));
             }
             selected = Some(index);
             break;

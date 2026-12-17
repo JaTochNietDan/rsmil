@@ -1,6 +1,8 @@
 mod clip;
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{
+    DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc,
+};
 pub use clip::Clip;
 
 /// Milliseconds in the document timeline. Calendar times are converted once at startup.
@@ -143,7 +145,7 @@ impl Time {
             .and_then(|s| s.strip_suffix(')'))
         {
             let date = wallclock(inner.trim(), epoch)?;
-            return Ok(Self::Document((date - epoch).num_milliseconds()));
+            return Ok(Self::Document(deadline(date - epoch)));
         }
         let n = clock(s.trim_start_matches(['+', '-']))?;
         ensure!(
@@ -244,14 +246,53 @@ impl Time {
     }
 }
 
+// The scheduler samples elapsed time in whole milliseconds. Never wake before
+// a calendar boundary, including when the document epoch has sub-ms precision.
+pub fn deadline(delta: TimeDelta) -> Tick {
+    delta.num_milliseconds() + Tick::from(delta.subsec_nanos() % 1_000_000 > 0)
+}
+
+fn calendar_date(s: &str) -> Result<NaiveDate> {
+    let mut parts = s.split('-');
+    let year = parts.next().unwrap_or_default();
+    let month = field(parts.next().unwrap_or_default(), 12)?;
+    let day = field(parts.next().unwrap_or_default(), 31)?;
+    ensure!(
+        year.len() == 4 && digits(year) && parts.next().is_none(),
+        "expected YYYY-MM-DD"
+    );
+    NaiveDate::from_ymd_opt(year.parse()?, month, day).context("invalid calendar date")
+}
+
+fn wall_time(s: &str) -> Result<NaiveTime> {
+    let mut parts = s.split(':');
+    let hour = field(parts.next().unwrap_or_default(), 23)?;
+    let minute = field(parts.next().unwrap_or_default(), 59)?;
+    if let Some(seconds) = parts.next() {
+        field(seconds.split('.').next().unwrap(), 59)?;
+        if let Some((_, fraction)) = seconds.split_once('.') {
+            ensure!(digits(fraction), "invalid fractional seconds");
+        }
+        ensure!(parts.next().is_none(), "expected HH:MM:SS");
+        Ok(NaiveTime::parse_from_str(s, "%H:%M:%S%.f")?)
+    } else {
+        NaiveTime::from_hms_opt(hour, minute, 0).context("invalid wall time")
+    }
+}
+
+pub fn local_datetime(s: &str) -> Result<NaiveDateTime> {
+    let (date, time) = s.split_once('T').context("expected date and local time")?;
+    Ok(calendar_date(date)?.and_time(wall_time(time)?))
+}
+
 fn wallclock(s: &str, epoch: DateTime<Utc>) -> Result<DateTime<Utc>> {
     let local_date = epoch.with_timezone(&Local).date_naive();
     let (date, time) = if let Some((date, time)) = s.split_once('T') {
-        (NaiveDate::parse_from_str(date, "%Y-%m-%d")?, time)
+        (calendar_date(date)?, time)
     } else if s.contains(':') {
         (local_date, s)
     } else {
-        (NaiveDate::parse_from_str(s, "%Y-%m-%d")?, "00:00")
+        (calendar_date(s)?, "00:00")
     };
     let (time, zone) = if let Some(t) = time.strip_suffix('Z') {
         (t, Some(FixedOffset::east_opt(0).unwrap()))
@@ -263,9 +304,7 @@ fn wallclock(s: &str, epoch: DateTime<Utc>) -> Result<DateTime<Utc>> {
     } else {
         (time, None)
     };
-    let time = NaiveTime::parse_from_str(time, "%H:%M:%S%.f")
-        .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M"))?;
-    let datetime = date.and_time(time);
+    let datetime = date.and_time(wall_time(time)?);
     match zone {
         Some(z) => Ok(z.from_local_datetime(&datetime).single().unwrap().to_utc()),
         None => Local

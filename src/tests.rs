@@ -1635,3 +1635,83 @@ fn absent_source_participates_in_timing_without_fetching() {
     assert_eq!(root.first_resource().unwrap().path(), "/demo/next.webm");
     assert!(parse(r#"<ref src=""/>"#).is_err());
 }
+
+#[test]
+fn wallclock_fields_and_fractional_deadlines() {
+    for value in [
+        "2025-3-02",
+        "2025-02-29",
+        "13:0",
+        "1:00",
+        "13:00:60",
+        "13:00:00.",
+        "24:00",
+        "13:00+24:00",
+        "2025-03-02T 13:00",
+    ] {
+        assert!(
+            Time::parse(&format!("wallclock({value})"), epoch()).is_err(),
+            "{value}"
+        );
+    }
+    for (value, tick) in [
+        ("13:00:00.0001", 1),
+        ("13:00:00.001", 1),
+        ("12:59:59.9988", -1),
+    ] {
+        assert_eq!(
+            Time::parse(&format!("wallclock( 2025-03-02T{value}Z )"), epoch())
+                .unwrap()
+                .resolve(800),
+            tick
+        );
+    }
+    let today = epoch().with_timezone(&chrono::Local).date_naive();
+    for (value, full) in [
+        ("00:15+09:00", format!("{today}T00:15+09:00")),
+        ("00:00", today.to_string()),
+    ] {
+        let resolve = |s: &str| {
+            Time::parse(&format!("wallclock({s})"), epoch())
+                .unwrap()
+                .resolve(0)
+        };
+        assert_eq!(resolve(value), resolve(&full));
+    }
+}
+
+#[test]
+fn overnight_window_joins_yesterday_and_releases_at_local_end() {
+    use chrono::{Local, TimeDelta, TimeZone};
+    let xml = r#"<smil><body><excl><priorityClass>
+        <seq begin="wallclock(R/2026-12-31T23:00/P1D)" end="wallclock(R/2027-01-01T01:00/P1D)" repeatCount="indefinite"><video src="night"/></seq></priorityClass>
+        <priorityClass><seq repeatCount="indefinite"><video src="day"/></seq></priorityClass></excl></body></smil>"#;
+    let base = Url::parse("https://example.org/show").unwrap();
+    for (year, month, day, name, next) in [
+        (2026, 12, 31, "day", 81000000),
+        (2027, 1, 1, "night", 1800000),
+        (2027, 1, 2, "night", 1800000),
+    ] {
+        let epoch = Local
+            .with_ymd_and_hms(year, month, day, 0, 30, 0)
+            .single()
+            .unwrap()
+            .to_utc()
+            + TimeDelta::microseconds(500);
+        let item = playlist::parse(xml, &base, epoch).unwrap();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        let decoder = Fake::default();
+        for now in [0, next - 1] {
+            assert_eq!(active.step(now, &decoder).unwrap(), Step::Wake(next));
+        }
+        assert_eq!(
+            decoder.starts.borrow()[0].0,
+            base.join(name).unwrap().as_str()
+        );
+        assert!(matches!(active.step(next,&decoder).unwrap(),Step::Wake(t) if t > next));
+        assert_eq!(decoder.starts.borrow().len(), 2);
+    }
+    for end in ["2026-12-31T22:00", "2027-01-01T23:01"] {
+        assert!(playlist::parse(&xml.replace("2027-01-01T01:00", end), &base, epoch()).is_err());
+    }
+}
