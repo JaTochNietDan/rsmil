@@ -17,7 +17,28 @@ pub struct Display {
     layers: Arc<Mutex<Vec<Weak<Layer>>>>,
 }
 
+struct Caption {
+    content: Arc<crate::smil_text::Text>,
+    offset: i64,
+    frozen: std::sync::OnceLock<i64>,
+}
+
+impl Caption {
+    fn elapsed(&self, visual: Visual) -> i64 {
+        self.frozen.get().copied().unwrap_or_else(|| {
+            self.offset
+                .saturating_add(visual.started.elapsed().as_millis() as i64)
+        })
+    }
+}
+
+enum Content {
+    Texture(usize),
+    Text(Arc<Caption>),
+}
+
 struct Layer {
+    text: Option<Arc<Caption>>,
     visual: Visual,
     duration: std::sync::OnceLock<i64>,
     frame: Mutex<Option<gst::Sample>>,
@@ -28,6 +49,14 @@ pub struct Output {
     ctx: egui::Context,
 }
 impl Output {
+    pub fn freeze_text(&self) {
+        if let Some(layer) = &self.layer
+            && let Some(text) = &layer.text
+        {
+            let _ = text.frozen.set(text.elapsed(layer.visual));
+            self.ctx.request_repaint();
+        }
+    }
     pub fn needs_duration(&self) -> bool {
         self.layer
             .as_ref()
@@ -52,13 +81,38 @@ impl Drop for Output {
 }
 
 impl Display {
-    pub fn attach(&self, playbin: &gst::Element, visual: Visual) -> Output {
+    pub fn text(
+        &self,
+        content: Arc<crate::smil_text::Text>,
+        visual: Visual,
+        offset: i64,
+    ) -> Output {
+        let text = Arc::new(Caption {
+            content,
+            offset,
+            frozen: Default::default(),
+        });
+        let layer = self.add(visual, Some(text));
+        self.ctx.request_repaint();
+        Output {
+            layer: Some(layer),
+            ctx: self.ctx.clone(),
+        }
+    }
+
+    fn add(&self, visual: Visual, text: Option<Arc<Caption>>) -> Arc<Layer> {
         let layer = Arc::new(Layer {
+            text,
             visual,
             duration: Default::default(),
             frame: Default::default(),
         });
         self.layers.lock().unwrap().push(Arc::downgrade(&layer));
+        layer
+    }
+
+    pub fn attach(&self, playbin: &gst::Element, visual: Visual) -> Output {
+        let layer = self.add(visual, None);
         let target = Arc::downgrade(&layer);
         let ctx = self.ctx.clone();
         let publish = move |sample: gst::Sample| {
@@ -178,7 +232,7 @@ impl Texture {
 struct Presentation {
     display: Display,
     textures: Vec<Texture>,
-    previous: Vec<(usize, Visual)>,
+    previous: Vec<(Content, Visual)>,
     blank_since: Option<Instant>,
     fullscreen: bool,
     finished: std::sync::mpsc::Receiver<Result<()>>,
@@ -195,6 +249,10 @@ impl Presentation {
         layers.sort_by_key(|layer| layer.visual.region.z);
         let mut ready = Vec::with_capacity(layers.len());
         for layer in layers {
+            if let Some(text) = &layer.text {
+                ready.push((Content::Text(text.clone()), layer.visual));
+                continue;
+            }
             let owner = Arc::downgrade(&layer);
             let slot = self
                 .textures
@@ -224,7 +282,7 @@ impl Presentation {
             if let Some(duration) = layer.duration.get() {
                 visual.duration = visual.duration.min(*duration);
             }
-            ready.push((slot, visual));
+            ready.push((Content::Texture(slot), visual));
         }
         // Bridge short decoder handoffs with the last frame. A scheduled gap must
         // still clear a previous creative even if the decoder sends no more events.
@@ -246,11 +304,18 @@ impl Presentation {
             ui.painter()
                 .rect_filled(visual.region.canvas(screen), 0., color);
         }
-        for &(slot, visual) in &self.previous {
+        for (content, visual) in &self.previous {
             let region = visual.region;
-            let texture = &self.textures[slot];
-            let [w, h] = texture.size;
-            let (clip, rect) = region.rects(screen, egui::vec2(w as f32, h as f32));
+            let (clip, rect) = match content {
+                Content::Texture(slot) => {
+                    let [w, h] = self.textures[*slot].size;
+                    region.rects(screen, egui::vec2(w as f32, h as f32))
+                }
+                Content::Text(_) => {
+                    let (bounds, _) = region.bounds(screen);
+                    (bounds.intersect(region.canvas(screen)), bounds)
+                }
+            };
             let painter = ui.painter().with_clip_rect(clip);
             if let Some(color) = region.background {
                 painter.rect_filled(clip, 0., color);
@@ -268,12 +333,23 @@ impl Presentation {
                 painter.rect_filled(rect, 0., color);
             }
             for visible in draw.visible_rects(clip) {
-                painter.with_clip_rect(visible).image(
-                    texture.id,
-                    rect,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                    egui::Color32::from_white_alpha((draw.opacity * 255.).round() as u8),
-                );
+                let mut painter = painter.with_clip_rect(visible);
+                painter.set_opacity(draw.opacity);
+                match content {
+                    Content::Texture(slot) => {
+                        painter.image(
+                            self.textures[*slot].id,
+                            rect,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    Content::Text(text) => {
+                        let (_, scale) = region.bounds(screen);
+                        text.content
+                            .paint(&painter, rect, scale, text.elapsed(*visual));
+                    }
+                }
             }
         }
         if self.previous.is_empty() {

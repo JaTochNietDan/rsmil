@@ -5,6 +5,12 @@ use url::Url;
 pub trait Decoder {
     fn lookahead(&self, _url: &Url) {}
     fn prefetch(&self, url: &Url) -> Result<Box<dyn Playback>>;
+    fn text(
+        &self,
+        text: std::sync::Arc<crate::smil_text::Text>,
+        visual: crate::transition::Visual,
+        offset: Tick,
+    ) -> Box<dyn Playback>;
     fn failed(&self, err: anyhow::Error);
     fn start(
         &self,
@@ -132,6 +138,29 @@ impl<'a> Active<'a> {
         })
     }
 
+    fn visual(
+        &self,
+        now: Tick,
+        region: crate::layout::Region,
+        effects: crate::transition::Effects,
+    ) -> crate::transition::Visual {
+        crate::transition::Visual {
+            region,
+            effects,
+            started: std::time::Instant::now(),
+            offset: now.saturating_sub(self.anchor),
+            duration: if self.visual_end == Tick::MAX {
+                Tick::MAX
+            } else {
+                self.visual_end.saturating_sub(self.anchor)
+            },
+            natural_end: self.item.dur.is_none()
+                && self.item.end.is_none()
+                && self.item.repetitions == Some(1.)
+                && self.visual_end == self.active_end,
+        }
+    }
+
     fn advance(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
         if let State::Done(t) = self.state {
             return Ok(Step::Done(t));
@@ -161,6 +190,22 @@ impl<'a> Active<'a> {
         }
         if matches!(self.state, State::New) {
             self.state = match &self.item.kind {
+                Kind::Text {
+                    text,
+                    region,
+                    effects,
+                } => {
+                    let player = decoder.text(
+                        text.clone(),
+                        self.visual(now, *region, *effects),
+                        now.saturating_sub(self.start),
+                    );
+                    if self.item.dur.is_none() && self.item.end.is_none() {
+                        self.state = State::Media(player);
+                        return Ok(self.complete(self.start));
+                    }
+                    State::Media(player)
+                }
                 Kind::Prefetch(src) => State::Media(decoder.prefetch(src)?),
                 Kind::Media {
                     src,
@@ -170,21 +215,7 @@ impl<'a> Active<'a> {
                     region,
                     effects,
                 } => {
-                    let visual = crate::transition::Visual {
-                        region: *region,
-                        effects: *effects,
-                        started: std::time::Instant::now(),
-                        offset: now.saturating_sub(self.anchor),
-                        duration: if self.visual_end == Tick::MAX {
-                            Tick::MAX
-                        } else {
-                            self.visual_end.saturating_sub(self.anchor)
-                        },
-                        natural_end: self.item.dur.is_none()
-                            && self.item.end.is_none()
-                            && self.item.repetitions == Some(1.)
-                            && self.visual_end == self.active_end,
-                    };
+                    let visual = self.visual(now, *region, *effects);
                     if *media_type == MediaType::Image
                         && self.item.dur.is_none()
                         && self.item.end.is_none()
@@ -289,7 +320,9 @@ impl<'a> Active<'a> {
                                 Fill::Transition => {
                                     self.gap.append(&mut active.held);
                                     self.transition_end = items.get(*index + 1).and_then(|next| {
-                                        let Kind::Media { effects, .. } = &next.kind else {
+                                        let (Kind::Media { effects, .. }
+                                        | Kind::Text { effects, .. }) = &next.kind
+                                        else {
                                             return None;
                                         };
                                         Some(

@@ -8,6 +8,7 @@ mod media;
 mod player;
 mod playlist;
 mod priority;
+mod smil_text;
 mod source;
 mod timing;
 mod transition;

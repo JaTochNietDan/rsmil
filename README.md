@@ -41,7 +41,8 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Daily signage schedules | An `excl` can contain ordered `priorityClass` elements with one looping sequence each. Same-day local `wallclock(R/…/P1D)` windows take priority over a final unscheduled loop. The selected sequence starts on entry. Proof-of-play metadata is ignored. |
 | Conditional playback | `switch` selects the first matching child. Inline tests and `customTest` defaults are evaluated before scheduling and prefetch. |
 | Content delivery | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
-| Outside current coverage | Nested regions, inline transition filters, animation, smilText, linking, state, general exclusive-container arbitration, and event and syncbase timing. |
+| Inline text | `smilText` supports timed `tev` and `clear` markers with `begin` or `next`, append and replace modes, `br`, `p`, `div`, `span`, and reusable `textStyle` declarations. Supports colors, pixel and percentage font sizes, italics, proportional and monospace fonts, wrapping, alignment, and vertical placement. |
+| Outside current coverage | Nested regions, inline transition filters, animation, moving text, linking, state, general exclusive-container arbitration, and event and syncbase timing. |
 
 To check whether a playlist uses the supported syntax before putting it on a screen, run `mise exec -- cargo run --locked -- --check path/to/playlist.smil`.
 

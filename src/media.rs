@@ -46,6 +46,18 @@ struct Pipeline {
 }
 
 impl Decoder for Engine {
+    fn text(
+        &self,
+        text: std::sync::Arc<crate::smil_text::Text>,
+        visual: crate::transition::Visual,
+        offset: Tick,
+    ) -> Box<dyn Playback> {
+        match &self.display {
+            Some(display) => Box::new(display.text(text, visual, offset)),
+            None => Box::new(Prefetch(None)),
+        }
+    }
+
     fn failed(&self, err: anyhow::Error) {
         eprintln!("{err:#}");
         self.failures.set(self.failures.get() + 1);
@@ -270,6 +282,10 @@ impl Pipeline {
 }
 
 impl Playback for crate::display::Output {
+    fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
+        self.freeze_text();
+        Some(self)
+    }
     fn finished(&mut self) -> Result<bool> {
         Ok(false)
     }

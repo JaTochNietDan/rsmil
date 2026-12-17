@@ -22,6 +22,14 @@ impl Decoder for Fake {
     fn prefetch(&self, _: &Url) -> Result<Box<dyn Playback>> {
         Ok(Box::new(Handle(self.eof.clone())))
     }
+    fn text(
+        &self,
+        _: std::sync::Arc<crate::smil_text::Text>,
+        _: crate::transition::Visual,
+        _: Tick,
+    ) -> Box<dyn Playback> {
+        Box::new(Handle(self.eof.clone()))
+    }
     fn failed(&self, err: anyhow::Error) {
         panic!("{err:#}");
     }
@@ -508,4 +516,18 @@ fn sequential_transition_retains_exactly_one_previous_layer_until_the_wipe_ends(
     assert_eq!(active.step(1600, &decoder).unwrap(), Step::Wake(3000));
     assert_eq!(Rc::strong_count(&decoder.eof), 2);
     assert_eq!(active.step(3000, &decoder).unwrap(), Step::Done(3000));
+}
+
+#[test]
+fn text_markers_determine_implicit_duration_and_parent_holds_last_fragment() {
+    let item = parse(
+        r#"<par><smilText>Opening<clear next="1s"/>Open</smilText><video src="a" dur="2s"/></par>"#,
+    )
+    .unwrap();
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(active.step(0, &decoder).unwrap(), Step::Wake(1000));
+    assert_eq!(active.step(1000, &decoder).unwrap(), Step::Wake(2000));
+    assert_eq!(Rc::strong_count(&decoder.eof), 3);
+    assert_eq!(active.step(2000, &decoder).unwrap(), Step::Done(2000));
 }

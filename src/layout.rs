@@ -45,12 +45,18 @@ impl Region {
         self.canvas.map_or(screen, |size| contain(screen, size))
     }
 
-    pub fn rects(self, screen: Rect, size: Vec2) -> (Rect, Rect) {
+    pub fn bounds(self, screen: Rect) -> (Rect, f32) {
         let canvas = self.canvas(screen);
         let scale = self.canvas.map_or(1., |size| canvas.width() / size.x);
         let bounds = self.bounds.map_or(canvas, |r| {
             Rect::from_min_size(canvas.min + r.min.to_vec2() * scale, r.size() * scale)
         });
+        (bounds, scale)
+    }
+
+    pub fn rects(self, screen: Rect, size: Vec2) -> (Rect, Rect) {
+        let canvas = self.canvas(screen);
+        let (bounds, scale) = self.bounds(screen);
         let ratio = bounds.size() / size;
         let content = match self.fit {
             Fit::Fill => bounds,

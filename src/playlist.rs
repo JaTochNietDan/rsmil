@@ -23,11 +23,12 @@ fn fill_behavior(n: Node) -> Result<Fill> {
         .attribute("fill")
         .filter(|v| *v != "default")
         .unwrap_or(inherited);
-    let value = if value == "transition" && !matches!(n.tag_name().name(), "video" | "img") {
-        "auto"
-    } else {
-        value
-    };
+    let value =
+        if value == "transition" && !matches!(n.tag_name().name(), "video" | "img" | "smilText") {
+            "auto"
+        } else {
+            value
+        };
     Ok(match value {
         "transition" => Fill::Transition,
         "freeze" => Fill::Freeze,
@@ -108,6 +109,11 @@ pub enum Kind {
     Seq(Vec<Item>),
     Par(Vec<Item>),
     Priority(crate::priority::Schedule),
+    Text {
+        text: std::sync::Arc<crate::smil_text::Text>,
+        region: Region,
+        effects: crate::transition::Effects,
+    },
     Media {
         src: Url,
         clip: Tick,
@@ -201,6 +207,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
     let mut refresh_seconds = None;
     let mut saw_head = false;
     let mut layout = None;
+    let mut styles = crate::smil_text::Styles::default();
     let mut transitions = crate::transition::Classes::default();
     let mut tests = crate::content::Tests::device();
     for n in root.children().filter(Node::is_element) {
@@ -219,6 +226,10 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
                     );
                     if meta.tag_name().name() == "customAttributes" {
                         tests.declare(meta)?;
+                        continue;
+                    }
+                    if meta.tag_name().name() == "textStyling" {
+                        styles.read(meta)?;
                         continue;
                     }
                     if meta.tag_name().name() == "transition" {
@@ -264,6 +275,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
         epoch,
         layout: layout.unwrap_or_default(),
         transitions,
+        styles,
         tests,
     };
     let mut root = item(body.context("missing body")?, &context, false, 0)?;
@@ -271,7 +283,8 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
     Ok(root)
 }
 
-struct ParseContext<'a> {
+struct ParseContext<'a, 'doc, 'input> {
+    styles: crate::smil_text::Styles<'doc, 'input>,
     base: &'a Url,
     epoch: DateTime<Utc>,
     layout: Layout,
@@ -388,7 +401,7 @@ fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Resu
             .transpose()
             .with_context(|| format!("invalid {key}"))
     };
-    let dur = if n.attribute("dur") == Some("media") {
+    let mut dur = if n.attribute("dur") == Some("media") {
         None
     } else {
         duration("dur")?
@@ -447,6 +460,16 @@ fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Resu
             Kind::Prefetch(src)
         } else {
             Kind::Seq(Vec::new())
+        }
+    } else if name == "smilText" {
+        let text = crate::smil_text::Text::parse(n, &context.styles)?;
+        if dur.is_none() && end.is_none() && text.duration() > 0 {
+            dur = Some(text.duration());
+        }
+        Kind::Text {
+            text: std::sync::Arc::new(text),
+            region: context.layout.resolve(n)?,
+            effects: context.transitions.resolve(n),
         }
     } else if media {
         attributes(
@@ -549,7 +572,7 @@ fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Resu
 impl Item {
     pub fn first_resource(&self) -> Option<&Url> {
         match &self.kind {
-            Kind::Priority(_) => None,
+            Kind::Priority(_) | Kind::Text { .. } => None,
             Kind::Media { src, .. } | Kind::Prefetch(src) => Some(src),
             Kind::Seq(children) | Kind::Par(children) => {
                 children.iter().find_map(Item::first_resource)
