@@ -1951,3 +1951,11 @@ fn media_key_validation_and_defaults() {
     assert_eq!(region.chroma.factor([0, 255, 0]), 0.);
     assert_eq!(region.chroma.factor([0, 254, 0]), 1.);
 }
+
+#[test]
+fn sensitivity_is_a_percentage_or_keyword() {
+    parse(r#"<img src="a" sensitivity="0%"/><video src="v" sensitivity="transparent"/><brush sensitivity="12.5%"/><smilText sensitivity="opaque">Menu</smilText>"#).unwrap();
+    for bad in ["0.5", "-1%", "NaN%", "invalid", "%"] {
+        assert!(parse(&format!("<img src='a' sensitivity='{bad}'/>")).is_err());
+    }
+}

@@ -1,4 +1,5 @@
 //! The presentation owns the native window. Decoders publish only their latest frame.
+mod alpha;
 mod composite;
 mod input;
 use crate::player::exclusive::Pause;
@@ -218,6 +219,7 @@ struct Texture {
     size: [i32; 2],
     owner: Weak<Layer>,
     idle_since: Option<Instant>,
+    hit_sample: Option<gst::Sample>,
 }
 
 fn reuse_delay(idle_since: &mut Option<Instant>, now: Instant) -> Option<Duration> {
@@ -249,6 +251,7 @@ impl Texture {
             size: [0, 0],
             owner: Weak::new(),
             idle_since: None,
+            hit_sample: None,
         })
     }
 
@@ -258,6 +261,7 @@ impl Texture {
         if self.size == [0, 0] || self.owner.strong_count() != 0 {
             return None;
         }
+        self.hit_sample = None;
         if let Some(wait) = reuse_delay(&mut self.idle_since, now) {
             return Some(wait);
         }
@@ -424,7 +428,7 @@ impl Presentation {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) -> Result<()> {
-        let (scene, layers, interactive) = {
+        let (scene, layers, interactive, selects) = {
             let mut state = self.display.state.lock().unwrap();
             state.layers.retain(|l| l.strong_count() > 0);
             (
@@ -435,6 +439,7 @@ impl Presentation {
                     .filter_map(Weak::upgrade)
                     .collect::<Vec<_>>(),
                 state.router.is_some(),
+                state.router.as_ref().is_some_and(|r| r.selects),
             )
         };
         let screen = ui.max_rect();
@@ -476,6 +481,11 @@ impl Presentation {
                     self.shader.is_none().then_some(visual.region.chroma),
                     &mut self.scratch,
                 )?;
+                // Retain a reference to the displayed sample only for a real
+                // per-pixel threshold. The next frame replaces it without a copy.
+                let threshold = matches!(visual.region.sensitivity,
+                    crate::layout::Sensitivity::Threshold(v) if v > 0. && v <= 1.);
+                texture.hit_sample = (selects && threshold).then_some(sample);
                 texture.owner = owner;
                 texture.idle_since = None;
             } else if !texture.owner.ptr_eq(&owner) {
@@ -524,6 +534,7 @@ impl Presentation {
                 ui.ctx().request_repaint_after(delay);
             }
         }
+        let pointer = selects.then(|| ui.input(input::pointer_position)).flatten();
         let mut hits = Vec::new();
         for op in &self.plan {
             let (content, visual) = match *op {
@@ -536,6 +547,11 @@ impl Presentation {
                                 node: None,
                                 bounds: clip,
                                 visible: clip,
+                                captures: self
+                                    .scene
+                                    .region(index)
+                                    .sensitivity
+                                    .captures(|| f32::from(color.a()) / 255.),
                             });
                         }
                     }
@@ -594,6 +610,7 @@ impl Presentation {
                         node: None,
                         bounds: clip,
                         visible: clip,
+                        captures: region.sensitivity.captures(|| f32::from(color.a()) / 255.),
                     });
                 }
             }
@@ -660,15 +677,33 @@ impl Presentation {
                 }
                 .intersect(clip);
                 if interactive && bounds.is_positive() {
+                    let visible = bounds.intersect(visible);
+                    let captures = pointer.filter(|p| visible.contains(*p)).is_some_and(|pos| {
+                        region.sensitivity.captures(|| match content {
+                            Content::Brush(color) => {
+                                opacity * f32::from(brush.unwrap_or(*color).a()) / 255.
+                            }
+                            Content::Texture(slot) => {
+                                let t = &self.textures[*slot];
+                                let Some((image, uv)) = texture else {
+                                    return 0.;
+                                };
+                                opacity
+                                    * t.hit_sample.as_ref().map_or(1., |s| {
+                                        alpha::texture(s, t.size, image, uv, pos, region.chroma)
+                                    })
+                            }
+                            Content::Text(_) => caption.as_ref().map_or(0., |(_, shape)| {
+                                draw.opacity * alpha::caption(ui.ctx(), shape, pos)
+                            }),
+                        })
+                    });
                     hits.push(Hit {
                         node: (!matches!(visual.paused, Some((Pause::Disable, _))))
                             .then_some(visual.node),
                         bounds,
-                        visible: if opacity > 0. {
-                            bounds.intersect(visible)
-                        } else {
-                            egui::Rect::NOTHING
-                        },
+                        visible,
+                        captures,
                     });
                 }
             }

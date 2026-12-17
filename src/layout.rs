@@ -68,6 +68,40 @@ impl Chroma {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sensitivity {
+    #[default]
+    Opaque,
+    Transparent,
+    Threshold(f32),
+}
+
+impl Sensitivity {
+    fn resolve(self, n: Node) -> Result<Self> {
+        Ok(match n.attribute("sensitivity").map(str::trim) {
+            None => self,
+            Some("opaque") => Self::Opaque,
+            Some("transparent") => Self::Transparent,
+            Some(v) => {
+                let pct = v
+                    .strip_suffix('%')
+                    .context("expected opaque, transparent or a sensitivity percentage")?
+                    .parse::<f32>()?;
+                ensure!(pct.is_finite() && pct >= 0., "invalid sensitivity");
+                Self::Threshold(pct / 100.)
+            }
+        })
+    }
+
+    pub fn captures(self, alpha: impl FnOnce() -> f32) -> bool {
+        match self {
+            Self::Opaque => true,
+            Self::Transparent => false,
+            Self::Threshold(v) => v == 0. || (v <= 1. && alpha() >= v),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Region {
     canvas: Option<Vec2>,
@@ -79,6 +113,7 @@ pub struct Region {
     pub media_opacity: Option<f32>,
     pub media_background_opacity: Option<f32>,
     pub chroma: Chroma,
+    pub sensitivity: Sensitivity,
     pub index: usize,
     clip: Option<Rect>,
     alignment: Option<Alignment>,
@@ -526,6 +561,11 @@ impl Layout {
             } else {
                 sound::region_level(p.sound_db, n)?
             },
+            sensitivity: if dynamic {
+                p.sensitivity.resolve(n)?
+            } else {
+                Sensitivity::default().resolve(n)?
+            },
             chroma: if dynamic {
                 p.chroma
             } else {
@@ -661,6 +701,7 @@ impl Layout {
         region.media_background_opacity =
             opacity(n, "mediaBackgroundOpacity")?.or(region.media_background_opacity);
         region.chroma = region.chroma.resolve(n)?;
+        region.sensitivity = region.sensitivity.resolve(n)?;
         region.alignment = self.points.resolve(n, region.alignment)?;
         Ok(region)
     }
@@ -1036,5 +1077,23 @@ mod tests {
                 .factor([0, 255, 0]),
             1.
         );
+    }
+
+    #[test]
+    fn sensitivity_inherits_and_threshold_comparison_includes_equality() {
+        let mut layout = layout(r#"<region id="r" sensitivity="50%"/>"#).unwrap();
+        let level = picture(&mut layout, r#"width="50%""#).sensitivity;
+        assert!(level.captures(|| 0.5));
+        assert!(!level.captures(|| 0.499));
+        for (value, expected) in [
+            ("transparent", false),
+            ("opaque", true),
+            ("0%", true),
+            ("101%", false),
+        ] {
+            let r = picture(&mut layout, &format!(r#"sensitivity="{value}""#));
+            assert_eq!(r.sensitivity.captures(|| unreachable!()), expected);
+        }
+        assert!(Sensitivity::default().captures(|| 0.));
     }
 }

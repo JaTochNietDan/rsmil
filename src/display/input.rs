@@ -8,6 +8,15 @@ pub(super) struct Hit {
     pub node: Option<NodeId>,
     pub bounds: Rect,
     pub visible: Rect,
+    pub captures: bool,
+}
+
+pub(super) fn pointer_position(i: &egui::InputState) -> Option<egui::Pos2> {
+    if i.pointer.primary_clicked() {
+        i.pointer.interact_pos()
+    } else {
+        i.pointer.hover_pos()
+    }
 }
 
 pub(super) struct Router {
@@ -15,6 +24,7 @@ pub(super) struct Router {
     inside: HashSet<NodeId>,
     focus: Option<NodeId>,
     keyboard: bool,
+    pub selects: bool,
     send: mpsc::SyncSender<(Input, Instant)>,
     wake: mpsc::SyncSender<()>,
 }
@@ -26,6 +36,9 @@ impl Router {
         wake: mpsc::SyncSender<()>,
     ) -> Self {
         Self {
+            selects: triggers
+                .iter()
+                .any(|i| matches!(i, Input::Activate(_) | Input::Focus(_) | Input::Blur(_))),
             triggers,
             inside: HashSet::new(),
             focus: None,
@@ -71,7 +84,7 @@ impl Router {
                 {
                     inside.insert(id);
                 }
-                if hit.visible.contains(pos) {
+                if hit.captures && hit.visible.contains(pos) {
                     top = hit.node;
                 }
             }
@@ -148,16 +161,7 @@ impl Router {
             for event in &i.events {
                 self.key(event, hits);
             }
-            let click = i.pointer.primary_clicked();
-            self.pointer(
-                if click {
-                    i.pointer.interact_pos()
-                } else {
-                    i.pointer.hover_pos()
-                },
-                hits,
-                click,
-            )
+            self.pointer(pointer_position(i), hits, i.pointer.primary_clicked())
         });
         if hover {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -203,6 +207,7 @@ mod tests {
             node: Some(NodeId::new(id)),
             bounds,
             visible: bounds,
+            captures: true,
         }
     }
     #[test]
@@ -269,5 +274,33 @@ mod tests {
                 Input::Key('k')
             ]
         );
+    }
+
+    #[test]
+    fn click_through_keeps_bounds_events_and_keyboard_focus() {
+        let a = NodeId::new(1);
+        let b = NodeId::new(2);
+        let (mut r, read, _) = router(&[Input::Activate(a), Input::Activate(b), Input::Enter(b)]);
+        let mut hits = [hit(1, 0.), hit(2, 0.)];
+        hits[1].captures = false;
+        r.pointer(Some(pos2(30., 30.)), &hits, true);
+        assert_eq!(
+            read.try_iter().map(|v| v.0).collect::<Vec<_>>(),
+            [Input::Enter(b), Input::Activate(a)]
+        );
+        r.key(
+            &Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            },
+            &hits,
+        );
+        assert_eq!(r.focus, Some(b));
+        hits[1].captures = true;
+        r.pointer(Some(pos2(30., 30.)), &hits, true);
+        assert_eq!(read.try_recv().unwrap().0, Input::Activate(b));
     }
 }
