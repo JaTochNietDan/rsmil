@@ -31,6 +31,7 @@ pub struct Display {
 
 #[derive(Default)]
 struct State {
+    run: u64,
     scene: Arc<Scene>,
     layers: Vec<Weak<Layer>>,
     router: Option<Router>,
@@ -123,7 +124,7 @@ impl Drop for Output {
 impl Display {
     pub fn install(
         &self,
-        scene: Scene,
+        scene: Arc<Scene>,
         playlist: &crate::playlist::Item,
         wake: mpsc::SyncSender<()>,
     ) -> mpsc::Receiver<(crate::timing::Input, Instant)> {
@@ -131,11 +132,14 @@ impl Display {
         let mut triggers = std::collections::HashSet::new();
         playlist.inputs(&mut triggers);
         let router = (!triggers.is_empty()).then(|| Router::new(triggers, send, wake));
-        *self.state.lock().unwrap() = State {
-            scene: Arc::new(scene),
+        let mut state = self.state.lock().unwrap();
+        *state = State {
+            run: state.run.wrapping_add(1),
+            scene,
             layers: Vec::new(),
             router,
         };
+        drop(state);
         self.ctx.request_repaint();
         receive
     }
@@ -393,6 +397,7 @@ struct Presentation {
     shader: Option<Shader>,
     scratch: Vec<u8>,
     previous: Vec<(Content, Visual)>,
+    run: u64,
     scene: Arc<Scene>,
     activation: Vec<usize>,
     plan: Vec<Paint>,
@@ -405,8 +410,11 @@ struct Presentation {
 }
 
 impl Presentation {
-    fn present(&mut self, scene: Arc<Scene>, ready: Vec<(Content, Visual)>) {
-        let changed = !Arc::ptr_eq(&self.scene, &scene);
+    fn present(&mut self, run: u64, scene: Arc<Scene>, ready: Vec<(Content, Visual)>) {
+        // Replays can share immutable layout data. Each run still needs
+        // independent region activation order and input focus.
+        let changed = self.run != run;
+        self.run = run;
         if changed {
             self.activation.clear();
         }
@@ -432,10 +440,11 @@ impl Presentation {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) -> Result<()> {
-        let (scene, layers, interactive, selects) = {
+        let (run, scene, layers, interactive, selects) = {
             let mut state = self.display.state.lock().unwrap();
             state.layers.retain(|l| l.strong_count() > 0);
             (
+                state.run,
                 state.scene.clone(),
                 state
                     .layers
@@ -518,11 +527,11 @@ impl Presentation {
                 ui.ctx().request_repaint_after(grace - elapsed);
             } else {
                 self.blank_since = None;
-                self.present(scene, ready);
+                self.present(run, scene, ready);
             }
         } else {
             self.blank_since = None;
-            self.present(scene, ready);
+            self.present(run, scene, ready);
         }
         // During handoff the previous plan may still reference a retired layer.
         if self.blank_since.is_none()
@@ -755,7 +764,7 @@ impl Presentation {
                 hits.clear();
             }
             let mut state = self.display.state.lock().unwrap();
-            if Arc::ptr_eq(&state.scene, &self.scene)
+            if state.run == self.run
                 && let Some(router) = &mut state.router
             {
                 let focused = router.route(ui, &hits, self.fullscreen);
@@ -884,6 +893,7 @@ pub fn run(
                 }),
                 scratch: Vec::new(),
                 previous: Vec::new(),
+                run: 0,
                 scene: Default::default(),
                 activation: Vec::new(),
                 plan: Vec::new(),
@@ -904,6 +914,32 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_scene_replays_reset_layers_and_disconnect_the_old_router() {
+        let (playlist,scene) = crate::playlist::parse_scene(
+            r#"<smil><body><par><brush dur="1s"/><brush begin="accesskey(x)" dur="1s"/></par></body></smil>"#,
+            &url::Url::parse("file:///test.smil").unwrap(),chrono::Utc::now()).unwrap();
+        let display = Display {
+            ctx: Default::default(),
+            state: Default::default(),
+        };
+        let (wake, _) = mpsc::sync_channel(1);
+        let scene = Arc::new(scene);
+        let first = display.install(scene.clone(), &playlist, wake.clone());
+        let run = {
+            let mut state = display.state.lock().unwrap();
+            state.layers.push(Weak::new());
+            state.run
+        };
+        let second = display.install(scene.clone(), &playlist, wake);
+        let state = display.state.lock().unwrap();
+        assert!(Arc::ptr_eq(&state.scene, &scene));
+        assert_ne!(state.run, run);
+        assert!(state.layers.is_empty());
+        assert_eq!(first.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(second.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
 
     #[test]
     fn texture_reuse_deadline_does_not_slide_on_each_repaint() {

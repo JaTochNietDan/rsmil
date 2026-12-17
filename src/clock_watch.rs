@@ -45,6 +45,7 @@ pub struct Watch {
     origin: Instant,
     next: Instant,
     local: Option<FixedOffset>,
+    parked: bool,
 }
 
 impl Watch {
@@ -67,13 +68,22 @@ impl Watch {
             origin,
             next: origin + PROBE,
             local,
+            parked: false,
         })
+    }
+
+    pub fn park(&mut self) {
+        self.parked = true;
     }
 
     fn changed(&self, now: Instant, utc: DateTime<Utc>, offset: Option<FixedOffset>) -> bool {
         let expected = now.saturating_duration_since(self.origin).as_millis() as i128;
         let actual = i128::from((utc - self.epoch).num_milliseconds());
         (actual - expected).abs() >= DRIFT_MS || offset != self.local
+            // A new presentation resolves undated wall times against the
+            // new local date. Don't interrupt a running overnight interval.
+            || (self.parked && self.local.is_some()
+                && utc.with_timezone(&Local).date_naive() != self.epoch.with_timezone(&Local).date_naive())
     }
 
     fn check(&mut self, now: Instant) -> bool {
@@ -179,6 +189,33 @@ mod tests {
         let offset = watch.local.unwrap().local_minus_utc();
         let other = FixedOffset::east_opt(if offset == 0 { 3600 } else { 0 });
         assert!(watch.changed(later, expected, other));
+    }
+
+    #[test]
+    fn only_exhausted_local_calendars_rejoin_on_a_new_date() {
+        let origin = Instant::now();
+        let epoch = Utc::now();
+        let elapsed = Duration::from_secs(36 * 3600);
+        let tomorrow = epoch + TimeDelta::hours(36);
+        for (xml, rejoin) in [
+            (
+                r#"<par><brush begin="wallclock(12:00Z)" dur="10s"/></par>"#,
+                true,
+            ),
+            (
+                r#"<par><brush begin="wallclock(2000-01-01T12:00Z)" dur="10s"/></par>"#,
+                false,
+            ),
+        ] {
+            let mut watch = Watch::new(&document(xml), true, origin, epoch).unwrap();
+            assert!(!watch.changed(origin + elapsed, tomorrow, watch.local));
+            watch.park();
+            assert!(!watch.changed(origin, epoch, watch.local));
+            assert_eq!(
+                watch.changed(origin + elapsed, tomorrow, watch.local),
+                rejoin
+            );
+        }
     }
 
     #[test]

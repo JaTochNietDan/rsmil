@@ -23,9 +23,10 @@ For unattended playback, pass a file or URL directly to the player.
 mise exec -- cargo run --release --locked -- --fullscreen path/to/playlist.smil
 ```
 
-The player honors the document's timing and repeats. When a finite presentation finishes, the graphical player starts it again as a signage policy. Use `--once` for a single windowed run. Headless playback ends after a finite document unless playlist polling is active.
+The player honors the document's timing and repeats. When a finite presentation with a positive duration finishes, the graphical player starts it again as a signage policy. Relative loops reuse the parsed playlist and layout while resetting input and timing state. Use `--once` for a single windowed run. Headless playback ends after a finite document unless playlist polling is active.
 ### Recovery during unattended playback
 
+- **Idle schedules.** Empty and already-expired presentations wait for updates without continually reopening the playlist. A still image with no duration can remain frozen on screen. Playlist polling and media failure recovery stay active. Once a schedule finishes, undated wall-clock cues can run again on the next local date.
 - **Clock recovery.** Continuous graphical playback checks wall-clock schedules once a second. A clock correction of at least 500 ms, a change in the local UTC offset applicable to the document start, or a scheduler timer that wakes at least two seconds late triggers a fresh start from the in-memory playlist. Absolute cues rejoin the current slot. Relative layers and interactive state in the same document restart. Purely relative playlists, `--once` and headless runs keep their original time base. This recovery policy is specific to RSMIL.
 - The presentation stays open while the player retries startup and schedule errors every five seconds. If an update fails validation, the last valid playlist keeps running.
 - A decoder waiting for its first ready signal has 30 seconds. Buffering after startup times out after 30 seconds without an increase in the reported percentage. These limits apply to the decoder. Separate network timeouts apply while downloading to the cache.

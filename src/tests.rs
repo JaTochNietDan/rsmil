@@ -2286,3 +2286,50 @@ fn rejoining_after_clock_correction_selects_current_clip_and_phase() {
     }
     assert_eq!(decoder.starts.borrow().len(), 3);
 }
+
+#[test]
+fn exhausted_documents_wait_while_future_cues_and_relative_loops_keep_deadlines() {
+    let d = Fake::default();
+    for xml in [
+        "",
+        r#"<par><video src="ad" begin="wallclock(2021-01-01T00:00Z)" dur="60s"/></par>"#,
+        r#"<par><brush begin="indefinite" dur="1s"/></par>"#,
+        r#"<img src="poster"/>"#,
+    ] {
+        let root = parse(xml).unwrap();
+        let mut active = Active::new(&root, 0, Tick::MAX);
+        for now in [0, 1000, 60000] {
+            let Step::Done(end) = settle(&mut active, &d, now) else {
+                panic!("{xml}");
+            };
+            assert_eq!(
+                replay_wait(end, Duration::from_millis(now as u64), false),
+                None
+            );
+        }
+    }
+    assert_eq!(&*d.starts.borrow(), &[("file:///demo/poster".into(), 0)]);
+    let future =
+        parse(r#"<par><brush begin="wallclock(2025-03-02T14:00Z)" dur="1s"/></par>"#).unwrap();
+    let mut active = Active::new(&future, 0, Tick::MAX);
+    assert_eq!(settle(&mut active, &d, 0), Step::Wake(3600000));
+    let root=parse(r#"<par><brush begin="wallclock(2021-01-01T00:00Z)" dur="60s"/><video src="ad" dur="1s"/></par>"#).unwrap();
+    let mut active = Active::new(&root, 0, Tick::MAX);
+    assert_eq!(settle(&mut active, &d, 0), Step::Wake(1000));
+    assert_eq!(settle(&mut active, &d, 1000), Step::Done(1000));
+    assert_eq!(
+        replay_wait(1000, Duration::from_secs(1), false),
+        Some(Duration::ZERO)
+    );
+}
+
+#[test]
+fn replay_pacing_keeps_immediate_failures_recoverable() {
+    let ms = Duration::from_millis;
+    assert_eq!(replay_wait(0, ms(0), true), Some(ms(5000)));
+    assert_eq!(replay_wait(0, ms(3000), true), Some(ms(2000)));
+    assert_eq!(replay_wait(0, ms(5000), true), Some(Duration::ZERO));
+    assert_eq!(replay_wait(20, ms(30), false), Some(ms(70)));
+    assert_eq!(replay_wait(20, ms(100), false), Some(Duration::ZERO));
+    assert_eq!(replay_wait(1200, ms(1200), true), Some(Duration::ZERO));
+}

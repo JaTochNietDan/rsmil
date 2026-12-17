@@ -124,15 +124,23 @@ fn main() -> Result<()> {
             let controller = std::env::var_os("RSMIL_CONTROLLER").is_some();
             let mut ready = false;
             let mut refresh_failed = false;
+            // Relative presentations can replay the same immutable timing tree
+            // and scene. Calendar schedules must resolve against the new epoch.
+            let mut replay = None;
             'document: loop {
                 let failures_at_start = decoder.failures.get();
                 let origin = Instant::now();
                 let epoch = Utc::now();
-                let (playlist, scene) = playlist::parse_scene(&document.0, &document.1, epoch)?;
+                let (playlist, scene) = if let Some(parsed) = replay.take() {
+                    parsed
+                } else {
+                    let (item, scene) = playlist::parse_scene(&document.0, &document.1, epoch)?;
+                    (item, Arc::new(scene))
+                };
                 let mut watch = clock_watch::Watch::new(&playlist, continuous, origin, epoch);
                 let inputs = display
                     .as_ref()
-                    .map(|view| view.install(scene, &playlist, tx.clone()));
+                    .map(|view| view.install(scene.clone(), &playlist, tx.clone()));
                 if !ready && controller {
                     eprintln!("RSMIL_READY");
                     ready = true;
@@ -144,7 +152,6 @@ fn main() -> Result<()> {
                 if refresh_at.is_none() && !refreshing {
                     refresh_at = interval.map(|d| origin + d);
                 }
-                let mut replay_delay = None;
                 let mut active = Active::new(&playlist, 0, i64::MAX);
                 loop {
                     if stopped.load(Ordering::Relaxed) {
@@ -205,23 +212,26 @@ fn main() -> Result<()> {
                         eprintln!("RSMIL_MEDIA_ERROR");
                     }
                     let media_wait = match next {
-                        Step::Done(_) if continuous => {
-                            // Keep refresh deadlines independent of short document loops. Bound
-                            // retries for empty, expired and synchronously failing playlists.
+                        Step::Done(end) if continuous => {
                             let elapsed = origin.elapsed();
-                            let floor = *replay_delay.get_or_insert_with(|| {
-                                if elapsed < Duration::from_millis(100)
-                                    && decoder.failures.get() != failures_at_start
-                                {
-                                    Duration::from_secs(5)
-                                } else {
-                                    Duration::from_millis(100)
+                            let failed = decoder.failures.get() != failures_at_start;
+                            match replay_wait(end, elapsed, failed) {
+                                None => {
+                                    // Keep servicing refresh, decoder and stop messages.
+                                    if let Some(watch) = &mut watch {
+                                        watch.park();
+                                    }
+                                    None
                                 }
-                            });
-                            if elapsed >= floor {
-                                continue 'document;
+                                Some(delay) if delay.is_zero() => {
+                                    if watch.is_none() {
+                                        drop(active);
+                                        replay = Some((playlist, scene));
+                                    }
+                                    continue 'document;
+                                }
+                                Some(delay) => Some(delay),
                             }
-                            Some(floor - elapsed)
                         }
                         Step::Done(_) if once || interval.is_none() => break 'document,
                         Step::Done(_) | Step::Wake(i64::MAX) => None,
@@ -262,6 +272,20 @@ fn main() -> Result<()> {
     } else {
         display::run(fullscreen, blank_idle, move |display| play(Some(display)))
     }
+}
+
+// A successful empty or already-expired document has no advancing timeline.
+// A zero-duration still can leave a frozen frame, including a pending download.
+// Let its wake signal complete the frame instead of continuously reopening it.
+fn replay_wait(end: timing::Tick, elapsed: Duration, failed: bool) -> Option<Duration> {
+    let minimum = if failed && end < 100 {
+        Duration::from_secs(5)
+    } else if end <= 0 {
+        return None;
+    } else {
+        Duration::from_millis(100)
+    };
+    Some(minimum.saturating_sub(elapsed))
 }
 
 // The native presentation outlives each scheduler attempt. Old decoder wakes
