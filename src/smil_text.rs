@@ -462,7 +462,14 @@ impl Text {
         (job, self.fragments.get(end).map(|f| f.at - elapsed))
     }
 
-    pub fn paint(&self, painter: &Painter, bounds: Rect, scale: f32, elapsed: Tick, running: bool) {
+    pub fn paint(
+        &self,
+        painter: &Painter,
+        bounds: Rect,
+        scale: f32,
+        elapsed: Tick,
+        running: bool,
+    ) -> Rect {
         let (job, wake) = self.job(elapsed, bounds.width(), scale);
         if running && let Some(ms) = wake {
             painter
@@ -511,7 +518,10 @@ impl Text {
                 y = -size.y;
             }
         }
-        painter.galley(bounds.min + egui::vec2(x, y), galley, self.style.fg);
+        let origin = bounds.min + egui::vec2(x, y);
+        let painted = galley.rect.translate(origin.to_vec2());
+        painter.galley(origin, galley, self.style.fg);
+        painted
     }
 }
 

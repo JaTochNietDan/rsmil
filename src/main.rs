@@ -124,9 +124,9 @@ fn main() -> Result<()> {
                 let origin = Instant::now();
                 let (playlist, scene) =
                     playlist::parse_scene(&document.0, &document.1, Utc::now())?;
-                if let Some(view) = &display {
-                    view.install(scene);
-                }
+                let inputs = display
+                    .as_ref()
+                    .map(|view| view.install(scene, &playlist, tx.clone()));
                 if !ready && controller {
                     eprintln!("RSMIL_READY");
                     ready = true;
@@ -182,6 +182,14 @@ fn main() -> Result<()> {
                             let _ = updates.send(result);
                             let _ = wake.try_send(());
                         });
+                    }
+                    if let Some(inputs) = &inputs {
+                        for (input, at) in inputs.try_iter().take(128) {
+                            active.input(
+                                input,
+                                at.saturating_duration_since(origin).as_millis() as i64,
+                            );
+                        }
                     }
                     decoder.deadline.set(None);
                     let failures = decoder.failures.get();

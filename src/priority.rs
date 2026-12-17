@@ -73,6 +73,12 @@ pub struct Running<'a> {
     child: Option<Box<Active<'a>>>,
 }
 impl<'a> Running<'a> {
+    pub fn input(&mut self, input: crate::timing::Input, now: Tick) {
+        if let Some(child) = &mut self.child {
+            child.input(input, now);
+        }
+    }
+
     pub fn step(
         &mut self,
         schedule: &'a Schedule,

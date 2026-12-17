@@ -1061,3 +1061,69 @@ fn lists_validate_each_entry_and_keep_sequence_starts_single() {
     let mut a = Active::new(&item, 0, Tick::MAX);
     assert_eq!(settle(&mut a, &d, 1000), Step::Wake(2000));
 }
+
+#[test]
+fn access_keys_wake_idle_group_and_restart_after_a_gap() {
+    use timing::Input;
+    let item=parse(r#"<par dur="10s"><img src="special" begin="accesskey(é) + 250ms;accesskey(1)" dur="1s"/></par>"#).unwrap();
+    let d = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut active, &d, 0), Step::Wake(10000));
+    active.input(Input::Key('x'), 100);
+    assert_eq!(settle(&mut active, &d, 100), Step::Wake(10000));
+    active.input(Input::Key('é'), 500);
+    assert_eq!(settle(&mut active, &d, 500), Step::Wake(750));
+    assert_eq!(settle(&mut active, &d, 750), Step::Wake(1750));
+    assert_eq!(settle(&mut active, &d, 1750), Step::Wake(10000));
+    active.input(Input::Key('1'), 3000);
+    assert_eq!(settle(&mut active, &d, 3000), Step::Wake(4000));
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn activation_can_advance_a_sequence_and_trigger_a_sibling() {
+    use timing::Input;
+    let item=parse(r#"<par><seq><img src="button" xml:id="cta" end="activateEvent"/><video src="next" dur="3s"/></seq>
+        <img src="info" begin="cta.activateEvent+100ms" dur="1s"/></par>"#).unwrap();
+    let mut triggers = std::collections::HashSet::new();
+    item.inputs(&mut triggers);
+    assert_eq!(triggers.len(), 1);
+    let trigger = *triggers.iter().next().unwrap();
+    assert!(matches!(trigger, Input::Activate(_)));
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(Tick::MAX));
+    a.input(trigger, 1500);
+    assert_eq!(settle(&mut a, &d, 1500), Step::Wake(1600));
+    assert_eq!(settle(&mut a, &d, 1600), Step::Wake(2600));
+    assert_eq!(d.starts.borrow().len(), 3);
+    assert_eq!(settle(&mut a, &d, 2600), Step::Wake(4500));
+}
+
+#[test]
+fn input_requires_valid_targets_and_single_character_keys() {
+    for value in [
+        "missing.activateEvent",
+        "accesskey()",
+        "accesskey(ab)",
+        "accesskey(x)junk",
+        "accesskey(x)+",
+    ] {
+        assert!(
+            parse(&format!(r#"<par><img src="a" begin="{value}"/></par>"#)).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn literal_separator_access_key_and_ambiguous_id_validation() {
+    let item = parse(r#"<par><img src="a" begin="accesskey(;) ; accesskey( )"/></par>"#).unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    assert_eq!(
+        inputs,
+        std::collections::HashSet::from([timing::Input::Key(';'), timing::Input::Key(' ')])
+    );
+    assert!(parse(r#"<seq><img src="one" id="a"/><img src="two" id="a"/></seq><par><img src="third" begin="a.activateEvent"/></par>"#).is_err());
+}

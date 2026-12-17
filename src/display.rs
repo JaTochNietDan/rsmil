@@ -1,4 +1,5 @@
 //! The presentation owns the native window. Decoders publish only their latest frame.
+mod input;
 use crate::{
     layout::{Paint, Scene},
     transition::Visual,
@@ -11,6 +12,8 @@ use eframe::{
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as app;
+use input::{Hit, Router};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,6 +27,7 @@ pub struct Display {
 struct State {
     scene: Arc<Scene>,
     layers: Vec<Weak<Layer>>,
+    router: Option<Router>,
 }
 
 struct Caption {
@@ -90,12 +94,23 @@ impl Drop for Output {
 }
 
 impl Display {
-    pub fn install(&self, scene: Scene) {
+    pub fn install(
+        &self,
+        scene: Scene,
+        playlist: &crate::playlist::Item,
+        wake: mpsc::SyncSender<()>,
+    ) -> mpsc::Receiver<(crate::timing::Input, Instant)> {
+        let (send, receive) = mpsc::sync_channel(128);
+        let mut triggers = std::collections::HashSet::new();
+        playlist.inputs(&mut triggers);
+        let router = (!triggers.is_empty()).then(|| Router::new(triggers, send, wake));
         *self.state.lock().unwrap() = State {
             scene: Arc::new(scene),
             layers: Vec::new(),
+            router,
         };
         self.ctx.request_repaint();
+        receive
     }
 
     pub fn text(
@@ -286,7 +301,7 @@ impl Presentation {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) -> Result<()> {
-        let (scene, layers) = {
+        let (scene, layers, interactive) = {
             let mut state = self.display.state.lock().unwrap();
             state.layers.retain(|l| l.strong_count() > 0);
             (
@@ -296,6 +311,7 @@ impl Presentation {
                     .iter()
                     .filter_map(Weak::upgrade)
                     .collect::<Vec<_>>(),
+                state.router.is_some(),
             )
         };
         let screen = ui.max_rect();
@@ -350,12 +366,20 @@ impl Presentation {
             self.blank_since = None;
             self.present(scene, ready);
         }
+        let mut hits = Vec::new();
         for op in &self.plan {
             let (content, visual) = match *op {
                 Paint::Background(index, color) => {
                     let clip = self.scene.region(index).clip(screen);
                     if clip.is_positive() {
                         ui.painter().rect_filled(clip, 0., color);
+                        if interactive && color.a() > 0 {
+                            hits.push(Hit {
+                                node: None,
+                                bounds: clip,
+                                visible: clip,
+                            });
+                        }
                     }
                     continue;
                 }
@@ -391,7 +415,7 @@ impl Presentation {
             for visible in draw.visible_rects(clip) {
                 let mut painter = painter.with_clip_rect(visible);
                 painter.set_opacity(draw.opacity);
-                match content {
+                let bounds = match content {
                     Content::Texture(slot) => {
                         painter.image(
                             self.textures[*slot].id,
@@ -399,6 +423,7 @@ impl Presentation {
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                             egui::Color32::WHITE,
                         );
+                        rect
                     }
                     Content::Text(text) => {
                         let (_, scale) = region.bounds(screen);
@@ -408,9 +433,32 @@ impl Presentation {
                             scale,
                             text.elapsed(*visual),
                             text.frozen.get().is_none(),
-                        );
+                        )
                     }
                 }
+                .intersect(clip);
+                if interactive && bounds.is_positive() {
+                    hits.push(Hit {
+                        node: Some(visual.node),
+                        bounds,
+                        visible: if draw.opacity > 0. {
+                            bounds.intersect(visible)
+                        } else {
+                            egui::Rect::NOTHING
+                        },
+                    });
+                }
+            }
+        }
+        if interactive {
+            if self.blank_since.is_some() {
+                hits.clear();
+            }
+            let mut state = self.display.state.lock().unwrap();
+            if Arc::ptr_eq(&state.scene, &self.scene)
+                && let Some(router) = &mut state.router
+            {
+                router.route(ui, &hits, self.fullscreen);
             }
         }
         if self.previous.is_empty() {

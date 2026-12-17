@@ -115,6 +115,7 @@ fn restart(n: Node) -> Result<Restart> {
 }
 
 pub struct Item {
+    pub node: roxmltree::NodeId,
     pub restart: Restart,
     pub fill: Fill,
     pub end_sync: EndSync,
@@ -314,7 +315,23 @@ pub fn parse_scene(
             name => bail!("unsupported or duplicate <{name}>"),
         }
     }
+    let body = body.context("missing body")?;
+    let mut media_ids = HashMap::new();
+    for n in body.descendants().filter(|n| {
+        n.is_element() && matches!(n.tag_name().name(), "img" | "video" | "audio" | "smilText")
+    }) {
+        if let Some(id) = n
+            .attribute("id")
+            .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+        {
+            media_ids
+                .entry(id)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(n.id()));
+        }
+    }
     let mut context = ParseContext {
+        media_ids,
         base,
         epoch,
         layout: layout.unwrap_or_default(),
@@ -322,13 +339,14 @@ pub fn parse_scene(
         styles,
         tests,
     };
-    let mut root = item(body.context("missing body")?, &mut context, false, 0, None)?;
+    let mut root = item(body, &mut context, false, 0, None)?;
     root.refresh_seconds = refresh_seconds;
     Ok((root, context.layout.scene))
 }
 
 struct ParseContext<'a, 'doc, 'input> {
     styles: crate::smil_text::Styles<'doc, 'input>,
+    media_ids: HashMap<&'doc str, Option<roxmltree::NodeId>>,
     base: &'a Url,
     epoch: DateTime<Utc>,
     layout: Layout,
@@ -381,6 +399,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         classes.push(Class {
             window,
             sequence: Item {
+                node: seq.id(),
                 restart: Restart::Always,
                 fill: Fill::Remove,
                 end_sync: EndSync::Last,
@@ -426,8 +445,11 @@ fn media_url(n: Node, base: &Url) -> Result<Url> {
 fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
     if !items.iter().any(|i| {
         !i.extra_times.is_empty()
-            || matches!(i.begin, Time::Sync { .. } | Time::Indefinite)
-            || matches!(i.end, Some(Time::Sync { .. }))
+            || matches!(
+                i.begin,
+                Time::Sync { .. } | Time::Indefinite | Time::Input(..)
+            )
+            || matches!(i.end, Some(Time::Sync { .. } | Time::Input(..)))
     }) {
         return Ok(Vec::new());
     }
@@ -480,9 +502,13 @@ fn item(
             return Ok(None);
         };
         let mut first = None;
-        for s in value.split(';') {
-            let time = Time::scoped(s, epoch, siblings)
+        for s in crate::timing::values(value) {
+            let time = Time::scoped(s, epoch, siblings, n.id(), &context.media_ids)
                 .with_context(|| format!("<{name}> {key}={s:?}"))?;
+            ensure!(
+                key == "end" || siblings.is_some() || !matches!(time, Time::Input(..)),
+                "input-based starts require a parallel parent"
+            );
             if first.is_none() {
                 first = Some(time);
             } else {
@@ -695,6 +721,7 @@ fn item(
         }
     };
     Ok(Item {
+        node: n.id(),
         restart: restart(n)?,
         min,
         max,
@@ -712,6 +739,26 @@ fn item(
 }
 
 impl Item {
+    pub fn inputs(&self, inputs: &mut std::collections::HashSet<crate::timing::Input>) {
+        for (_, time) in self.times() {
+            if let Time::Input(input, _) = time {
+                inputs.insert(input);
+            }
+        }
+        match &self.kind {
+            Kind::Seq(children) | Kind::Par(children, _) => {
+                for child in children {
+                    child.inputs(inputs);
+                }
+            }
+            Kind::Priority(schedule) => {
+                for class in &schedule.classes {
+                    class.sequence.inputs(inputs);
+                }
+            }
+            _ => {}
+        }
+    }
     pub fn times(&self) -> impl Iterator<Item = (bool, Time)> + '_ {
         std::iter::once((false, self.begin))
             .chain(self.end.map(|t| (true, t)))

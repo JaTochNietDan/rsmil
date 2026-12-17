@@ -15,7 +15,7 @@ mise exec -- cargo run --release --locked
 
 Drop a playlist into the launcher, browse for a file, or enter a network URL. Choose **Windowed** or **Full-screen takeover**. Press **Esc** in the presentation or **Stop** in the launcher to finish.
 
-RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover hides the cursor and fills the display. A waiting message appears when there is no visual content.
+RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover fills the display and hides the cursor except over interactive targets. A waiting message appears when there is no visual content.
 
 For unattended playback, pass a file or URL directly to the player.
 
@@ -42,6 +42,7 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Timing and synchronization | `begin`, `end`, `dur`, clock offsets, and `wallclock(...)` with local time, UTC, or a numeric offset. Put absolute starts inside a `par`. Supports `repeatDur`, fractional and indefinite `repeatCount`, and natural-duration loops. A fractional first iteration requires a known duration. |
 | [Syncbase timing](https://www.w3.org/TR/SMIL3/smil-timing.html) | Within a `par`, use a sibling’s `id` or `xml:id` in `begin` or `end`. Supports `name.begin`, `name.end`, signed clock offsets, forward references and chains. The end follows the active interval, including repeats and duration limits. |
 | [Timing events](https://www.w3.org/TR/SMIL3/smil-timing.html) | Sibling `beginEvent`, `endEvent`, `repeatEvent`, `repeat` and `repeat(n)` in a `par`. Supports signed offsets, `restart` and inherited `restartDefault` with `always`, `whenNotActive` and `never`. |
+| [Interactive playback](https://www.w3.org/TR/SMIL3/smil-profile.html) | Character keys with `accesskey(k)`, pointer activation with `activateEvent`, entry and exit with `inBoundsEvent` and `outOfBoundsEvent`, and `focusInEvent` and `focusOutEvent`. Use a parallel group for input-based starts. Input can also end a sequence item. |
 | [Timing lists](https://www.w3.org/TR/SMIL3/smil-timing.html) | Children of `par` accept semicolon-separated `begin` and `end` values combining clock offsets, wall clocks, sibling timing references and events. Duplicate times coalesce. Each interval uses the first eligible end. Children of `seq` take one nonnegative start offset and can list clock-based ends. |
 | Active duration | Clock-based `min` and `max`. A parallel group can end on the first child, the last child, all children, or a named child using `endsync`. |
 | Fill behavior | `fill` and inherited `fillDefault` support `auto`, `remove`, `freeze`, and `hold`. In a sequence, freeze covers the gap before the next item. Hold keeps the layer until the sequence ends. |
@@ -52,7 +53,9 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Content delivery | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
 | Inline text | `smilText` supports timed `tev` and `clear` markers with `begin` or `next`, append and replace modes, `br`, `p`, `div`, `span`, and reusable `textStyle` declarations. Supports colors, pixel and percentage font sizes, italics, proportional and monospace fonts, wrapping, alignment, and vertical placement. |
 | [Text motion](https://www.w3.org/TR/SMIL3/smil-text.html) | Left-to-right crawl, upward scroll, and line-based jump. Set `textMode`, `textRate`, and `textConceal` on the region, style, or caption. Automatic crawl and scroll fit the full text to the simple duration and ignore cue timing. Use an integer rate in canvas pixels per second for timed fragments. |
-| Outside current coverage | Multiple top-level viewports, registration points, inline transition filters, animation, vertical and right-to-left writing, linking, state, general exclusive-container arbitration, user input events and references across containers. |
+| Outside current coverage | Multiple top-level viewports, registration points, inline transition filters, animation, vertical and right-to-left writing, linking, state, general exclusive-container arbitration, and syncbase timing across containers. |
+
+Click an interactive item or use **Tab** and **Shift+Tab** to move focus in document order and **Enter** to activate. **Esc** always closes the presentation. Clicks use the topmost clipped rectangle, including transparent pixels. Pointer entry and exit apply to overlapping media individually. For an idle kiosk waiting on an access key, give the parent `par` a duration such as `indefinite`. Headless playback receives no user input.
 
 Use `begin="clip.repeat(1)"` to trigger on the first repeat, when the second play starts. Event offsets run from the observed event. Joining late skips earlier repeat events. A parent loop resets event listeners and restart limits. With `endsync="last"`, a parallel group ignores unresolved starts. With `endsync="all"`, it waits for every child, so an event that never fires can keep the group open.
 

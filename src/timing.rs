@@ -73,8 +73,32 @@ pub enum Point {
     Event(Event),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Input {
+    Key(char),
+    Activate(roxmltree::NodeId),
+    Enter(roxmltree::NodeId),
+    Leave(roxmltree::NodeId),
+    Focus(roxmltree::NodeId),
+    Blur(roxmltree::NodeId),
+}
+
+fn offset(tail: &str) -> Result<Tick> {
+    let tail = tail.trim();
+    if tail.is_empty() {
+        return Ok(0);
+    }
+    ensure!(
+        tail.starts_with(['+', '-']),
+        "expected signed timing offset"
+    );
+    let value = clock(&tail[1..])?;
+    Ok(if tail.starts_with('-') { -value } else { value })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Time {
+    Input(Input, Tick),
     Indefinite,
     Offset(Tick),
     Document(Tick),
@@ -83,6 +107,26 @@ pub enum Time {
         point: Point,
         offset: Tick,
     },
+}
+
+// A literal semicolon is also a legal access key.
+pub fn values(value: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(value);
+    std::iter::from_fn(move || {
+        let s = rest.take()?.trim_start();
+        let skip = if s.starts_with("accesskey(;)") {
+            "accesskey(;)".len()
+        } else {
+            0
+        };
+        if let Some(offset) = s[skip..].find(';') {
+            let i = skip + offset;
+            rest = Some(&s[i + 1..]);
+            Some(&s[..i])
+        } else {
+            Some(s)
+        }
+    })
 }
 
 impl Time {
@@ -107,10 +151,45 @@ impl Time {
         s: &str,
         epoch: DateTime<Utc>,
         siblings: Option<&std::collections::HashMap<&str, usize>>,
+        node: roxmltree::NodeId,
+        media: &std::collections::HashMap<&str, Option<roxmltree::NodeId>>,
     ) -> Result<Self> {
         let s = s.trim();
         if s == "indefinite" {
             return Ok(Self::Indefinite);
+        }
+        if let Some(value) = s.strip_prefix("accesskey(") {
+            let key = value
+                .chars()
+                .next()
+                .context("missing accesskey character")?;
+            let tail = value[key.len_utf8()..]
+                .strip_prefix(')')
+                .context("accesskey requires one character")?;
+            return Ok(Self::Input(Input::Key(key), offset(tail)?));
+        }
+        for (name, kind) in [
+            ("activateEvent", Input::Activate as fn(_) -> _),
+            ("inBoundsEvent", Input::Enter),
+            ("outOfBoundsEvent", Input::Leave),
+            ("focusInEvent", Input::Focus),
+            ("focusOutEvent", Input::Blur),
+        ] {
+            if let Some((prefix, tail)) = s.rsplit_once(name) {
+                let target = if prefix.is_empty() {
+                    node
+                } else if let Some(id) = prefix.strip_suffix('.') {
+                    let id = id.replace(r"\.", ".").replace(r"\-", "-");
+                    media
+                        .get(id.as_str())
+                        .copied()
+                        .flatten()
+                        .with_context(|| format!("unknown or ambiguous input target {id}"))?
+                } else {
+                    continue;
+                };
+                return Ok(Self::Input(kind(target), offset(tail)?));
+            }
         }
         // A decimal offset can itself contain a dot. Scan from the right
         // until we encounter a supported time symbol.
@@ -137,12 +216,7 @@ impl Time {
                 .context("syncbase timing requires a parallel parent")?
                 .get(id.as_str())
                 .with_context(|| format!("unknown syncbase sibling {id}"))?;
-            let offset = if tail.is_empty() {
-                0
-            } else {
-                let value = clock(&tail[1..])?;
-                if tail.starts_with('-') { -value } else { value }
-            };
+            let offset = offset(tail)?;
             return Ok(Self::Sync {
                 sibling,
                 point,
@@ -156,7 +230,7 @@ impl Time {
         match self {
             Self::Offset(n) => base.saturating_add(n),
             Self::Document(n) => n,
-            Self::Indefinite => Tick::MAX,
+            Self::Indefinite | Self::Input(..) => Tick::MAX,
             Self::Sync { .. } => {
                 unreachable!("resolve sibling references in the parallel container")
             }

@@ -166,6 +166,35 @@ impl<'a> Active<'a> {
         }
     }
 
+    pub fn input(&mut self, input: crate::timing::Input, now: Tick) {
+        if now < self.start || now >= self.limit || matches!(self.state, State::Done(_)) {
+            return;
+        }
+        for (end, t) in self.item.times() {
+            if end
+                && let crate::timing::Time::Input(trigger, offset) = t
+                && trigger == input
+            {
+                self.set_end(now.saturating_add(offset));
+            }
+        }
+        match &mut self.state {
+            State::Seq {
+                child: Some(child), ..
+            } => child.input(input, now),
+            State::Priority(running) => running.input(input, now),
+            State::Par { children, events } => {
+                if let Some(events) = events {
+                    events.input(input, now);
+                }
+                for child in children.iter_mut().flatten() {
+                    child.input(input, now);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn step(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
         for frames in [&mut self.held, &mut self.gap] {
             frames.retain_mut(|frame| match frame.finished() {
@@ -213,6 +242,7 @@ impl<'a> Active<'a> {
         effects: crate::transition::Effects,
     ) -> crate::transition::Visual {
         crate::transition::Visual {
+            node: self.item.node,
             region,
             effects,
             started: std::time::Instant::now(),
@@ -512,6 +542,12 @@ impl<'a> Active<'a> {
                 if let Some(at) = events.as_ref().and_then(|e| e.next()) {
                     let t = at.max(now).min(self.limit);
                     wake = Some(wake.map_or(t, |v| v.min(t)));
+                }
+                if wake.is_none()
+                    && (self.item.dur.is_some() || self.item.end.is_some())
+                    && events.as_ref().is_some_and(|e| e.interactive())
+                {
+                    return Ok(Step::Wake(self.limit));
                 }
                 if let Some(t) = wake {
                     return Ok(Step::Wake(t));

@@ -106,6 +106,7 @@ pub struct Effects {
 
 #[derive(Clone, Copy)]
 pub struct Visual {
+    pub node: roxmltree::NodeId,
     pub region: Region,
     pub effects: Effects,
     pub started: Instant,

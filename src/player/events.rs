@@ -3,7 +3,7 @@
 use super::{Active, State, Step};
 use crate::{
     playlist::{Item, Restart},
-    timing::{Event, Point, Tick, Time},
+    timing::{Event, Input, Point, Tick, Time},
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -77,6 +77,7 @@ impl Instances {
 
 pub(super) struct Events {
     sources: HashMap<usize, Observer>,
+    inputs: HashMap<Input, Vec<(usize, bool, Tick)>>,
     times: Vec<Instances>,
     dirty: bool,
     next: Option<Tick>,
@@ -86,11 +87,16 @@ pub(super) struct Events {
 impl Events {
     pub fn new(items: &[Item], base: Tick, limit: Tick) -> Self {
         let mut sources = HashMap::<usize, Observer>::new();
+        let mut inputs = HashMap::<Input, Vec<_>>::new();
         let mut times = Vec::with_capacity(items.len());
         for (target, item) in items.iter().enumerate() {
             let mut instances = Instances::default();
             for (end, time) in item.times() {
                 match time {
+                    Time::Input(input, offset) => {
+                        inputs.entry(input).or_default().push((target, end, offset));
+                        instances.open_end |= end;
+                    }
                     Time::Sync {
                         sibling,
                         point: Point::Event(event),
@@ -132,10 +138,24 @@ impl Events {
         }
         Self {
             sources,
+            inputs,
             times,
             dirty: true,
             next: None,
             limit,
+        }
+    }
+
+    pub fn interactive(&self) -> bool {
+        !self.inputs.is_empty()
+    }
+
+    pub fn input(&mut self, input: Input, now: Tick) {
+        if let Some(listeners) = self.inputs.get(&input) {
+            for &(index, end, offset) in listeners {
+                self.times[index].insert(end, now.saturating_add(offset));
+            }
+            self.dirty = true;
         }
     }
 
