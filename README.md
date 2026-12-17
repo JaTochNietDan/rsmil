@@ -15,7 +15,7 @@ mise exec -- cargo run --release --locked
 
 Drop a playlist into the launcher, browse for a file, or enter a network URL. Choose **Windowed** or **Full-screen takeover**. Press **Esc** in the presentation or **Stop** in the launcher to finish.
 
-RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover fills the display and hides the cursor except over interactive targets. A waiting message appears when there is no visual content.
+RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover fills the display and hides the cursor except over interactive targets. During gaps the launcher shows that the schedule is waiting for visuals. To leave only the playlist background or black on screen, select **Hide waiting message during gaps** or pass `--blank-idle`. Play, Stop and the status line stay visible while you scroll through settings.
 
 For unattended playback, pass a file or URL directly to the player.
 

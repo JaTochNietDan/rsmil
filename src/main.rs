@@ -28,7 +28,7 @@ use std::{
 #[cfg(test)]
 use url::Url;
 
-const USAGE: &str = "Usage: rsmil [--check | --headless | --fullscreen] [--once] [--refresh-seconds N] [--stream-media] [--cache-size-mib N] [--cache-dir PATH] [PLAYLIST.smil | URL]\n  With no arguments, open the playlist window.\n  --fullscreen         Take over the screen until Esc or Stop\n  --once               Exit after one presentation (default in headless mode)\n  --check      Validate the SMIL profile without opening media\n  --headless   Decode with synchronized headless sinks\n  --refresh-seconds N   Recheck the playlist periodically (0 disables)\n  --stream-media        Bypass media caching and prefetch\n  --cache-size-mib N    Target disk cache size in MiB (default 1024)\n  --cache-dir PATH      Use this cache directory (overrides RSMIL_CACHE_DIR)";
+const USAGE: &str = "Usage: rsmil [--check | --headless | --fullscreen] [--once] [--blank-idle] [--refresh-seconds N] [--stream-media] [--cache-size-mib N] [--cache-dir PATH] [PLAYLIST.smil | URL]\n  With no arguments, open the playlist window.\n  --fullscreen         Take over the screen until Esc or Stop\n  --blank-idle         Hide the waiting message during gaps\n  --once               Exit after one presentation (default in headless mode)\n  --check      Validate the SMIL profile without opening media\n  --headless   Decode with synchronized headless sinks\n  --refresh-seconds N   Recheck the playlist periodically (0 disables)\n  --stream-media        Bypass media caching and prefetch\n  --cache-size-mib N    Target disk cache size in MiB (default 1024)\n  --cache-dir PATH      Use this cache directory (overrides RSMIL_CACHE_DIR)";
 
 fn main() -> Result<()> {
     if std::env::args_os().len() == 1 {
@@ -38,6 +38,7 @@ fn main() -> Result<()> {
     let mut headless = false;
     let mut fullscreen = false;
     let mut once = false;
+    let mut blank_idle = false;
     let mut path = None;
     let mut options = true;
     let mut refresh_override = None;
@@ -75,6 +76,7 @@ fn main() -> Result<()> {
             }
             Some("--check") => check = true,
             Some("--fullscreen") => fullscreen = true,
+            Some("--blank-idle") => blank_idle = true,
             Some("--once") => once = true,
             Some("--headless") => headless = true,
             Some("--") => options = false,
@@ -251,7 +253,7 @@ fn main() -> Result<()> {
     if headless {
         play(None)
     } else {
-        display::run(fullscreen, move |display| play(Some(display)))
+        display::run(fullscreen, blank_idle, move |display| play(Some(display)))
     }
 }
 

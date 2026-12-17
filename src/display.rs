@@ -294,6 +294,9 @@ struct Presentation {
     plan: Vec<Paint>,
     blank_since: Option<Instant>,
     fullscreen: bool,
+    blank_idle: bool,
+    controller: bool,
+    last_visible: Option<bool>,
     finished: std::sync::mpsc::Receiver<()>,
 }
 
@@ -504,7 +507,19 @@ impl Presentation {
                 router.route(ui, &hits, self.fullscreen);
             }
         }
-        if self.previous.is_empty() {
+        let visible = !self.previous.is_empty();
+        if self.controller && self.last_visible != Some(visible) {
+            self.last_visible = Some(visible);
+            eprintln!(
+                "{}",
+                if visible {
+                    "RSMIL_VISIBLE"
+                } else {
+                    "RSMIL_IDLE"
+                }
+            );
+        }
+        if !visible && !self.blank_idle {
             ui.painter().text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
@@ -543,6 +558,7 @@ impl eframe::App for Presentation {
 
 pub fn run(
     fullscreen: bool,
+    blank_idle: bool,
     play: impl FnOnce(Display) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let viewport = egui::ViewportBuilder::default()
@@ -585,6 +601,9 @@ pub fn run(
                 plan: Vec::new(),
                 blank_since: None,
                 fullscreen,
+                blank_idle,
+                controller: std::env::var_os("RSMIL_CONTROLLER").is_some(),
+                last_visible: None,
                 finished,
             }))
         }),
