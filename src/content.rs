@@ -280,7 +280,7 @@ impl Tests {
             while node.tag_name().name() == "switch"
                 && node.tag_name().namespace() == parent.tag_name().namespace()
             {
-                if node.has_attribute("expr") || node.children().any(|c| c.has_attribute("expr")) {
+                if dynamic_switch(node) {
                     nodes.push(node);
                     break;
                 }
@@ -302,6 +302,16 @@ impl Tests {
         }
         Ok(nodes)
     }
+}
+
+pub(crate) fn timing_parent<'a, 'i>(link: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    link.ancestors()
+        .skip(1)
+        .find(|a| !a.has_tag_name("switch") || dynamic_switch(*a))
+}
+
+fn dynamic_switch(node: Node) -> bool {
+    node.has_attribute("expr") || node.children().any(|c| c.has_attribute("expr"))
 }
 
 #[cfg(test)]

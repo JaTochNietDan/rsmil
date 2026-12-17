@@ -2631,9 +2631,106 @@ fn legacy_wrapper_skips_missed_copies_and_rebinds_on_the_next_start() {
 }
 
 #[test]
-fn timed_wrapper_rejects_unsupported_clocks_and_parents() {
+fn timed_sequence_link_shares_one_cursor_across_delays_repeats_and_switches() {
+    let xml = r##"<smil><body><par dur="6s">
+      <seq dur="3s" repeatCount="2"><brush dur="500ms"/>
+        <switch><a href="#offer" begin="400ms" dur="1s">
+            <switch><img src="first" begin="200ms" dur="400ms" repeatCount="2"/></switch>
+            <img src="second" dur="1s"/>
+        </a></switch>
+      </seq>
+      <brush id="offer" begin="indefinite" dur="100ms"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, offset, active, wake) in [
+        (700, 200, None, Some(200)),
+        (1100, 600, Some(900), Some(800)),
+        (1500, 1000, Some(900), Some(400)),
+        (3700, 200, None, Some(200)),
+    ] {
+        settle(&mut a, &d, now);
+        let mut visual = d.last_visual.get().unwrap();
+        visual.paused = Some((Pause::Show, visual.started));
+        assert_eq!(visual.link_offset, offset, "{now}");
+        assert_eq!(scene.areas[&visual.node][0].sample(visual), (active, wake));
+    }
+}
+
+#[test]
+fn sequence_link_wakes_before_delayed_child_and_across_siblings() {
+    let item = parse(
+        r##"<par dur="6s"><seq dur="3s" repeatCount="2">
+        <brush dur="500ms"/>
+        <a href="#offer" actuate="onLoad" begin="100ms;1100ms;2s" dur="100ms">
+            <brush begin="500ms" dur="400ms"/><brush dur="500ms"/>
+        </a><brush dur="1s"/>
+    </seq><img id="offer" src="offer" begin="indefinite" dur="50ms"/></par>"##,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (now, next, count) in [
+        (0, 500, 0),
+        (500, 600, 0),
+        (600, 650, 1),
+        (650, 1000, 1),
+        (1000, 1400, 1),
+        (1400, 1600, 1),
+        (1600, 1650, 2),
+        (1900, 2500, 2),
+        (2500, 2550, 3),
+        (3000, 3500, 3),
+        (3500, 3600, 3),
+        (3600, 3650, 4),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "at {now}");
+        assert_eq!(d.starts.borrow().len(), count, "at {now}");
+    }
+    let mut late = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut late, &d, 1750), Step::Wake(1900));
+    assert_eq!(d.starts.borrow().len(), 4);
+}
+
+#[test]
+fn sequence_link_resolves_cursor_at_natural_eof_and_schedules_legacy_copies() {
+    let item=parse(r##"<par dur="4s"><seq>
+      <video src="video"/><a href="#offer" actuate="onLoad" begin="200ms" dur="300ms" repeat="indefinite"><brush dur="2s"/></a>
+    </seq><img id="offer" src="offer" begin="indefinite" dur="50ms"/></par>"##).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    settle(&mut a, &d, 0);
+    d.eof.set(true);
+    assert_eq!(settle(&mut a, &d, 730), Step::Wake(930));
+    d.eof.set(false);
+    assert_eq!(settle(&mut a, &d, 930), Step::Wake(980));
+    assert_eq!(settle(&mut a, &d, 980), Step::Wake(1430));
+    assert_eq!(settle(&mut a, &d, 1930), Step::Wake(1980));
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn body_and_exclusive_wrappers_use_their_container_clock() {
     for body in [
-        r##"<a href="#x" begin="1s"><brush/></a>"##,
+        r##"<a href="#offer" begin="250ms" actuate="onLoad" dur="100ms"><par dur="1s"><img id="offer" src="offer" begin="indefinite" dur="100ms"/></par></a>"##,
+        r##"<par dur="1s"><excl dur="1s"><a href="#offer" begin="250ms" actuate="onLoad" dur="100ms"><brush begin="500ms" dur="500ms"/></a></excl><img id="offer" src="offer" begin="indefinite" dur="100ms"/></par>"##,
+        r##"<par dur="1s"><excl dur="1s"><priorityClass><a href="#offer" begin="250ms" actuate="onLoad" dur="100ms"><brush begin="500ms" dur="500ms"/></a></priorityClass></excl><img id="offer" src="offer" begin="indefinite" dur="100ms"/></par>"##,
+    ] {
+        let item = parse(body).unwrap();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        let d = Fake::default();
+        assert_eq!(settle(&mut a, &d, 0), Step::Wake(250));
+        assert_eq!(settle(&mut a, &d, 250), Step::Wake(350));
+        assert_eq!(d.starts.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn timed_wrapper_rejects_unsupported_clocks() {
+    for body in [
+        r##"<a href="#x" begin="bad"><brush/></a>"##,
         r##"<par><a href="#x" end="bad"><brush/></a></par>"##,
         r##"<par><a href="#x" dur="bad"><brush/></a></par>"##,
     ] {

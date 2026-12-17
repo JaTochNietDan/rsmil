@@ -298,8 +298,11 @@ pub fn validate_link(n: Node) -> Result<()> {
     automatic(n)?;
     if timed(n) {
         ensure!(
-            n.parent_element().is_some_and(|p| p.has_tag_name("par")),
-            "timed links require a direct par parent"
+            crate::content::timing_parent(n).is_some_and(|p| matches!(
+                p.tag_name().name(),
+                "body" | "seq" | "par" | "excl" | "priorityClass"
+            )),
+            "timed links require a time container or priority class"
         );
         wrapper_windows(n)?;
     }

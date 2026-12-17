@@ -15,6 +15,16 @@ impl Traversals {
         self.model
             .get_or_insert_with(|| Box::new(crate::state::Model::empty()))
     }
+    fn traverse(&mut self, node: roxmltree::NodeId) {
+        let target = match self.model.as_mut() {
+            Some(model) => model.cue_link(node),
+            None => Some(node),
+        };
+        if let Some(target) = target {
+            self.signals.insert(Input::Traverse(target), 0);
+        }
+    }
+
     fn accepts(&mut self, item: &Item) -> bool {
         item.guard.as_ref().is_none_or(|x| self.model().accepts(x))
     }
@@ -78,6 +88,51 @@ pub enum Step {
 // a queue only for links which actually schedule additional copies.
 type Repeats = BinaryHeap<Reverse<(Tick, usize)>>;
 
+// Resolve wrapper offsets only as a sequence reaches each syncbase. A
+// preceding video may have an unknown duration until the decoder reaches EOF.
+// Keep one upcoming activation per wrapper, even for indefinite legacy copies.
+#[derive(Default)]
+struct SequenceCues {
+    // Absolute deadline, child index, window index, sequence cursor.
+    due: BinaryHeap<Reverse<(Tick, usize, usize, Tick)>>,
+}
+
+impl SequenceCues {
+    fn schedule(
+        &mut self,
+        items: &[Item],
+        child: usize,
+        mut index: usize,
+        base: Tick,
+        now: Tick,
+        pending: &mut Traversals,
+    ) {
+        let link = items[child].sequence_link.as_ref().unwrap();
+        let elapsed = now.saturating_sub(base);
+        while let Some(window) = link.windows.get(index) {
+            let (active, next) = window.starts(elapsed);
+            if active.is_some() {
+                pending.traverse(link.node);
+            }
+            if let Some(next) = next {
+                self.due
+                    .push(Reverse((base.saturating_add(next), child, index, base)));
+                break;
+            }
+            index += 1;
+        }
+    }
+    fn fire(&mut self, items: &[Item], now: Tick, pending: &mut Traversals) {
+        while let Some(&Reverse((at, child, index, base))) = self.due.peek() {
+            if at > now {
+                break;
+            }
+            self.due.pop();
+            self.schedule(items, child, index, base, now, pending);
+        }
+    }
+}
+
 /// One interval, with offsets resolved into document time when its syncbase is known.
 pub struct Active<'a> {
     item: &'a Item,
@@ -92,6 +147,7 @@ pub struct Active<'a> {
     visual_end: Tick,
     transition_end: Option<Tick>,
     iteration: u64,
+    sequence_cues: Option<Box<SequenceCues>>,
     next_cue: usize,
     cue_repeats: Option<Box<Repeats>>,
     observed: Option<u64>,
@@ -114,6 +170,7 @@ enum State<'a> {
     Seq {
         index: usize,
         cursor: Tick,
+        link_start: Option<Tick>,
         child: Option<Box<Active<'a>>>,
     },
     Priority(crate::priority::Running<'a>),
@@ -175,6 +232,7 @@ impl<'a> Active<'a> {
             anchor: start,
             period: None,
             iteration: 0,
+            sequence_cues: None,
             next_cue: 0,
             cue_repeats: None,
             observed: None,
@@ -395,7 +453,12 @@ impl<'a> Active<'a> {
                 let next = self
                     .cue_deadline()
                     .map_or(t, |(at, _)| self.start.saturating_add(at).min(t));
-                Step::Wake(next)
+                let sequence = self
+                    .sequence_cues
+                    .as_ref()
+                    .and_then(|q| q.due.peek())
+                    .map(|entry| entry.0.0);
+                Step::Wake(sequence.map_or(next, |t| t.min(next)))
             }
             other => other,
         };
@@ -536,13 +599,7 @@ impl<'a> Active<'a> {
             if active.is_none() {
                 continue;
             }
-            let target = match pending.model.as_mut() {
-                Some(model) => model.cue_link(cue.node),
-                None => Some(cue.node),
-            };
-            if let Some(target) = target {
-                pending.signals.insert(Input::Traverse(target), 0);
-            }
+            pending.traverse(cue.node);
         }
     }
 
@@ -615,7 +672,7 @@ impl<'a> Active<'a> {
             self.earliest_end = self.start;
             return Ok(self.finish(self.start));
         }
-        // A timed link belongs to the par iteration, even when the linked
+        // A timed link belongs to its container iteration, even when the linked
         // media start later, repeat independently or sit inside a sequence.
         if self.item.link_clock {
             pending.link_offset = now.saturating_sub(self.start);
@@ -623,6 +680,11 @@ impl<'a> Active<'a> {
         // Exclusive pause subtracts suspended time before reaching this point.
         // Late joins skip expired areas. Retrying a decoder never rewinds cues.
         self.fire_cues(now.saturating_sub(self.start), pending);
+        if let Some(queue) = &mut self.sequence_cues
+            && let Kind::Seq(items) = &self.item.kind
+        {
+            queue.fire(items, now, pending);
+        }
         let retrying = if let State::Retry(at) = self.state {
             if now < at {
                 return Ok(Step::Wake(at));
@@ -726,11 +788,13 @@ impl<'a> Active<'a> {
                         .position(|i| pending.accepts(i))
                         .unwrap_or(items.len()),
                     cursor: self.start,
+                    link_start: None,
                     child: None,
                 },
                 Kind::Seq(_) => State::Seq {
                     index: 0,
                     cursor: self.start,
+                    link_start: None,
                     child: None,
                 },
                 Kind::Priority(_) => State::Priority(Default::default()),
@@ -802,6 +866,7 @@ impl<'a> Active<'a> {
             State::Seq {
                 index,
                 cursor,
+                link_start,
                 child,
             } => {
                 let choice = matches!(self.item.kind, Kind::Choice(_));
@@ -811,6 +876,17 @@ impl<'a> Active<'a> {
                 while let Some(item) = items.get(*index) {
                     let next = if choice { None } else { items.get(*index + 1) };
                     let entering = child.is_none();
+                    if entering && let Some(link) = &item.sequence_link {
+                        *link_start = Some(*cursor);
+                        if !link.windows.is_empty() {
+                            self.sequence_cues
+                                .get_or_insert_with(Default::default)
+                                .schedule(items, *index, 0, *cursor, now, pending);
+                        }
+                    }
+                    if let Some(start) = *link_start {
+                        pending.link_offset = now.saturating_sub(start);
+                    }
                     let active =
                         child.get_or_insert_with(|| Box::new(Self::new(item, *cursor, self.limit)));
                     if entering
@@ -1019,6 +1095,7 @@ impl<'a> Active<'a> {
             self.resolved = None;
         }
         self.iteration = iteration;
+        self.sequence_cues = None;
         self.next_cue = 0;
         if let Some(queue) = &mut self.cue_repeats {
             queue.clear();

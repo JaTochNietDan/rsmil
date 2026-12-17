@@ -127,6 +127,13 @@ pub struct Cue {
     pub wrapper: bool,
 }
 
+// Only the first selected child carries the wrapper's sequence syncbase.
+// The sequence owns its clock, including during gaps and child repeats.
+pub struct SequenceLink {
+    pub node: roxmltree::NodeId,
+    pub windows: crate::area::Windows,
+}
+
 pub struct Item {
     pub templates: Option<Box<interpolation::Attributes>>,
     pub initial: Option<Box<crate::state::Model>>,
@@ -134,6 +141,7 @@ pub struct Item {
     pub publish: Option<Box<sync::Publish>>,
     pub cues: Box<[Cue]>,
     pub link_clock: bool,
+    pub sequence_link: Option<Box<SequenceLink>>,
     pub node: roxmltree::NodeId,
     pub restart: Restart,
     pub fill: Fill,
@@ -449,6 +457,7 @@ pub fn parse_with_state(
     }
     let mut context = ParseContext {
         cued: Default::default(),
+        sequence_links: Default::default(),
         media_ids,
         timed,
         cross: false,
@@ -583,6 +592,7 @@ fn check_traversals(
 }
 
 struct ParseContext<'a, 'doc, 'input> {
+    sequence_links: std::collections::HashSet<roxmltree::NodeId>,
     cued: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
     cross: bool,
@@ -660,6 +670,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 publish: None,
                 cues: Box::default(),
                 link_clock: false,
+                sequence_link: None,
                 node: seq.id(),
                 restart: Restart::Always,
                 fill: Fill::Remove,
@@ -810,6 +821,7 @@ fn interval(
         publish: None,
         cues: Box::default(),
         link_clock: false,
+        sequence_link: None,
         node: n.id(),
         restart: restart(n)?,
         min,
@@ -832,6 +844,12 @@ fn item(n: Node, context: &mut ParseContext, sequential: bool, depth: usize) -> 
     let mut timing = interval(n, context, sequential, None)?;
     populate(n, context, depth, &mut timing, vec![])?;
     Ok(timing)
+}
+
+// A statically selected switch disappears from the schedule. A switch
+// with state-dependent branches remains an item and owns the wrapper.
+fn direct_link<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    crate::content::timing_parent(n).filter(|a| a.has_tag_name("a"))
 }
 
 fn populate<'a, 'i>(
@@ -1209,9 +1227,12 @@ fn populate<'a, 'i>(
         } else {
             HashMap::new()
         };
-        timing.link_clock = name == "par"
-            && n.children()
-                .any(|a| a.has_tag_name("a") && crate::area::timed(a));
+        timing.link_clock = concurrent
+            && selected
+                .iter()
+                .copied()
+                .filter_map(direct_link)
+                .any(crate::area::timed);
         for (c, child) in selected.into_iter().zip(&mut children) {
             populate(
                 c,
@@ -1220,12 +1241,15 @@ fn populate<'a, 'i>(
                 child,
                 targeted.remove(&c.id()).unwrap_or_default(),
             )?;
-            // In a par the wrapper begins with its parent, independently of
-            // its children's begin offsets or unresolved start conditions.
-            if name == "par" && child.cues.iter().any(|c| c.wrapper) {
+            // Parallel links and explicitly timed exclusive links run on
+            // the container clock, independent of individual child starts.
+            if concurrent && child.cues.iter().any(|c| c.wrapper) {
                 let mut own = Vec::new();
                 for mut cue in std::mem::take(&mut child.cues).into_vec() {
-                    if cue.wrapper {
+                    if cue.wrapper
+                        && (name == "par"
+                            || crate::area::timed(n.document().get_node(cue.node).unwrap()))
+                    {
                         context.cued.insert(cue.node, n.id());
                         cue.wrapper = false;
                         cues.push(cue);
@@ -1263,24 +1287,38 @@ fn populate<'a, 'i>(
         }
     }
     // A transparent wrapper shares one schedule across all its children.
-    if let Some(link) = n
-        .ancestors()
-        .skip(1)
-        .take_while(|a| matches!(a.tag_name().name(), "a" | "switch" | "priorityClass"))
-        .find(|a| a.has_tag_name("a"))
-        && (link.attribute("actuate") == Some("onLoad") || crate::area::dynamic(link))
-        && let std::collections::hash_map::Entry::Vacant(entry) = context.cued.entry(link.id())
-    {
-        entry.insert(n.id());
-        cues.extend(
-            crate::area::wrapper_windows(link)?
-                .iter()
-                .map(|&window| Cue {
+    if let Some(link) = direct_link(n) {
+        let scheduled = link.attribute("actuate") == Some("onLoad") || crate::area::dynamic(link);
+        if let Some(parent) = crate::content::timing_parent(link)
+            .filter(|p| p.has_tag_name("seq") || p.has_tag_name("body"))
+            && crate::area::timed(link)
+        {
+            if context.sequence_links.insert(link.id()) {
+                let windows = if scheduled {
+                    context.cued.insert(link.id(), parent.id());
+                    crate::area::wrapper_windows(link)?
+                } else {
+                    std::sync::Arc::from([])
+                };
+                timing.sequence_link = Some(Box::new(SequenceLink {
                     node: link.id(),
-                    window,
-                    wrapper: true,
-                }),
-        );
+                    windows,
+                }));
+            }
+        } else if scheduled
+            && let std::collections::hash_map::Entry::Vacant(entry) = context.cued.entry(link.id())
+        {
+            entry.insert(n.id());
+            cues.extend(
+                crate::area::wrapper_windows(link)?
+                    .iter()
+                    .map(|&window| Cue {
+                        node: link.id(),
+                        window,
+                        wrapper: true,
+                    }),
+            );
+        }
     }
     cues.sort_by_key(|c| c.window.begin);
     timing.templates = templates;
