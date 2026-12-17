@@ -1,3 +1,4 @@
+mod animation;
 mod interpolation;
 mod resources;
 mod sync;
@@ -425,7 +426,7 @@ pub fn parse_with_state(
                     .or_insert(Some(n.id()));
             }
             if media
-                || (animation(n) && n.parent_element().is_some_and(|p| p.has_tag_name("par")))
+                || (is_animation(n) && n.parent_element().is_some_and(|p| p.has_tag_name("par")))
                 || matches!(
                     name,
                     "par"
@@ -459,7 +460,7 @@ pub fn parse_with_state(
         styles,
         tests,
     };
-    let mut root = item(body, &mut context, false, 0, None, vec![])?;
+    let mut root = item(body, &mut context, false, 0)?;
     root.refresh_seconds = refresh_seconds;
     if needs_state && initial.is_none() {
         initial = Some(Box::new(crate::state::Model::empty()));
@@ -642,7 +643,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 child.tag_name().namespace() == n.tag_name().namespace(),
                 "unexpected priority child namespace"
             );
-            children.push(item(child, context, true, depth + 3, None, vec![])?);
+            children.push(item(child, context, true, depth + 3)?);
         }
         ensure!(!children.is_empty(), "empty looping priority sequence");
         classes.push(Class {
@@ -721,70 +722,21 @@ fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
-fn animation(n: Node) -> bool {
+fn is_animation(n: Node) -> bool {
     matches!(
         n.tag_name().name(),
         "animate" | "set" | "animateColor" | "animateMotion" | "transitionFilter"
     )
 }
 
-// Keep the animation in the par for endsync and timing references. Compile
-// its effect into the target's tracks so rendering and audio need no lookup.
-fn animation_targets<'a, 'i>(
-    selected: &[Node<'a, 'i>],
-    ids: &HashMap<&str, usize>,
-    media_ids: &HashMap<&str, Option<roxmltree::NodeId>>,
-) -> Result<HashMap<roxmltree::NodeId, Vec<crate::layout::Animation<'a, 'i>>>> {
-    let mut targets = HashMap::new();
-    for &node in selected.iter().filter(|n| animation(**n)) {
-        let id = node
-            .attribute("targetElement")
-            .context("parallel animation requires targetElement")?;
-        let Some(&index) = ids.get(id) else {
-            ensure!(
-                !media_ids.contains_key(id),
-                "animation target {id} must be in the same selected par"
-            );
-            // An unresolved IDREF contributes timing but has no visual effect.
-            continue;
-        };
-        let target = selected[index];
-        ensure!(
-            matches!(
-                target.tag_name().name(),
-                "brush" | "smilText" | "img" | "video" | "audio" | "ref" | "text" | "textstream"
-            ),
-            "animation target {id} must be media"
-        );
-        ensure!(
-            !node.has_attribute("expr"),
-            "conditional parallel animations are unsupported"
-        );
-        let origin = clock(target.attribute("begin").unwrap_or("0"))
-            .context("parallel animation target needs an offset start")?;
-        targets
-            .entry(target.id())
-            .or_insert_with(Vec::new)
-            .push(crate::layout::Animation {
-                node,
-                origin: Some(origin),
-            });
-    }
-    Ok(targets)
-}
-
-fn item<'a, 'i>(
-    n: Node<'a, 'i>,
+fn interval(
+    n: Node,
     context: &mut ParseContext,
     sequential: bool,
-    depth: usize,
     siblings: Option<&HashMap<&str, usize>>,
-    extra: Vec<crate::layout::Animation<'a, 'i>>,
 ) -> Result<Item> {
     let epoch = context.epoch;
-    let mut sync = EndSync::Last;
     let name = n.tag_name().name();
-    ensure!(depth < 64, "timing tree exceeds 64 levels");
     let mut extra_times = Vec::new();
     let mut timing = |key: &str| -> Result<Option<Time>> {
         let Some(value) = n.attribute(key) else {
@@ -867,6 +819,54 @@ fn item<'a, 'i>(
             Some(count)
         }
     };
+    if is_animation(n) && dur.is_none() {
+        dur = Some(match name {
+            "set" => Tick::MAX,
+            "transitionFilter" => 1000,
+            _ => bail!("animation requires dur"),
+        });
+    }
+    Ok(Item {
+        templates: None,
+        guard: context.schema.guard(n),
+        initial: None,
+        publish: None,
+        cues: Box::default(),
+        node: n.id(),
+        restart: restart(n)?,
+        min,
+        max,
+        fill: fill_behavior(n)?,
+        end_sync: EndSync::Last,
+        refresh_seconds: None,
+        begin,
+        end,
+        extra_times: extra_times.into_boxed_slice(),
+        dur,
+        repetitions,
+        repeat_dur,
+        kind: Kind::Seq(Vec::new()),
+    })
+}
+
+fn item(n: Node, context: &mut ParseContext, sequential: bool, depth: usize) -> Result<Item> {
+    let mut timing = interval(n, context, sequential, None)?;
+    populate(n, context, depth, &mut timing, vec![])?;
+    Ok(timing)
+}
+
+fn populate<'a, 'i>(
+    n: Node<'a, 'i>,
+    context: &mut ParseContext,
+    depth: usize,
+    timing: &mut Item,
+    extra: Vec<crate::layout::Animation<'a, 'i>>,
+) -> Result<()> {
+    let name = n.tag_name().name();
+    ensure!(depth < 64, "timing tree exceeds 64 levels");
+    let mut sync = EndSync::Last;
+    let mut dur = timing.dur;
+    let end = timing.end;
     let media = matches!(
         name,
         "audio" | "video" | "img" | "ref" | "text" | "textstream"
@@ -884,18 +884,11 @@ fn item<'a, 'i>(
         };
     let dynamic_url = templates.as_ref().is_some_and(|t| t.source.is_some());
     let mut cues = Vec::new();
-    let kind = if animation(n) {
+    let kind = if is_animation(n) {
         ensure!(
             n.parent_element().is_some_and(|p| p.has_tag_name("par")),
             "explicit animation requires a par"
         );
-        if dur.is_none() {
-            dur = Some(match name {
-                "set" => Tick::MAX,
-                "transitionFilter" => 1000,
-                _ => bail!("animation requires dur"),
-            });
-        }
         Kind::Seq(Vec::new())
     } else if matches!(name, "setvalue" | "delvalue" | "newvalue") {
         Kind::Edit(Box::new(context.schema.edit(n)?))
@@ -907,7 +900,7 @@ fn item<'a, 'i>(
                 branch.tag_name().namespace() == n.tag_name().namespace(),
                 "unexpected switch namespace"
             );
-            choices.push(item(branch, context, false, depth + 1, None, vec![])?);
+            choices.push(item(branch, context, false, depth + 1)?);
         }
         Kind::Choice(choices)
     } else if name == "prefetch" {
@@ -1155,7 +1148,6 @@ fn item<'a, 'i>(
             n,
             &["begin", "end", "dur", "repeatCount", "repeatDur", "endsync"],
         )?;
-        let mut children = Vec::new();
         let mut selected = context.tests.children(n)?;
         let mut policies = Vec::new();
         let concurrent = matches!(name, "par" | "excl");
@@ -1196,23 +1188,44 @@ fn item<'a, 'i>(
                 }
             }
         }
-        let mut targeted = if name == "par" {
-            animation_targets(&selected, &ids, &context.media_ids)?
-        } else {
-            HashMap::new()
-        };
-        for c in selected {
+        // Resolve all sibling timing before compiling the media's tracks.
+        // The scheduler keeps the same intervals, including pending events.
+        let mut children = Vec::with_capacity(selected.len());
+        for &c in &selected {
             ensure!(
                 c.tag_name().namespace() == n.tag_name().namespace()
                     && c.tag_name().name() != "body",
                 "unexpected child of <{name}>"
             );
-            let mut child = item(
+            let mut child = interval(c, context, !concurrent, concurrent.then_some(&ids))?;
+            if name == "excl" && !c.has_attribute("begin") {
+                child.begin = Time::Indefinite;
+            }
+            children.push(child);
+        }
+        let order = if concurrent {
+            sync_order(&children)?
+        } else {
+            vec![]
+        };
+        let mut targeted = if name == "par" && selected.iter().copied().any(is_animation) {
+            animation::animation_targets(
+                &selected,
+                &ids,
+                &context.media_ids,
+                &children,
+                &order,
+                dur.unwrap_or(Tick::MAX),
+            )?
+        } else {
+            HashMap::new()
+        };
+        for (c, child) in selected.into_iter().zip(&mut children) {
+            populate(
                 c,
                 context,
-                !concurrent,
                 depth + 1,
-                concurrent.then_some(&ids),
+                child,
                 targeted.remove(&c.id()).unwrap_or_default(),
             )?;
             // In a par the wrapper begins with its parent, independently of
@@ -1230,16 +1243,10 @@ fn item<'a, 'i>(
                 }
                 child.cues = own.into_boxed_slice();
             }
-            if name == "excl" && !c.has_attribute("begin") {
-                child.begin = Time::Indefinite;
-            }
-            children.push(child);
         }
         if name == "excl" {
-            sync_order(&children)?;
             Kind::Exclusive(children, policies)
         } else if name == "par" {
-            let order = sync_order(&children)?;
             Kind::Par(children, order)
         } else {
             Kind::Seq(children)
@@ -1282,27 +1289,12 @@ fn item<'a, 'i>(
         });
     }
     cues.sort_by_key(|c| c.begin);
-    Ok(Item {
-        templates,
-        guard: context.schema.guard(n),
-        initial: None,
-        publish: None,
-        cues: cues.into_boxed_slice(),
-        node: n.id(),
-        restart: restart(n)?,
-        min,
-        max,
-        fill: fill_behavior(n)?,
-        end_sync: sync,
-        refresh_seconds: None,
-        begin,
-        end,
-        extra_times: extra_times.into_boxed_slice(),
-        dur,
-        repetitions,
-        repeat_dur,
-        kind,
-    })
+    timing.templates = templates;
+    timing.cues = cues.into_boxed_slice();
+    timing.end_sync = sync;
+    timing.dur = dur;
+    timing.kind = kind;
+    Ok(())
 }
 
 impl Item {

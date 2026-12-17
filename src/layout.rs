@@ -3,7 +3,9 @@ mod alignment;
 mod sound;
 pub use sound::Sound;
 mod animation;
-pub(crate) use animation::{Animation, SampleTime, children as animation_children};
+pub(crate) use animation::{
+    Animation, SampleTime, Window as AnimationWindow, children as animation_children,
+};
 mod pan_zoom;
 mod placement;
 use alignment::{Alignment, Points};

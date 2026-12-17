@@ -135,6 +135,15 @@ impl<'a> Active<'a> {
         Self::new(item, base, limit).boundary(true, false)
     }
 
+    pub(crate) fn resolved_end(
+        item: &'a Item,
+        start: Tick,
+        end: Tick,
+        limit: Tick,
+    ) -> Option<Tick> {
+        Self::interval(item, start, end, limit).boundary(true, false)
+    }
+
     fn interval(item: &'a Item, start: Tick, end: Tick, parent_limit: Tick) -> Self {
         let repeat_end = item
             .repeat_dur

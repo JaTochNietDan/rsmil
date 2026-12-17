@@ -3737,3 +3737,124 @@ fn held_brush_keeps_group_motion_and_freezes_nested_effects() {
         assert_eq!(next, wake);
     }
 }
+
+#[test]
+fn animation_syncbases_resolve_forward_chains_active_end_and_early_cutoff() {
+    let xml = r#"<smil><body><par>
+      <animate id="fade" targetElement="ad" attributeName="mediaOpacity" from="1" to="0"
+               begin="ad.end-1s" end="ad.end-250ms" dur="1s" fill="freeze"/>
+      <set targetElement="ad" attributeName="mediaOpacity" begin="fade.end" dur="100ms" to="10%"/>
+      <img id="ad" src="card" begin="lead.end+250ms" dur="2s" repeatCount="1.5" max="2500ms"/>
+      <brush id="lead" dur="500ms" min="750ms"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    for (ms, expected) in [
+        (1000, 1.),
+        (2500, 1.),
+        (3000, 0.5),
+        (3250, 0.1),
+        (3350, 0.25),
+    ] {
+        let d = Fake::default();
+        settle(&mut Active::new(&root, 0, Tick::MAX), &d, ms);
+        let mut v = d.last_visual.get().unwrap();
+        v.paused = Some((Pause::Show, v.started));
+        assert_eq!(v.offset, ms - 1000);
+        scene.animate(&mut v);
+        assert_eq!(v.region.media_opacity, Some(expected), "{ms}");
+    }
+}
+
+#[test]
+fn parallel_effects_follow_wallclock_and_retriggered_targets() {
+    for start in ["wallclock(2025-03-02T13:00:01Z)", "accesskey(x)", "1s;4s"] {
+        let xml = format!(
+            r#"<smil><body><par dur="10s">
+          <transitionFilter targetElement="ad" type="audioVisualFade" begin="ad.begin+250ms" dur="1s"/>
+          <video id="ad" src="clip" begin="{start}" dur="1500ms"/>
+          <set targetElement="ad" attributeName="soundLevel" begin="ad.begin" end="ad.end-500ms" to="50%"/>
+        </par></body></smil>"#
+        );
+        let (root, scene) =
+            playlist::parse_scene(&xml, &Url::parse("file:///show.smil").unwrap(), epoch())
+                .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&root, 0, Tick::MAX);
+        settle(&mut a, &d, 0);
+        for at in [1000, 4000] {
+            if start == "accesskey(x)" {
+                a.input(timing::Input::Key('x'), at);
+            } else if at > 1000 && start.starts_with("wallclock") {
+                break;
+            }
+            settle(&mut a, &d, at);
+            let mut v = d.last_visual.take().unwrap();
+            v.paused = Some((
+                Pause::Show,
+                v.started + std::time::Duration::from_millis(750),
+            ));
+            assert_eq!(scene.animate(&mut v).2.opacity, 0.5);
+            let sound = d.last_sound.borrow().clone().unwrap();
+            assert!((sound.level_at(750, 0, 1500) - 0.25).abs() < 1e-6);
+            assert_eq!(sound.level_at(1250, 0, 1500), 1.);
+            settle(&mut a, &d, at + 1500);
+        }
+    }
+}
+
+#[test]
+fn dependent_animation_wins_ties_and_uses_parent_cutoff() {
+    let xml = r#"<smil><body><par dur="2s">
+       <brush id="b" dur="10s"/>
+       <set targetElement="b" attributeName="color" begin="base.begin" dur="500ms" to="red"/>
+       <set id="base" targetElement="b" attributeName="color" begin="b.end-1s" dur="1s" to="blue"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&root, 0, Tick::MAX), &d, 0);
+    use eframe::egui::Color32;
+    for (t, color) in [
+        (999, Color32::TRANSPARENT),
+        (1000, Color32::RED),
+        (1500, Color32::BLUE),
+    ] {
+        let mut v = d.last_inline.get().unwrap();
+        v.paused = Some((Pause::Show, v.started + std::time::Duration::from_millis(t)));
+        assert_eq!(scene.animate(&mut v).0, Some(color));
+    }
+}
+
+#[test]
+fn independent_wallclock_effect_and_target_share_document_time_on_late_join() {
+    let xml = r#"<smil><body><par begin="500ms">
+        <animate targetElement="b" attributeName="mediaOpacity" from="0" to="1"
+            begin="wallclock(2025-03-02T07:00:01.250-06:00)" dur="1s"/>
+        <brush id="b" begin="wallclock(2025-03-02T13:00:01Z)" dur="2s"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&root, 0, Tick::MAX), &d, 1750);
+    let mut v = d.last_inline.get().unwrap();
+    v.paused = Some((Pause::Show, v.started));
+    scene.animate(&mut v);
+    assert_eq!(v.region.media_opacity, Some(0.5));
+}
+
+#[test]
+fn unrelated_effect_clocks_and_dynamic_endings_are_not_guessed() {
+    for timing in [
+        r#"begin="accesskey(k)""#,
+        r#"begin="a.end-1s""#,
+        r#"begin="a.begin" end="a.end""#,
+        r#"begin="a.begin;a.begin+1s""#,
+    ] {
+        let body = format!(
+            r#"<par><audio id="a" src="music"/>
+            <set targetElement="a" attributeName="soundLevel" to="50%" {timing}/></par>"#
+        );
+        assert!(parse(&body).is_err(), "{timing}");
+    }
+}

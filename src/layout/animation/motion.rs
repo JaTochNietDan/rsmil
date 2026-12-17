@@ -438,7 +438,7 @@ mod tests {
         Route::parse(
             Animation {
                 node: doc.root_element().first_element_child().unwrap(),
-                origin: None,
+                window: None,
             },
             vec2(400., 200.),
         )

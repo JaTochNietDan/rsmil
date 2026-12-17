@@ -8,11 +8,18 @@ use eframe::egui::Color32;
 pub(super) use motion::Motion;
 use roxmltree::Node;
 
-/// The target's simple time zero on the animation's parent timeline.
+/// A sibling animation projected onto its target's active timeline.
+#[derive(Clone, Copy)]
+pub(crate) struct Window {
+    pub begin: Tick,
+    pub span: Option<Tick>,
+    pub order: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Animation<'a, 'i> {
     pub node: Node<'a, 'i>,
-    pub origin: Option<Tick>,
+    pub window: Option<Window>,
 }
 
 impl<'a, 'i> std::ops::Deref for Animation<'a, 'i> {
@@ -35,7 +42,7 @@ pub(crate) fn children<'a, 'i>(
                 "nested animation must target its parent"
             );
         }
-        extra.push(Animation { node, origin: None });
+        extra.push(Animation { node, window: None });
     }
 
     Ok(extra)
@@ -85,7 +92,7 @@ impl Spline {
 pub(super) struct Track<T> {
     begin: Tick,
     parallel: bool,
-    order: u32,
+    order: u64,
     dur: Tick,
     count: f64,
     freeze: bool,
@@ -147,7 +154,7 @@ struct Layers {
 }
 
 impl Layers {
-    fn pop(&mut self, track: impl Fn(usize) -> (Tick, u32), reverse: bool) -> Option<usize> {
+    fn pop(&mut self, track: impl Fn(usize) -> (Tick, u64), reverse: bool) -> Option<usize> {
         let edge = |r: &std::ops::Range<usize>| if reverse { r.end - 1 } else { r.start };
         let local = if self.local.is_empty() {
             false
@@ -296,7 +303,10 @@ impl<T: Copy> Track<T> {
                 "unsupported animation attribute {attr}"
             );
         }
-        let begin = clock(n.attribute("begin").unwrap_or("0"))?;
+        let begin = match n.window {
+            Some(w) => w.begin,
+            None => clock(n.attribute("begin").unwrap_or("0"))?,
+        };
         let dur = match n.attribute("dur") {
             None | Some("indefinite") if set => Tick::MAX,
             Some(v) => clock(v)?,
@@ -319,12 +329,22 @@ impl<T: Copy> Track<T> {
                 c
             }
         };
-        for (value, origin) in [(repeat_dur, 0), (n.attribute("end"), begin)] {
-            if let Some(v) = value.filter(|v| *v != "indefinite") {
-                let span = clock(v)? - origin;
-                ensure!(span > 0, "animation end must follow begin");
-                count = count.min(span as f64 / dur as f64);
-            }
+        let end_span = if let Some(w) = n.window {
+            w.span
+        } else {
+            n.attribute("end")
+                .filter(|v| *v != "indefinite")
+                .map(clock)
+                .transpose()?
+                .map(|end| end - begin)
+        };
+        let repeat_span = repeat_dur
+            .filter(|v| *v != "indefinite")
+            .map(clock)
+            .transpose()?;
+        for span in [repeat_span, end_span].into_iter().flatten() {
+            ensure!(span > 0, "animation end must follow begin");
+            count = count.min(span as f64 / dur as f64);
         }
         let mode = n
             .attribute("calcMode")
@@ -440,9 +460,9 @@ impl<T: Copy> Track<T> {
         };
         Ok(Self {
             splines,
-            begin: begin - n.origin.unwrap_or_default(),
-            parallel: n.origin.is_some(),
-            order: n.id().get(),
+            begin,
+            parallel: n.window.is_some(),
+            order: n.window.map_or(u64::from(n.id().get()) << 32, |w| w.order),
             dur,
             count,
             freeze,
@@ -459,7 +479,7 @@ impl<T: Copy> Track<T> {
         tracks.sort_unstable_by_key(Self::key);
     }
 
-    pub(super) fn key(&self) -> (bool, Tick, u32) {
+    pub(super) fn key(&self) -> (bool, Tick, u64) {
         (self.parallel, self.begin, self.order)
     }
 
@@ -498,7 +518,7 @@ impl<T: Copy> Track<T> {
         }
     }
 
-    fn priority(&self) -> (Tick, u32) {
+    fn priority(&self) -> (Tick, u64) {
         (self.begin, self.order)
     }
 
