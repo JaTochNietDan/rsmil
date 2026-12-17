@@ -45,7 +45,6 @@ enum Shape {
 
 pub struct Area {
     pub node: NodeId,
-    pub href: Option<String>,
     pub nohref: bool,
     pub key: Option<char>,
     pub tab: u16,
@@ -87,7 +86,83 @@ fn offset(value: &str, intervals: &Intervals) -> Result<Tick> {
     clock(v)
 }
 
+pub fn destination<'a>(n: Node<'a, '_>) -> Result<Option<&'a str>> {
+    n.attribute("href")
+        .map(|value| {
+            value
+                .strip_prefix('#')
+                .filter(|id| !id.is_empty())
+                .context("links require a local #target")
+        })
+        .transpose()
+}
+
+fn controls(n: Node) -> Result<(Option<char>, u16)> {
+    let key = n
+        .attribute("accesskey")
+        .map(|s| {
+            let mut chars = s.chars();
+            let key = chars.next().context("empty link accesskey")?;
+            ensure!(
+                chars.next().is_none(),
+                "link accesskey requires one character"
+            );
+            Ok::<_, anyhow::Error>(key)
+        })
+        .transpose()?;
+    let tab = n.attribute("tabindex").unwrap_or("0").parse()?;
+
+    Ok((key, tab))
+}
+
+pub fn validate_link(n: Node) -> Result<()> {
+    crate::playlist::attributes(
+        n,
+        &[
+            "href",
+            "accesskey",
+            "tabindex",
+            "alt",
+            "title",
+            "actuate",
+            "fill",
+        ],
+    )?;
+    ensure!(
+        !n.ancestors().skip(1).any(|a| a.has_tag_name("a")),
+        "nested links are invalid"
+    );
+    destination(n)?.context("a link requires href")?;
+    controls(n)?;
+    ensure!(
+        n.attribute("actuate").unwrap_or("onRequest") == "onRequest",
+        "only onRequest link activation is supported"
+    );
+    ensure!(
+        n.attribute("fill").unwrap_or("auto") == "auto",
+        "link fill must be auto"
+    );
+    Ok(())
+}
+
 impl Area {
+    pub fn enclosing(media: Node) -> Result<Option<Self>> {
+        let Some(n) = media.ancestors().find(|a| a.has_tag_name("a")) else {
+            return Ok(None);
+        };
+        let (key, tab) = controls(n)?;
+        Ok(Some(Self {
+            node: n.id(),
+            nohref: false,
+            key,
+            tab,
+            begin: 0,
+            end: Tick::MAX,
+            shape: Shape::All,
+            coords: Vec::new(),
+        }))
+    }
+
     pub fn parse(parent: Node) -> Result<Vec<Self>> {
         let mut intervals = Intervals::new();
         let mut areas = Vec::new();
@@ -150,35 +225,14 @@ impl Area {
                 !nohref || !n.has_attribute("href"),
                 "area cannot have both href and nohref"
             );
-            let href = n
-                .attribute("href")
-                .map(|s| {
-                    s.strip_prefix('#')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .context("area links require a local #target")
-                })
-                .transpose()?;
-            let key = n
-                .attribute("accesskey")
-                .map(|s| {
-                    let mut chars = s.chars();
-                    let key = chars.next().context("empty area accesskey")?;
-                    ensure!(
-                        chars.next().is_none(),
-                        "area accesskey requires one character"
-                    );
-                    Ok::<_, anyhow::Error>(key)
-                })
-                .transpose()?;
-            let tab = n.attribute("tabindex").unwrap_or("0").parse()?;
+            destination(n)?;
+            let (key, tab) = controls(n)?;
             areas.push(Self {
                 node: n.id(),
                 begin,
                 end,
                 shape,
                 coords,
-                href,
                 nohref,
                 key,
                 tab,

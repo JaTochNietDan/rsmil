@@ -172,7 +172,14 @@ impl Tests {
                 };
                 node = choice;
             }
-            if node.tag_name().name() != "switch" {
+            if node.has_tag_name("a")
+                && node.tag_name().namespace() == parent.tag_name().namespace()
+            {
+                // A link is transparent to seq, par, excl and sibling syncbases.
+                // Check ancestry before descending, even across timing containers.
+                crate::area::validate_link(node)?;
+                nodes.extend(self.children(node)?);
+            } else if node.tag_name().name() != "switch" {
                 nodes.push(node);
             }
         }

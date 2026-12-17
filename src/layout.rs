@@ -184,6 +184,7 @@ struct Plane {
 }
 
 pub struct Scene {
+    pub link_labels: HashMap<roxmltree::NodeId, String>,
     pub areas: HashMap<roxmltree::NodeId, Vec<crate::area::Area>>,
     planes: Vec<Plane>,
     motions: HashMap<roxmltree::NodeId, animation::Motion>,
@@ -196,6 +197,7 @@ impl Default for Scene {
         Self {
             planes: vec![Plane::default()],
             areas: HashMap::new(),
+            link_labels: HashMap::new(),
             crops: HashMap::new(),
             motions: HashMap::new(),
             animations: HashMap::new(),
@@ -634,7 +636,13 @@ impl Layout {
         n: Node,
         media: Option<crate::playlist::MediaType>,
     ) -> Result<Region> {
-        let areas = crate::area::Area::parse(n)?;
+        let mut areas = crate::area::Area::parse(n)?;
+        // Explicit areas (including nohref masks) precede the enclosing link.
+        if media != Some(crate::playlist::MediaType::Audio)
+            && let Some(link) = crate::area::Area::enclosing(n)?
+        {
+            areas.push(link);
+        }
         if !areas.is_empty() {
             ensure!(
                 media != Some(crate::playlist::MediaType::Audio),

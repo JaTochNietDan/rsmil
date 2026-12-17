@@ -2000,3 +2000,91 @@ fn hotspot_events_are_resolvable_and_links_validate_their_destination() {
         assert!(parse(body).is_err());
     }
 }
+
+#[test]
+fn enclosing_link_keeps_parallel_sync_and_shares_one_activation() {
+    let xml = r##"<smil><body><par dur="5s">
+      <switch><a href="#missing" systemRequired="unsupported"><img src="hidden"/></a>
+      <a id="link" title="Show offer" alt="Offer" href="#offer" tabindex="2" accesskey="x" actuate="onRequest">
+        <img id="first" src="first" dur="1s"><area nohref="nohref" coords="0,0,10,10"/></img>
+        <seq begin="first.end"><video src="second" dur="1s"/></seq>
+      </a></switch>
+      <img src="offer" id="offer" begin="indefinite" dur="0.2s"/>
+      <img src="hint" begin="link.focusInEvent" dur="0.1s"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    assert_eq!(scene.areas.len(), 2);
+    assert_eq!(scene.link_labels.values().next().unwrap(), "Show offer");
+    let link = scene.areas.values().next().unwrap().last().unwrap().node;
+    assert!(
+        scene
+            .areas
+            .values()
+            .any(|areas| areas.len() == 2 && areas[0].nohref)
+    );
+    for areas in scene.areas.values() {
+        let area = areas.last().unwrap();
+        assert_eq!((area.node, area.key, area.tab), (link, Some('x'), 2));
+    }
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    assert_eq!(d.starts.borrow().len(), 1);
+    a.input(timing::Input::Focus(link), 100);
+    settle(&mut a, &d, 100);
+    settle(&mut a, &d, 200);
+    settle(&mut a, &d, 1000);
+    a.input(timing::Input::Activate(link), 1200);
+    settle(&mut a, &d, 1200);
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|v| v.0.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "file:///first",
+            "file:///hint",
+            "file:///second",
+            "file:///offer"
+        ]
+    );
+}
+
+#[test]
+fn enclosing_link_preserves_sequential_order_and_xml_base() {
+    let item = parse(
+        r##"<par dur="4s"><seq>
+    <a href="#offer" xml:base="assets/"><img src="one" dur="1s"/><img src="two" dur="1s"/></a>
+    <img src="three" dur="1s"/></seq>
+    <brush id="offer" begin="indefinite" dur="1s"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (i, suffix) in ["assets/one", "assets/two", "/three"].iter().enumerate() {
+        settle(&mut a, &d, i as Tick * 1000);
+        assert_eq!(d.starts.borrow().len(), i + 1);
+        assert!(d.starts.borrow()[i].0.ends_with(suffix));
+    }
+}
+
+#[test]
+fn enclosing_link_validates_nesting_and_destination() {
+    for body in [
+        r#"<a><img src="a"/></a>"#,
+        r##"<a href="#missing"><img src="a"/></a>"##,
+        r##"<a href="#x"><seq><a href="#x"><img src="a"/></a></seq></a>"##,
+        r#"<a href="https://example.org/"><img src="a"/></a>"#,
+        r##"<a href="#x" actuate="onLoad"><img src="a"/></a>"##,
+    ] {
+        assert!(
+            parse(&format!(
+                r#"<par>{body}<brush id="x" begin="indefinite"/></par>"#
+            ))
+            .is_err(),
+            "{body}"
+        );
+    }
+}

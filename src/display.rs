@@ -754,7 +754,16 @@ impl Presentation {
             if Arc::ptr_eq(&state.scene, &self.scene)
                 && let Some(router) = &mut state.router
             {
-                router.route(ui, &hits, self.fullscreen);
+                let focused = router.route(ui, &hits, self.fullscreen);
+                drop(state);
+                if let Some(id) = focused
+                    && let Some(label) = self.scene.link_labels.get(&id)
+                    && let Some(hit) = hits
+                        .iter()
+                        .find(|h| h.node == Some(id) && h.visible.is_positive())
+                {
+                    input::focus_label(ui, label, hit.visible);
+                }
             }
         }
         let visible = !self.previous.is_empty();

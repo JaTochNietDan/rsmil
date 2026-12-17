@@ -179,6 +179,7 @@ pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
             && matches!(
                 node.tag_name().name(),
                 "switch"
+                    | "a"
                     | "seq"
                     | "par"
                     | "excl"
@@ -337,7 +338,7 @@ pub fn parse_scene(
         n.is_element()
             && matches!(
                 n.tag_name().name(),
-                "img" | "video" | "audio" | "ref" | "smilText" | "brush" | "area" | "anchor"
+                "img" | "video" | "audio" | "ref" | "smilText" | "brush" | "area" | "anchor" | "a"
             )
     }) {
         if let Some(id) = n
@@ -362,8 +363,26 @@ pub fn parse_scene(
     let mut root = item(body, &mut context, false, 0, None)?;
     root.refresh_seconds = refresh_seconds;
     let mut links = HashMap::new();
+    let mut bound = std::collections::HashSet::new();
     for area in context.layout.scene.areas.values().flatten() {
-        if let Some(id) = area.href.as_deref() {
+        // Several visual children can share one wrapper and activation.
+        if !bound.insert(area.node) {
+            continue;
+        }
+        let node = doc.get_node(area.node).context("unknown link")?;
+        if let Some(label) = ["title", "alt"]
+            .iter()
+            .filter_map(|&attr| node.attribute(attr))
+            .map(str::trim)
+            .find(|label| !label.is_empty())
+        {
+            context
+                .layout
+                .scene
+                .link_labels
+                .insert(area.node, label.chars().take(128).collect());
+        }
+        if let Some(id) = crate::area::destination(node)? {
             links
                 .entry(id)
                 .or_insert_with(Vec::new)
@@ -382,7 +401,7 @@ pub fn parse_scene(
             }
         }
         root.bind_links(&doc, &mut links, false)?;
-        ensure!(links.is_empty(), "missing or inactive area target");
+        ensure!(links.is_empty(), "missing or inactive link target");
     }
     Ok((root, context.layout.scene))
 }

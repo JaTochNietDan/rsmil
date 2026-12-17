@@ -175,7 +175,7 @@ impl Router {
         }
     }
 
-    pub fn route(&mut self, ui: &egui::Ui, hits: &[Hit], fullscreen: bool) {
+    pub fn route(&mut self, ui: &egui::Ui, hits: &[Hit], fullscreen: bool) -> Option<NodeId> {
         if let Some(id) = self.focus
             && !hits
                 .iter()
@@ -210,8 +210,42 @@ impl Router {
                     );
                 }
             }
+            return Some(id);
         }
+        None
     }
+}
+
+pub(super) fn focus_label(ui: &egui::Ui, label: &str, focus: Rect) {
+    use egui::{Color32, FontId, TextFormat, text::LayoutJob};
+    let screen = ui.max_rect();
+    if screen.width() < 80. || screen.height() < 56. {
+        return;
+    }
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = screen.width() - 48.;
+    job.wrap.max_rows = 1;
+    job.append(
+        label,
+        0.,
+        TextFormat::simple(FontId::proportional(16.), Color32::WHITE),
+    );
+    let painter = ui.painter();
+    let galley = painter.layout_job(job);
+    let mut center = screen.center();
+    let inset = 18. + galley.size().y / 2.;
+    center.y = if focus.center().y > center.y {
+        screen.top() + inset
+    } else {
+        screen.bottom() - inset
+    };
+    let rect = Rect::from_center_size(center, galley.size());
+    painter.rect_filled(
+        rect.expand2(egui::vec2(12., 6.)),
+        6.,
+        Color32::from_black_alpha(228),
+    );
+    painter.galley(rect.min, galley, Color32::WHITE);
 }
 
 #[cfg(test)]
