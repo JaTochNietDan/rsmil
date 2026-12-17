@@ -759,3 +759,190 @@ fn syncbase_forecast_is_only_used_for_negative_offsets() {
     assert_eq!(a.step(4500, &d).unwrap(), Step::Wake(5500));
     assert_eq!(d.starts.borrow()[2], ("file:///demo/after".into(), 0));
 }
+
+// Deliver same-timestamp event chains as the scheduler would, with a guard
+// against an accidental zero-delay wake loop.
+fn settle(active: &mut Active<'_>, d: &Fake, now: Tick) -> Step {
+    for _ in 0..16 {
+        match active.step(now, d).unwrap() {
+            Step::Wake(at) if at <= now => continue,
+            other => return other,
+        }
+    }
+    panic!("event chain did not settle at {now}");
+}
+
+#[test]
+fn observed_begin_and_end_events_use_dispatch_time_and_keep_delayed_cues() {
+    let item = parse(
+        r#"<par>
+        <img src="before" begin="movie.beginEvent - 0.25s" end="movie.endEvent + 250ms"/>
+        <video src="movie" id="movie" begin="1s" dur="2s"/>
+        <img src="after" begin="movie.endEvent+500ms" dur="1s"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(1000));
+    assert_eq!(settle(&mut a, &d, 1100), Step::Wake(3000));
+    assert_eq!(d.starts.borrow()[1], ("file:///demo/before".into(), 250));
+    assert_eq!(settle(&mut a, &d, 3010), Step::Wake(3260));
+    assert_eq!(settle(&mut a, &d, 3260), Step::Wake(3510));
+    assert_eq!(settle(&mut a, &d, 3510), Step::Wake(4510));
+    assert_eq!(settle(&mut a, &d, 4510), Step::Done(4510));
+}
+
+#[test]
+fn repeat_number_counts_boundaries_and_includes_a_partial_final_iteration() {
+    let item = parse(
+        r#"<par>
+        <img src="caption" begin="loop.repeat(2)+100ms" dur="200ms"/>
+        <img src="absent" begin="loop.repeat(3)" dur="5s"/>
+        <video id="loop" src="ad" dur="1s" repeatCount="2.5"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 1000),
+        (1000, 2000),
+        (2000, 2100),
+        (2100, 2300),
+        (2300, 2500),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next));
+    }
+    assert_eq!(settle(&mut a, &d, 2500), Step::Done(2500));
+    assert_eq!(d.starts.borrow().len(), 4);
+    assert!(d.starts.borrow()[3].0.ends_with("caption"));
+}
+
+#[test]
+fn repeated_events_respect_inherited_restart_and_parent_reset() {
+    for (policy, count) in [("always", 6), ("whenNotActive", 4), ("never", 2)] {
+        let item = parse(&format!(
+            r#"<par restartDefault="{policy}" dur="4s" repeatCount="2">
+          <video id="a" src="ad" dur="1s" repeatCount="4"/>
+          <img src="label" begin="a.repeatEvent" dur="1.5s"/>
+        </par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for t in 0..=16 {
+            settle(&mut a, &d, t * 500);
+        }
+        assert_eq!(
+            d.starts
+                .borrow()
+                .iter()
+                .filter(|(url, _)| url.ends_with("label"))
+                .count(),
+            count,
+            "{policy}"
+        );
+    }
+}
+
+#[test]
+fn delayed_repeats_do_not_overwrite_each_other() {
+    let item = parse(
+        r#"<par><video id="a" src="ad" dur="1s" repeatCount="3"/>
+        <img src="label" begin="a.repeat + 1.5s" dur="2s"/></par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for t in 0..=10 {
+        settle(&mut a, &d, t * 500);
+    }
+    assert_eq!(settle(&mut a, &d, 5500), Step::Done(5500));
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .filter(|(url, _)| url.ends_with("label"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn natural_repeat_events_wait_for_the_next_iteration() {
+    let item = parse(
+        r#"<par><video id="clip" src="ad" repeatCount="2"/>
+        <img src="label" begin="clip.repeat(1)" dur="1s"/></par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(Tick::MAX));
+    d.eof.set(true);
+    assert_eq!(a.step(1700, &d).unwrap(), Step::Wake(1700));
+    d.eof.set(false);
+    assert_eq!(settle(&mut a, &d, 1700), Step::Wake(2700));
+    assert_eq!(d.starts.borrow().len(), 3);
+    assert_eq!(settle(&mut a, &d, 2700), Step::Wake(Tick::MAX));
+    d.eof.set(true);
+    assert_eq!(settle(&mut a, &d, 4200), Step::Done(4200));
+}
+
+#[test]
+fn late_join_skips_unobserved_repeats_and_endsync_distinguishes_unresolved_children() {
+    for (rule, result) in [
+        ("last", Step::Done(3000)),
+        ("all", Step::Wake(Tick::MAX)),
+        ("pending", Step::Wake(Tick::MAX)),
+    ] {
+        let item = parse(&format!(
+            r#"<par endsync="{rule}"><video id="a" src="ad" dur="1s" repeatCount="3"/>
+            <img id="pending" src="missed" begin="a.repeat(1)" dur="1s"/>
+            <img begin="indefinite" src="never" dur="1s"/></par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        assert_eq!(settle(&mut a, &d, 2200), Step::Wake(3000));
+        assert_eq!(settle(&mut a, &d, 3000), result);
+        assert_eq!(d.starts.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn malformed_event_and_restart_values_are_rejected() {
+    for attr in [
+        r#"begin="a.repeat(-1)""#,
+        r#"begin="a.repeat(2.5)""#,
+        r#"begin="a.repeat()""#,
+        r#"begin="a.repeat(1)+""#,
+        r#"restart="sometimes""#,
+        r#"restartDefault="default""#,
+    ] {
+        assert!(
+            parse(&format!(
+                r#"<par><img id="a" src="a"/><img src="b" {attr}/></par>"#
+            ))
+            .is_err(),
+            "{attr}"
+        );
+    }
+}
+
+#[test]
+fn one_event_can_schedule_both_boundaries_and_never_suppresses_future_delays() {
+    let item = parse(
+        r#"<par><video id="ad" src="ad" dur="1s" repeatCount="3"/>
+        <img src="label" restart="never" begin="ad.repeat+1.5s" end="ad.repeat+1.75s"/></par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for t in [0, 1000, 2000] {
+        settle(&mut a, &d, t);
+    }
+    assert_eq!(settle(&mut a, &d, 2500), Step::Wake(2750));
+    assert_eq!(settle(&mut a, &d, 2750), Step::Wake(3000));
+    assert_eq!(settle(&mut a, &d, 3000), Step::Done(3000));
+}

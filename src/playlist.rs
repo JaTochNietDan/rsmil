@@ -51,6 +51,7 @@ fn fill_behavior(n: Node) -> Result<Fill> {
 pub enum EndSync {
     #[default]
     Last,
+    All,
     First,
     Child(usize),
 }
@@ -64,7 +65,8 @@ fn end_sync(n: Node, selected: &[Node]) -> Result<EndSync> {
         "endsync requires a parallel container"
     );
     match value {
-        "last" | "all" => Ok(EndSync::Last),
+        "last" => Ok(EndSync::Last),
+        "all" => Ok(EndSync::All),
         "first" => Ok(EndSync::First),
         _ => {
             let id = value
@@ -84,7 +86,36 @@ fn end_sync(n: Node, selected: &[Node]) -> Result<EndSync> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    Always,
+    WhenNotActive,
+    Never,
+}
+
+fn restart(n: Node) -> Result<Restart> {
+    let parse = |value: &str| {
+        Ok(match value {
+            "always" => Restart::Always,
+            "never" => Restart::Never,
+            "whenNotActive" => Restart::WhenNotActive,
+            _ => bail!("invalid restart behavior {value}"),
+        })
+    };
+    let inherited = n
+        .ancestors()
+        .filter_map(|node| node.attribute("restartDefault"))
+        .find(|v| *v != "inherit")
+        .unwrap_or("always");
+    let default = parse(inherited)?;
+    match n.attribute("restart") {
+        None | Some("default") => Ok(default),
+        Some(v) => parse(v),
+    }
+}
+
 pub struct Item {
+    pub restart: Restart,
     pub fill: Fill,
     pub end_sync: EndSync,
     pub min: Tick,
@@ -144,8 +175,10 @@ pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
         {
             continue;
         }
-        if matches!(a.name(), "min" | "max" | "fill" | "fillDefault")
-            && a.namespace().is_none()
+        if matches!(
+            a.name(),
+            "min" | "max" | "fill" | "fillDefault" | "restart" | "restartDefault"
+        ) && a.namespace().is_none()
             && allowed.contains(&"dur")
         {
             if a.name() == "fillDefault" {
@@ -347,6 +380,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         classes.push(Class {
             window,
             sequence: Item {
+                restart: Restart::Always,
                 fill: Fill::Remove,
                 end_sync: EndSync::Last,
                 min: 0,
@@ -388,10 +422,10 @@ fn media_url(n: Node, base: &Url) -> Result<Url> {
 // Compute a dependency order once. Keep the actual children in document
 // order for simultaneous starts, endsync IDs, and lookahead.
 fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
-    if !items
-        .iter()
-        .any(|i| matches!(i.begin, Time::Sync { .. }) || matches!(i.end, Some(Time::Sync { .. })))
-    {
+    if !items.iter().any(|i| {
+        matches!(i.begin, Time::Sync { .. } | Time::Indefinite)
+            || matches!(i.end, Some(Time::Sync { .. }))
+    }) {
         return Ok(Vec::new());
     }
     let mut dependents = vec![Vec::new(); items.len()];
@@ -644,6 +678,7 @@ fn item(
         }
     };
     Ok(Item {
+        restart: restart(n)?,
         min,
         max,
         fill: fill_behavior(n)?,

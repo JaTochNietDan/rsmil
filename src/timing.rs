@@ -59,13 +59,28 @@ pub fn clock(s: &str) -> Result<Tick> {
     decimal(s, 1000)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Begin,
+    End,
+    Repeat(Option<u64>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Point {
+    Begin,
+    End,
+    Event(Event),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Time {
+    Indefinite,
     Offset(Tick),
     Document(Tick),
     Sync {
         sibling: usize,
-        end: bool,
+        point: Point,
         offset: Tick,
     },
 }
@@ -94,14 +109,29 @@ impl Time {
         siblings: Option<&std::collections::HashMap<&str, usize>>,
     ) -> Result<Self> {
         let s = s.trim();
-        for (symbol, end) in [(".begin", false), (".end", true)] {
-            let Some((id, tail)) = s.rsplit_once(symbol) else {
-                continue;
+        if s == "indefinite" {
+            return Ok(Self::Indefinite);
+        }
+        // A decimal offset can itself contain a dot. Scan from the right
+        // until we encounter a supported time symbol.
+        for (index, _) in s.rmatch_indices('.').take(2) {
+            let id = &s[..index];
+            let rest = &s[index + 1..];
+            let split = rest.find(['+', '-']).unwrap_or(rest.len());
+            let (symbol, tail) = rest.split_at(split);
+            let point = match symbol.trim_end() {
+                "begin" => Point::Begin,
+                "end" => Point::End,
+                "beginEvent" => Point::Event(Event::Begin),
+                "endEvent" => Point::Event(Event::End),
+                "repeatEvent" | "repeat" => Point::Event(Event::Repeat(None)),
+                value if value.starts_with("repeat(") && value.ends_with(')') => {
+                    let number = &value[7..value.len() - 1];
+                    ensure!(digits(number), "invalid repeat iteration");
+                    Point::Event(Event::Repeat(Some(number.parse()?)))
+                }
+                _ => continue,
             };
-            let tail = tail.trim_start();
-            if !tail.is_empty() && !tail.starts_with(['+', '-']) {
-                continue;
-            }
             let id = id.replace(r"\.", ".").replace(r"\-", "-");
             let sibling = *siblings
                 .context("syncbase timing requires a parallel parent")?
@@ -115,7 +145,7 @@ impl Time {
             };
             return Ok(Self::Sync {
                 sibling,
-                end,
+                point,
                 offset,
             });
         }
@@ -126,6 +156,7 @@ impl Time {
         match self {
             Self::Offset(n) => base.saturating_add(n),
             Self::Document(n) => n,
+            Self::Indefinite => Tick::MAX,
             Self::Sync { .. } => {
                 unreachable!("resolve sibling references in the parallel container")
             }

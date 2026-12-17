@@ -1,5 +1,6 @@
 use crate::playlist::{EndSync, Fill, Item, Kind, MediaType};
-use crate::timing::{Tick, Time};
+mod events;
+use crate::timing::{Point, Tick, Time};
 use anyhow::{Context, Result};
 use url::Url;
 pub trait Decoder {
@@ -75,7 +76,10 @@ enum State<'a> {
         child: Option<Box<Active<'a>>>,
     },
     Priority(crate::priority::Running<'a>),
-    Par(Vec<Option<Active<'a>>>),
+    Par {
+        children: Vec<Option<Active<'a>>>,
+        events: Option<Box<events::Events>>,
+    },
     Done(Tick),
 }
 
@@ -149,15 +153,29 @@ impl<'a> Active<'a> {
 
     fn sync_time(time: Time, base: Tick, children: &[Option<Self>]) -> Option<Tick> {
         match time {
+            Time::Indefinite
+            | Time::Sync {
+                point: Point::Event(_),
+                ..
+            } => None,
             Time::Sync {
                 sibling,
-                end,
+                point,
                 offset,
             } => children[sibling]
                 .as_ref()?
-                .boundary(end, offset < 0)
+                .boundary(matches!(point, Point::End), offset < 0)
                 .map(|t| t.saturating_add(offset)),
             _ => Some(time.resolve(base)),
+        }
+    }
+
+    fn set_end(&mut self, end: Tick) {
+        self.waiting_end = false;
+        self.active_end = self.active_end.min(end.max(self.earliest_end));
+        self.limit = self.limit.min(self.active_end);
+        if !matches!(self.item.fill, Fill::Freeze | Fill::Hold) {
+            self.visual_end = self.active_end.max(self.earliest_end);
         }
     }
 
@@ -180,12 +198,7 @@ impl<'a> Active<'a> {
             };
             if let Some(child) = &mut children[i] {
                 if let Some(end) = end {
-                    child.waiting_end = false;
-                    child.active_end = child.active_end.min(end.max(child.earliest_end));
-                    child.limit = child.limit.min(child.active_end);
-                    if !matches!(child.item.fill, Fill::Freeze | Fill::Hold) {
-                        child.visual_end = child.active_end.max(child.earliest_end);
-                    }
+                    child.set_end(end);
                     changed = true;
                 }
             } else if let Some(start) = Self::sync_time(item.begin, base, children) {
@@ -274,7 +287,9 @@ impl<'a> Active<'a> {
                 return Ok(self.finish(self.active_end));
             }
             // Compute the current iteration directly, including on a late join or resume.
-            let phase = (i128::from(now) - i128::from(self.anchor)) % i128::from(period);
+            let elapsed = i128::from(now) - i128::from(self.anchor);
+            self.iteration = (elapsed / i128::from(period)) as u64;
+            let phase = elapsed % i128::from(period);
             self.start = now - phase as Tick;
             self.limit = self.active_end.min(self.start.saturating_add(period));
             self.gap.clear();
@@ -374,7 +389,10 @@ impl<'a> Active<'a> {
                         Self::bind(&mut children, items, order, self.start, self.limit);
                         children
                     };
-                    State::Par(children)
+                    State::Par {
+                        children,
+                        events: (!order.is_empty()).then(|| Box::new(events::Events::new(items))),
+                    }
                 }
             };
         }
@@ -483,7 +501,15 @@ impl<'a> Active<'a> {
                 };
                 return running.step(schedule, now, self.limit, decoder);
             }
-            State::Par(children) => {
+            State::Par { children, events } => {
+                let Kind::Par(items, order) = &self.item.kind else {
+                    unreachable!()
+                };
+                if let Some(events) = events
+                    && events.deliver(children, items, self.start, self.limit, now)
+                {
+                    Self::bind(children, items, order, self.start, self.limit);
+                }
                 let mut wake: Option<Tick> = None;
                 let mut last = self.start;
                 let sync = if self.item.dur.is_some() || self.item.end.is_some() {
@@ -495,12 +521,21 @@ impl<'a> Active<'a> {
                 let mut boundaries_changed = false;
                 for (index, slot) in children.iter_mut().enumerate() {
                     let Some(child) = slot else {
-                        wake.get_or_insert(self.limit);
+                        if sync == EndSync::All
+                            || sync == EndSync::First
+                            || sync == EndSync::Child(index)
+                        {
+                            wake.get_or_insert(self.limit);
+                        }
                         continue;
                     };
                     let done = matches!(child.state, State::Done(_));
                     let forecast = child.forecast;
-                    match child.step(now, decoder)? {
+                    let step = child.step(now, decoder)?;
+                    if let Some(events) = events {
+                        events.observe(index, child, &step, now);
+                    }
+                    match step {
                         Step::Wake(t) => wake = Some(wake.map_or(t, |v| v.min(t))),
                         Step::Done(t) => {
                             last = last.max(t);
@@ -515,14 +550,22 @@ impl<'a> Active<'a> {
                 if let Some(end) = cutoff {
                     return Ok(self.complete(end.max(self.start)));
                 }
+                if let Some(events) = events
+                    && events.apply_ends(children)
+                {
+                    Self::bind(children, items, order, self.start, self.limit);
+                    return Ok(Step::Wake(now));
+                }
                 // Natural media and container ends become available at runtime.
                 // Re-enter at this timestamp so a forward reference never costs
                 // an extra timer interval or causes unrelated layers to restart.
-                if boundaries_changed
-                    && let Kind::Par(items, order) = &self.item.kind
-                    && Self::bind(children, items, order, self.start, self.limit)
+                if boundaries_changed && Self::bind(children, items, order, self.start, self.limit)
                 {
                     return Ok(Step::Wake(now));
+                }
+                if let Some(at) = events.as_ref().and_then(|e| e.next()) {
+                    let t = at.max(now).min(self.limit);
+                    wake = Some(wake.map_or(t, |v| v.min(t)));
                 }
                 if let Some(t) = wake {
                     return Ok(Step::Wake(t));
@@ -560,7 +603,7 @@ impl<'a> Active<'a> {
                 child.collect_frames();
                 self.held.append(&mut child.held);
             }
-            State::Par(children) => {
+            State::Par { children, .. } => {
                 for mut child in children.into_iter().flatten() {
                     child.collect_frames();
                     self.held.append(&mut child.held);
