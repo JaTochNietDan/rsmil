@@ -85,6 +85,7 @@ pub enum Point {
 pub enum Input {
     Key(char),
     Activate(roxmltree::NodeId),
+    Traverse(roxmltree::NodeId),
     Enter(roxmltree::NodeId),
     Leave(roxmltree::NodeId),
     Focus(roxmltree::NodeId),

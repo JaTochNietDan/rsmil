@@ -216,12 +216,30 @@ impl Events {
         !self.inputs.is_empty()
     }
 
-    pub fn input(&mut self, input: Input, now: Tick) {
-        if let Some(listeners) = self.inputs.get(&input) {
+    pub fn awaits(&self, links: &super::Traversals) -> bool {
+        !links.is_empty() && self.inputs.keys().any(|input| links.contains(input))
+    }
+
+    pub fn input(&mut self, signal: super::Signal, now: Tick) {
+        let mut notify = |listeners: &Vec<(usize, bool, Tick)>| {
             for &(index, end, offset) in listeners {
                 self.times[index].insert(end, now.saturating_add(offset));
             }
             self.dirty = true;
+        };
+        match signal {
+            super::Signal::User(input) => {
+                if let Some(listeners) = self.inputs.get(&input) {
+                    notify(listeners);
+                }
+            }
+            super::Signal::Automatic(links) => {
+                for (input, listeners) in &self.inputs {
+                    if links.contains(input) {
+                        notify(listeners);
+                    }
+                }
+            }
         }
     }
 

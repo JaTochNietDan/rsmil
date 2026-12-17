@@ -85,9 +85,9 @@ impl<'a> Running<'a> {
         }
         Ok(())
     }
-    pub fn input(&mut self, input: crate::timing::Input, now: Tick) {
+    pub fn input(&mut self, input: crate::player::Signal, now: Tick) {
         if let Some(child) = &mut self.child {
-            child.input(input, now);
+            child.dispatch(input, now);
         }
     }
 
@@ -97,6 +97,7 @@ impl<'a> Running<'a> {
         now: Tick,
         limit: Tick,
         decoder: &dyn Decoder,
+        pending: &mut crate::player::Traversals,
     ) -> Result<Step> {
         let instant = schedule
             .epoch
@@ -125,7 +126,7 @@ impl<'a> Running<'a> {
                 self.iteration_start = now;
                 Box::new(Active::new(&schedule.classes[index].sequence, now, limit))
             });
-            match child.step(now, decoder)? {
+            match child.step_inner(now, decoder, pending)? {
                 Step::Wake(t) => boundary = boundary.min(t),
                 Step::Done(_) => {
                     self.child = None;

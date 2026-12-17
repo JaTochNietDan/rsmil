@@ -48,8 +48,9 @@ pub struct Area {
     pub nohref: bool,
     pub key: Option<char>,
     pub tab: u16,
-    begin: Tick,
-    end: Tick,
+    pub automatic: bool,
+    pub begin: Tick,
+    pub end: Tick,
     shape: Shape,
     coords: Vec<Length>,
 }
@@ -115,6 +116,14 @@ fn controls(n: Node) -> Result<(Option<char>, u16)> {
     Ok((key, tab))
 }
 
+fn automatic(n: Node) -> Result<bool> {
+    match n.attribute("actuate").unwrap_or("onRequest") {
+        "onRequest" => Ok(false),
+        "onLoad" if n.has_attribute("href") => Ok(true),
+        _ => bail!("expected onRequest or onLoad with a destination"),
+    }
+}
+
 pub fn validate_link(n: Node) -> Result<()> {
     crate::playlist::attributes(
         n,
@@ -134,10 +143,7 @@ pub fn validate_link(n: Node) -> Result<()> {
     );
     destination(n)?.context("a link requires href")?;
     controls(n)?;
-    ensure!(
-        n.attribute("actuate").unwrap_or("onRequest") == "onRequest",
-        "only onRequest link activation is supported"
-    );
+    automatic(n)?;
     ensure!(
         n.attribute("fill").unwrap_or("auto") == "auto",
         "link fill must be auto"
@@ -146,12 +152,20 @@ pub fn validate_link(n: Node) -> Result<()> {
 }
 
 impl Area {
+    pub fn temporal(&self) -> bool {
+        self.automatic && self.coords.is_empty()
+    }
+
     pub fn enclosing(media: Node) -> Result<Option<Self>> {
         let Some(n) = media.ancestors().find(|a| a.has_tag_name("a")) else {
             return Ok(None);
         };
+        if automatic(n)? {
+            return Ok(None);
+        }
         let (key, tab) = controls(n)?;
         Ok(Some(Self {
+            automatic: false,
             node: n.id(),
             nohref: false,
             key,
@@ -184,6 +198,7 @@ impl Area {
                     "title",
                     "href",
                     "nohref",
+                    "actuate",
                     "accesskey",
                     "tabindex",
                 ],
@@ -227,7 +242,9 @@ impl Area {
             );
             destination(n)?;
             let (key, tab) = controls(n)?;
+            let automatic = automatic(n)?;
             areas.push(Self {
+                automatic,
                 node: n.id(),
                 begin,
                 end,

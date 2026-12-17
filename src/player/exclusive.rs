@@ -3,7 +3,7 @@
 use super::{Active, Decoder, Step, events::Events};
 use crate::{
     playlist::{EndSync, Item, Restart},
-    timing::{Input, Tick},
+    timing::Tick,
 };
 use anyhow::{Result, bail};
 use std::collections::VecDeque;
@@ -114,10 +114,10 @@ impl<'a> Running<'a> {
             limit,
         }
     }
-    pub fn input(&mut self, input: Input, now: Tick) {
+    pub fn input(&mut self, input: super::Signal, now: Tick) {
         self.events.input(input, now);
         if let Some(p) = &mut self.current {
-            p.child.input(input, now.saturating_sub(p.delay));
+            p.child.dispatch(input, now.saturating_sub(p.delay));
         }
     }
     pub fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
@@ -229,7 +229,13 @@ impl<'a> Running<'a> {
         wake
     }
 
-    pub fn step(&mut self, now: Tick, decoder: &dyn Decoder, sync: EndSync) -> Result<Step> {
+    pub fn step(
+        &mut self,
+        now: Tick,
+        decoder: &dyn Decoder,
+        pending: &mut super::Traversals,
+        sync: EndSync,
+    ) -> Result<Step> {
         let mut wake = self.limit;
         // An interval ending at the requested start no longer arbitrates
         // against that request, including after a late join.
@@ -265,7 +271,10 @@ impl<'a> Running<'a> {
             let step = if now >= end {
                 Step::Done(end)
             } else {
-                match p.child.step(now.saturating_sub(p.delay), decoder)? {
+                match p
+                    .child
+                    .step_inner(now.saturating_sub(p.delay), decoder, pending)?
+                {
                     Step::Wake(t) => Step::Wake(t.saturating_add(p.delay).min(end)),
                     Step::Done(t) => Step::Done(t.saturating_add(p.delay)),
                 }
@@ -285,7 +294,10 @@ impl<'a> Running<'a> {
         {
             return Ok(Step::Done(self.last));
         }
-        if self.events.changed() || (self.current.is_none() && !self.queue.is_empty()) {
+        if self.events.awaits(pending)
+            || self.events.changed()
+            || (self.current.is_none() && !self.queue.is_empty())
+        {
             return Ok(Step::Wake(now));
         }
         if let Some((at, _)) = self.events.request() {

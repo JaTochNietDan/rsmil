@@ -645,7 +645,8 @@ impl Layout {
         }
         if !areas.is_empty() {
             ensure!(
-                media != Some(crate::playlist::MediaType::Audio),
+                media != Some(crate::playlist::MediaType::Audio)
+                    || areas.iter().all(crate::area::Area::temporal),
                 "spatial areas require visual media"
             );
             self.scene.areas.insert(n.id(), areas);

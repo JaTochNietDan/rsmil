@@ -1,9 +1,17 @@
 use crate::playlist::{EndSync, Fill, Item, Kind, MediaType};
 mod events;
 pub mod exclusive;
-use crate::timing::Tick;
+use crate::timing::{Input, Tick};
 use anyhow::{Context, Result};
 use url::Url;
+pub(crate) type Traversals = std::collections::HashSet<Input>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Signal<'a> {
+    User(Input),
+    Automatic(&'a Traversals),
+}
+
 pub trait Decoder {
     fn continuous(&self) -> bool {
         false
@@ -62,6 +70,7 @@ pub struct Active<'a> {
     visual_end: Tick,
     transition_end: Option<Tick>,
     iteration: u64,
+    next_cue: usize,
     start: Tick,
     limit: Tick,
     state: State<'a>,
@@ -129,6 +138,7 @@ impl<'a> Active<'a> {
             item,
             anchor: start,
             iteration: 0,
+            next_cue: 0,
             active_end,
             waiting_end: false,
             forecast: None,
@@ -193,14 +203,18 @@ impl<'a> Active<'a> {
         Ok(())
     }
 
-    pub fn input(&mut self, input: crate::timing::Input, now: Tick) {
+    pub fn input(&mut self, input: Input, now: Tick) {
+        self.dispatch(Signal::User(input), now)
+    }
+
+    pub(crate) fn dispatch(&mut self, input: Signal, now: Tick) {
         if now < self.start || now >= self.limit || matches!(self.state, State::Done(_)) {
             return;
         }
         for (end, t) in self.item.times() {
             if end
                 && let crate::timing::Time::Input(trigger, offset) = t
-                && trigger == input
+                && matches!(input,Signal::User(value) if trigger==value)
             {
                 self.set_end(now.saturating_add(offset));
             }
@@ -208,7 +222,7 @@ impl<'a> Active<'a> {
         match &mut self.state {
             State::Seq {
                 child: Some(child), ..
-            } => child.input(input, now),
+            } => child.dispatch(input, now),
             State::Priority(running) => running.input(input, now),
             State::Exclusive(running) => running.input(input, now),
             State::Par { children, events } => {
@@ -216,7 +230,7 @@ impl<'a> Active<'a> {
                     events.input(input, now);
                 }
                 for child in children.iter_mut().flatten() {
-                    child.input(input, now);
+                    child.dispatch(input, now);
                 }
             }
             _ => {}
@@ -224,6 +238,23 @@ impl<'a> Active<'a> {
     }
 
     pub fn step(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
+        // Deliver only after the full tree has advanced. A target that precedes
+        // its source in document order must see the same activation as one after it.
+        let mut pending = Traversals::new();
+        let step = self.step_inner(now, decoder, &mut pending)?;
+        if pending.is_empty() || matches!(step, Step::Done(_)) {
+            return Ok(step);
+        }
+        self.dispatch(Signal::Automatic(&pending), now);
+        Ok(Step::Wake(now))
+    }
+
+    pub(crate) fn step_inner(
+        &mut self,
+        now: Tick,
+        decoder: &dyn Decoder,
+        pending: &mut Traversals,
+    ) -> Result<Step> {
         for frames in [&mut self.held, &mut self.gap] {
             frames.retain_mut(|frame| match frame.finished() {
                 Ok(done) => !done,
@@ -233,7 +264,7 @@ impl<'a> Active<'a> {
                 }
             });
         }
-        let step = match self.advance(now, decoder) {
+        let step = match self.advance(now, decoder, pending) {
             Err(err) if matches!(self.item.kind, Kind::Media { .. } | Kind::Prefetch(_)) => {
                 decoder.failed(err);
                 // Preserve scheduled boundaries. An indefinite failed source has
@@ -259,6 +290,14 @@ impl<'a> Active<'a> {
         // frames are retained until the extended end, without restarting media.
         Ok(match step {
             Step::Done(t) if now < t => Step::Wake(t),
+            Step::Wake(t) if !matches!(self.state, State::New | State::Done(_)) => {
+                let next = self
+                    .item
+                    .cues
+                    .get(self.next_cue)
+                    .map_or(t, |cue| self.start.saturating_add(cue.begin).min(t));
+                Step::Wake(next)
+            }
             other => other,
         })
     }
@@ -290,7 +329,12 @@ impl<'a> Active<'a> {
         }
     }
 
-    fn advance(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
+    fn advance(
+        &mut self,
+        now: Tick,
+        decoder: &dyn Decoder,
+        pending: &mut Traversals,
+    ) -> Result<Step> {
         if let State::Done(t) = self.state {
             return Ok(Step::Done(t));
         }
@@ -306,6 +350,7 @@ impl<'a> Active<'a> {
             let elapsed = i128::from(now) - i128::from(self.anchor);
             self.iteration = (elapsed / i128::from(period)) as u64;
             let phase = elapsed % i128::from(period);
+            self.next_cue = 0;
             self.start = now - phase as Tick;
             self.limit = self.active_end.min(self.start.saturating_add(period));
             self.gap.clear();
@@ -318,6 +363,18 @@ impl<'a> Active<'a> {
         }
         if now < self.start {
             return Ok(Step::Wake(self.start.min(self.limit)));
+        }
+        // Exclusive pause subtracts suspended time before reaching this point.
+        // Late joins skip expired areas. Retrying a decoder never rewinds cues.
+        while let Some(cue) = self.item.cues.get(self.next_cue) {
+            let elapsed = now.saturating_sub(self.start);
+            if elapsed < cue.begin {
+                break;
+            }
+            self.next_cue += 1;
+            if elapsed < cue.end && (!cue.wrapper || self.iteration == 0) {
+                pending.insert(Input::Traverse(cue.node));
+            }
         }
         let retrying = if let State::Retry(at) = self.state {
             if now < at {
@@ -476,7 +533,7 @@ impl<'a> Active<'a> {
                         self.gap.clear();
                         self.transition_end = None;
                     }
-                    match active.step(now, decoder)? {
+                    match active.step_inner(now, decoder, pending)? {
                         Step::Wake(t) => {
                             if entering
                                 && let Some(url) =
@@ -531,6 +588,7 @@ impl<'a> Active<'a> {
                 match running.step(
                     now,
                     decoder,
+                    pending,
                     if fixed {
                         EndSync::Last
                     } else {
@@ -546,7 +604,7 @@ impl<'a> Active<'a> {
                 let Kind::Priority(schedule) = &self.item.kind else {
                     unreachable!()
                 };
-                return running.step(schedule, now, self.limit, decoder);
+                return running.step(schedule, now, self.limit, decoder, pending);
             }
             State::Par { children, events } => {
                 let Kind::Par(items, order) = &self.item.kind else {
@@ -573,7 +631,7 @@ impl<'a> Active<'a> {
                     };
                     let done = matches!(child.state, State::Done(_));
                     let forecast = child.forecast;
-                    let step = child.step(now, decoder)?;
+                    let step = child.step_inner(now, decoder, pending)?;
                     if let Some(events) = events {
                         events.observe(index, child, &step, now);
                     }
@@ -593,7 +651,8 @@ impl<'a> Active<'a> {
                     return Ok(self.complete(end.max(self.start)));
                 }
                 if let Some(events) = events
-                    && events.bind(children, items, order, now, boundaries_changed)
+                    && (events.bind(children, items, order, now, boundaries_changed)
+                        || events.awaits(pending))
                 {
                     return Ok(Step::Wake(now));
                 }
@@ -661,6 +720,7 @@ impl<'a> Active<'a> {
             self.iteration += 1;
             let remaining = self.item.repetitions.unwrap_or(f64::INFINITY) - self.iteration as f64;
             if remaining > 0. && elapsed > 0 && natural_end < self.active_end {
+                self.next_cue = 0;
                 self.start = natural_end;
                 if remaining < 1. {
                     self.limit = self

@@ -118,7 +118,15 @@ fn restart(n: Node) -> Result<Restart> {
     }
 }
 
+pub struct Cue {
+    pub node: roxmltree::NodeId,
+    pub begin: Tick,
+    pub end: Tick,
+    pub wrapper: bool,
+}
+
 pub struct Item {
+    pub cues: Box<[Cue]>,
     pub node: roxmltree::NodeId,
     pub restart: Restart,
     pub fill: Fill,
@@ -352,6 +360,7 @@ pub fn parse_scene(
         }
     }
     let mut context = ParseContext {
+        automatic: Default::default(),
         media_ids,
         resources: resources::Resources::new(base),
         epoch,
@@ -389,6 +398,14 @@ pub fn parse_scene(
                 .push(crate::timing::Input::Activate(area.node));
         }
     }
+    for &node in context.automatic.keys() {
+        let id = crate::area::destination(doc.get_node(node).context("unknown automatic link")?)?
+            .context("missing automatic destination")?;
+        links
+            .entry(id)
+            .or_default()
+            .push(crate::timing::Input::Traverse(node));
+    }
     if !links.is_empty() {
         let mut seen = std::collections::HashSet::new();
         for n in body.descendants().filter(Node::is_element) {
@@ -400,13 +417,59 @@ pub fn parse_scene(
                 ensure!(seen.insert(id), "ambiguous local link target {id}");
             }
         }
+        if !context.automatic.is_empty() {
+            check_traversals(&doc, &context.automatic)?;
+        }
         root.bind_links(&doc, &mut links, false)?;
         ensure!(links.is_empty(), "missing or inactive link target");
     }
     Ok((root, context.layout.scene))
 }
 
+// Reject cycles between automatic sources and their containing destinations.
+// Use an iterative sort so long chains don't consume the call stack.
+fn check_traversals(
+    doc: &Document,
+    sources: &HashMap<roxmltree::NodeId, roxmltree::NodeId>,
+) -> Result<()> {
+    let mut incoming = HashMap::new();
+    let mut edges = HashMap::<_, Vec<_>>::new();
+    for (&link, &source) in sources {
+        let target = crate::area::destination(doc.get_node(link).unwrap())?.unwrap();
+        incoming.entry(target).or_insert(0usize);
+        for parent in doc.get_node(source).unwrap().ancestors() {
+            if let Some(id) = parent
+                .attribute("id")
+                .or_else(|| parent.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+            {
+                edges.entry(id).or_default().push(target);
+                *incoming.entry(target).or_default() += 1;
+                incoming.entry(id).or_default();
+            }
+        }
+    }
+    let mut ready: Vec<_> = incoming
+        .iter()
+        .filter_map(|(&id, &count)| (count == 0).then_some(id))
+        .collect();
+    while let Some(id) = ready.pop() {
+        for &target in edges.get(id).into_iter().flatten() {
+            let count = incoming.get_mut(target).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                ready.push(target);
+            }
+        }
+    }
+    ensure!(
+        incoming.values().all(|&count| count == 0),
+        "cyclic automatic links"
+    );
+    Ok(())
+}
+
 struct ParseContext<'a, 'doc, 'input> {
+    automatic: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
     media_ids: HashMap<&'doc str, Option<roxmltree::NodeId>>,
     resources: resources::Resources<'a>,
@@ -469,6 +532,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         classes.push(Class {
             window,
             sequence: Item {
+                cues: Box::default(),
                 node: seq.id(),
                 restart: Restart::Always,
                 fill: Fill::Remove,
@@ -619,6 +683,7 @@ fn item(
         }
     };
     let media = matches!(name, "audio" | "video" | "img" | "ref");
+    let mut cues = Vec::new();
     let kind = if name == "prefetch" {
         attributes(
             n,
@@ -856,6 +921,21 @@ fn item(
                 depth + 1,
                 concurrent.then_some(&ids),
             )?;
+            // In a par the wrapper begins with its parent, independently of
+            // its children's begin offsets or unresolved start conditions.
+            if name == "par" && child.cues.iter().any(|c| c.wrapper) {
+                let mut own = Vec::new();
+                for mut cue in std::mem::take(&mut child.cues).into_vec() {
+                    if cue.wrapper {
+                        context.automatic.insert(cue.node, n.id());
+                        cue.wrapper = false;
+                        cues.push(cue);
+                    } else {
+                        own.push(cue);
+                    }
+                }
+                child.cues = own.into_boxed_slice();
+            }
             if name == "excl" && !c.has_attribute("begin") {
                 child.begin = Time::Indefinite;
             }
@@ -871,7 +951,44 @@ fn item(
             Kind::Seq(children)
         }
     };
+    if let Some(areas) = context.layout.scene.areas.get_mut(&n.id()) {
+        areas.retain(|area| {
+            if !area.automatic {
+                return true;
+            }
+            context.automatic.insert(area.node, n.id());
+            cues.push(Cue {
+                node: area.node,
+                begin: area.begin,
+                end: area.end,
+                wrapper: false,
+            });
+            false
+        });
+        if areas.is_empty() {
+            context.layout.scene.areas.remove(&n.id());
+        }
+    }
+    // A transparent wrapper has one begin, even if it encloses many siblings.
+    if let Some(link) = n
+        .ancestors()
+        .skip(1)
+        .take_while(|a| matches!(a.tag_name().name(), "a" | "switch" | "priorityClass"))
+        .find(|a| a.has_tag_name("a"))
+        && link.attribute("actuate") == Some("onLoad")
+        && let std::collections::hash_map::Entry::Vacant(entry) = context.automatic.entry(link.id())
+    {
+        entry.insert(n.id());
+        cues.push(Cue {
+            node: link.id(),
+            begin: 0,
+            end: Tick::MAX,
+            wrapper: true,
+        });
+    }
+    cues.sort_by_key(|c| c.begin);
     Ok(Item {
+        cues: cues.into_boxed_slice(),
         node: n.id(),
         restart: restart(n)?,
         min,
@@ -928,7 +1045,9 @@ impl Item {
     }
     pub fn inputs(&self, inputs: &mut std::collections::HashSet<crate::timing::Input>) {
         for (_, time) in self.times() {
-            if let Time::Input(input, _) = time {
+            if let Time::Input(input, _) = time
+                && !matches!(input, crate::timing::Input::Traverse(_))
+            {
                 inputs.insert(input);
             }
         }

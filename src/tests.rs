@@ -2077,7 +2077,7 @@ fn enclosing_link_validates_nesting_and_destination() {
         r##"<a href="#missing"><img src="a"/></a>"##,
         r##"<a href="#x"><seq><a href="#x"><img src="a"/></a></seq></a>"##,
         r#"<a href="https://example.org/"><img src="a"/></a>"#,
-        r##"<a href="#x" actuate="onLoad"><img src="a"/></a>"##,
+        r##"<a href="#x" actuate="unknown"><img src="a"/></a>"##,
     ] {
         assert!(
             parse(&format!(
@@ -2087,4 +2087,148 @@ fn enclosing_link_validates_nesting_and_destination() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn automatic_area_uses_media_time_rearms_per_repeat_and_needs_no_ui() {
+    let item = parse(
+        r##"<par>
+        <img id="target" begin="indefinite" dur="200ms" src="offer"/>
+        <audio src="song" dur="1s" repeatCount="2">
+          <area id="intro" begin="0" dur="300ms" actuate="onLoad" href="#target"/>
+          <area begin="intro.end+100ms" actuate="onLoad" href="#target"/>
+        </audio></par>"##,
+    )
+    .unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    assert!(inputs.is_empty());
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 200),
+        (100, 200),
+        (200, 400),
+        (400, 600),
+        (600, 1000),
+        (1000, 1200),
+        (1200, 1400),
+        (1400, 1600),
+        (1600, 2000),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "at {now}");
+    }
+    assert_eq!(settle(&mut a, &d, 2000), Step::Done(2000));
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .filter(|(url, _)| url.ends_with("offer"))
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn automatic_area_skips_expired_intervals_and_does_not_replay_on_poll() {
+    let item = parse(
+        r##"<par><img src="board" dur="5s">
+      <area begin="1s" end="2s" actuate="onLoad" href="#old"/>
+      <area begin="2s" end="4s" actuate="onLoad" href="#current"/>
+      </img>
+      <img id="old" begin="indefinite" src="old" dur="1s"/>
+      <img id="current" begin="indefinite" src="current" dur="1s"/>
+    </par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [2300, 2500, 3100] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(3300));
+    }
+    assert_eq!(settle(&mut a, &d, 3300), Step::Wake(5000));
+    assert_eq!(d.starts.borrow().len(), 2);
+    assert!(d.starts.borrow()[1].0.ends_with("current"));
+}
+
+#[test]
+fn automatic_link_uses_suspended_exclusive_clock() {
+    let item=parse(r##"<par><excl><priorityClass peers="pause">
+      <video begin="0" src="base" dur="3s"><area begin="1.5s" actuate="onLoad" href="#offer"/></video>
+      <img begin="1s" src="ad" dur="2s"/>
+    </priorityClass></excl>
+    <img id="offer" begin="indefinite" src="offer" dur="1s"/></par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 1000),
+        (1000, 3000),
+        (1500, 3000),
+        (3000, 3500),
+        (3500, 4500),
+        (4500, 5000),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "at {now}");
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn automatic_wrapper_fires_once_across_children_and_chains_to_another_link() {
+    let item=parse(r##"<par>
+      <a href="#first" actuate="onLoad"><brush dur="500ms" repeatCount="2"/><brush begin="200ms" dur="1s"/></a>
+      <img id="first" src="first" begin="indefinite" dur="300ms"><area actuate="onLoad" href="#second"/></img>
+      <img id="second" src="second" begin="indefinite" dur="100ms"/>
+    </par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [0, 100, 200, 300, 500, 1000, 1200] {
+        settle(&mut a, &d, now);
+    }
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn automatic_links_reject_cycles_missing_destinations_and_spatial_audio() {
+    for xml in [
+        r##"<par><img src="a" id="x" begin="indefinite"><area href="#x" actuate="onLoad"/></img></par>"##,
+        r##"<par><seq id="x" begin="indefinite"><a href="#y" actuate="onLoad"><img src="a"/></a></seq>
+        <video src="b" id="y" begin="indefinite"><area href="#x" actuate="onLoad"/></video></par>"##,
+        r##"<audio src="a"><area actuate="onLoad"/></audio>"##,
+        r##"<par><audio src="a"><area coords="0,0,20,20" href="#x" actuate="onLoad"/></audio><brush id="x" begin="indefinite"/></par>"##,
+    ] {
+        assert!(parse(xml).is_err(), "{xml}");
+    }
+}
+
+#[test]
+fn automatic_parallel_wrapper_begins_independently_of_child_delay() {
+    let item = parse(
+        r##"<par><a href="#offer" actuate="onLoad"><brush begin="1s" dur="1s"/></a>
+       <img id="offer" src="offer" begin="indefinite" dur="0.5s"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(500));
+    assert_eq!(d.starts.borrow().len(), 1);
+    assert_eq!(settle(&mut a, &d, 500), Step::Wake(1000));
+    assert_eq!(settle(&mut a, &d, 1000), Step::Wake(2000));
+}
+
+#[test]
+fn automatic_links_can_interrupt_exclusive_playback() {
+    let item = parse(
+        r##"<excl>
+      <img begin="0" src="a" dur="10s"><area actuate="onLoad" href="#b" begin="1s"/></img>
+      <img id="b" src="b" dur="500ms"/>
+    </excl>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(1000));
+    assert_eq!(settle(&mut a, &d, 1000), Step::Wake(1500));
+    assert_eq!(settle(&mut a, &d, 1500), Step::Done(1500));
+    assert_eq!(d.starts.borrow().len(), 2);
 }
