@@ -203,8 +203,8 @@ impl Playback for TextPlayback {
                 .duration_ms()
                 .unwrap_or(Tick::MAX)
                 .min(duration.saturating_sub(start).max(0));
-            if self.visual.natural_end && self.duration > 0 {
-                self.visual.duration = self.visual.duration.min(self.duration);
+            if self.duration > 0 {
+                self.visual.measure_duration(self.duration);
             }
             if let Some(display) = &self.display {
                 self.output = Some(display.inline(
@@ -443,9 +443,7 @@ impl Pipeline {
             }
             let remaining = Duration::from_nanos(end - clip.start_ns);
             self.expected_end = Instant::now().checked_add(remaining);
-            if let Some(output) = &self.output
-                && output.needs_duration()
-            {
+            if let Some(output) = &self.output {
                 output.set_remaining(remaining.as_millis() as Tick);
             }
         }
@@ -626,27 +624,34 @@ fn audio_filter(
     timing: fade::Timing,
 ) -> Result<(gst::Element, Option<fade::NaturalEnd>)> {
     let offset = timing.offset;
-    let time = move |t| crate::layout::SampleTime::new(t, timing.iteration_start);
+    let end = (timing.natural && (sound.animated() || sound.routing_animated() || sound.fading()))
+        .then(|| fade::NaturalEnd::new(timing.duration, sound.clip));
+    let measured = end.clone();
+    let time = move |t| {
+        crate::layout::SampleTime::new(t, timing.iteration_start).with_duration(
+            measured
+                .as_ref()
+                .map_or(timing.duration, fade::NaturalEnd::duration),
+        )
+    };
     let route = sound.routes_channels();
     let gain = sound.level_at(offset, timing.iteration_start, timing.duration);
     let volume = gst::ElementFactory::make("volume")
         .property("volume", gain)
         .build()?;
-    let end = if sound.fading() {
-        fade::install(&volume, sound.clone(), timing)?
-    } else {
-        if sound.animated() {
-            let envelope = sound.clone();
-            automate(
-                &volume,
-                sound.clip,
-                gain,
-                move |t| envelope.gain(time(t)),
-                |filter, v| filter.set_property("volume", v),
-            )?;
-        }
-        None
-    };
+    if sound.fading() {
+        fade::install(&volume, sound.clone(), timing, end.as_ref())?;
+    } else if sound.animated() {
+        let envelope = sound.clone();
+        let sample = time.clone();
+        automate(
+            &volume,
+            sound.clip,
+            gain,
+            move |t| envelope.gain(sample(t)),
+            |filter, v| filter.set_property("volume", v),
+        )?;
+    }
     if !route {
         return Ok((volume, end));
     }
@@ -879,6 +884,50 @@ mod tests {
                 assert!(
                     (f64::from(*sample) - expected).abs() < 4.,
                     "sample {index} got {frame:?} expected {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_duration_drives_targeted_fade_levels_and_stereo_routing() -> Result<()> {
+        use crate::playlist::{self, Kind};
+        let xml = r#"<smil><body><par>
+          <audio id="ad" src="test.wav" clipBegin="200ms"/>
+          <transitionFilter targetElement="ad" type="audioFade" mode="out" begin="ad.end-400ms" end="ad.end" dur="400ms" fill="freeze"/>
+          <set targetElement="ad" attributeName="soundAlign" begin="ad.end-600ms" to="right"/>
+          <set targetElement="ad" attributeName="soundLevel" begin="ad.begin" end="ad.end-600ms" to="50%"/>
+        </par></body></smil>"#;
+        let root = playlist::parse(xml, &Url::parse("file:///test.smil")?, chrono::Utc::now())?;
+        let Kind::Seq(items) = root.kind else {
+            panic!()
+        };
+        let Kind::Par(group, _) = &items[0].kind else {
+            panic!()
+        };
+        let Kind::Media { sound, .. } = &group[0].kind else {
+            panic!()
+        };
+        let timing = fade::Timing {
+            offset: 0,
+            iteration_start: 0,
+            duration: Tick::MAX,
+            natural: true,
+        };
+        let frames = decode_levels::<2>(&[6000, 12000], sound.clone(), true, Some(timing))?;
+        assert_eq!(frames.len(), 48000);
+        for (i, (_, [left, right])) in frames.into_iter().enumerate().skip(9600) {
+            // Routing follows buffer boundaries. Only check stable plateaus.
+            if i < 14400 {
+                assert_eq!([left, right], [3000, 6000]);
+            }
+            if i >= 28800 {
+                let expected = 12000. * (48000 - i) as f64 / 19200.;
+                assert_eq!(left, 0);
+                assert!(
+                    (f64::from(right) - expected).abs() < 4.,
+                    "{i}: {right} vs {expected}"
                 );
             }
         }

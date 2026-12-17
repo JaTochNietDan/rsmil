@@ -254,7 +254,8 @@ impl Sound {
     }
 
     pub fn level_at(&self, simple: Tick, iteration_start: Tick, duration: Tick) -> f64 {
-        let time = super::animation::SampleTime::new(simple, iteration_start);
+        let time =
+            super::animation::SampleTime::new(simple, iteration_start).with_duration(duration);
         let gain = self.gain(time);
         let Some(fades) = &self.fades else {
             return gain;

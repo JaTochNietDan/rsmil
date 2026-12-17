@@ -432,10 +432,10 @@ impl<'a> Active<'a> {
         region: crate::layout::Region,
         effects: crate::transition::Effects,
     ) -> crate::transition::Visual {
-        let natural_audio_end =
+        let natural_active_end =
             self.period.is_none() && self.item.end.is_none() && self.item.repetitions == Some(1.);
         crate::transition::Visual {
-            natural_audio_end,
+            natural_active_end,
             paused: None,
             simple_offset: now.saturating_sub(self.start),
             frozen_time: None,
@@ -449,12 +449,16 @@ impl<'a> Active<'a> {
             } else {
                 self.visual_end.saturating_sub(self.anchor)
             },
-            audio_duration: if self.active_end == Tick::MAX {
+            active_duration: if self.active_end == Tick::MAX {
                 Tick::MAX
             } else {
                 self.active_end.saturating_sub(self.anchor)
             },
-            natural_end: natural_audio_end && self.visual_end == self.active_end,
+            minimum_duration: self.earliest_end.saturating_sub(self.anchor),
+            natural_end: natural_active_end
+                && self.visual_end == self.active_end
+                && (self.visual_end == Tick::MAX
+                    || !matches!(self.item.fill, Fill::Freeze | Fill::Hold)),
         }
     }
 

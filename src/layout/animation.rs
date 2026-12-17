@@ -13,6 +13,8 @@ use roxmltree::Node;
 pub(crate) struct Window {
     pub begin: Tick,
     pub span: Option<Tick>,
+    pub from_end: bool,
+    pub end_offset: Option<Tick>,
     pub order: u64,
 }
 
@@ -91,7 +93,8 @@ impl Spline {
 #[derive(Clone)]
 pub(super) struct Track<T> {
     begin: Tick,
-    parallel: bool,
+    anchor: Anchor,
+    end_offset: Option<Tick>,
     order: u64,
     dur: Tick,
     count: f64,
@@ -112,6 +115,7 @@ pub(crate) struct SampleTime {
     simple: Tick,
     iteration: Tick,
     held: Option<Tick>,
+    duration: Tick,
 }
 
 impl SampleTime {
@@ -120,10 +124,17 @@ impl SampleTime {
             simple,
             iteration,
             held: None,
+            duration: Tick::MAX,
         }
     }
+    pub fn with_duration(mut self, duration: Tick) -> Self {
+        self.duration = duration;
+        self
+    }
+
     pub(super) fn visual(v: crate::transition::Visual) -> Self {
         let mut time = Self::new(v.simple_time(), v.offset.saturating_sub(v.simple_offset));
+        time.duration = v.active_duration;
         // Fill pins the media's own clock. A sibling can keep animating its
         // last frame until the parallel container releases the layer.
         if v.frozen_time.is_some() {
@@ -144,38 +155,46 @@ impl From<Tick> for SampleTime {
     }
 }
 
-// Keep two sorted runs and merge only the visible part of the stack.
-// A repeat changes their relative priority without rebuilding any tracks.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum Anchor {
+    Iteration,
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Sample {
+    at: Tick,
+    count: f64,
+}
+
+// Each anchor has a sorted run. Merge only visible tracks, without
+// rebuilding the stack when a loop starts or a decoder reports its end.
 #[derive(Clone)]
 struct Layers {
-    local: std::ops::Range<usize>,
-    parallel: std::ops::Range<usize>,
-    iteration: Tick,
+    runs: [std::ops::Range<usize>; 3],
 }
 
 impl Layers {
-    fn pop(&mut self, track: impl Fn(usize) -> (Tick, u64), reverse: bool) -> Option<usize> {
-        let edge = |r: &std::ops::Range<usize>| if reverse { r.end - 1 } else { r.start };
-        let local = if self.local.is_empty() {
-            false
-        } else if self.parallel.is_empty() {
-            true
-        } else {
-            let (start, id) = track(edge(&self.local));
-            let lhs = (start.saturating_add(self.iteration), id);
-            let rhs = track(edge(&self.parallel));
-            if reverse { lhs > rhs } else { lhs < rhs }
-        };
-        let range = if local {
-            &mut self.local
-        } else {
-            &mut self.parallel
-        };
-        if reverse {
-            range.next_back()
-        } else {
-            range.next()
+    fn pop(&mut self, key: impl Fn(usize) -> (Tick, u64), reverse: bool) -> Option<usize> {
+        let mut best = None;
+        for (i, r) in self.runs.iter().enumerate() {
+            if r.is_empty() {
+                continue;
+            }
+            let index = if reverse { r.end - 1 } else { r.start };
+            if best.is_none_or(|(_, prev)| {
+                if reverse {
+                    key(index) > key(prev)
+                } else {
+                    key(index) < key(prev)
+                }
+            }) {
+                best = Some((i, index));
+            }
         }
+        let r = &mut self.runs[best?.0];
+        if reverse { r.next_back() } else { r.next() }
     }
 }
 
@@ -461,7 +480,12 @@ impl<T: Copy> Track<T> {
         Ok(Self {
             splines,
             begin,
-            parallel: n.window.is_some(),
+            anchor: match n.window {
+                None => Anchor::Iteration,
+                Some(w) if w.from_end => Anchor::End,
+                Some(_) => Anchor::Start,
+            },
+            end_offset: n.window.and_then(|w| w.end_offset),
             order: n.window.map_or(u64::from(n.id().get()) << 32, |w| w.order),
             dur,
             count,
@@ -479,8 +503,8 @@ impl<T: Copy> Track<T> {
         tracks.sort_unstable_by_key(Self::key);
     }
 
-    pub(super) fn key(&self) -> (bool, Tick, u64) {
-        (self.parallel, self.begin, self.order)
+    pub(super) fn key(&self) -> (Anchor, Tick, u64) {
+        (self.anchor, self.begin, self.order)
     }
 
     fn layers<R>(
@@ -488,47 +512,79 @@ impl<T: Copy> Track<T> {
         time: SampleTime,
         track: impl Fn(&R) -> &Self,
     ) -> (Layers, Option<Tick>) {
-        let split = items.partition_point(|r| !track(r).parallel);
+        let split = items.partition_point(|r| track(r).anchor == Anchor::Iteration);
+        let exit = if items.last().is_some_and(|r| track(r).anchor == Anchor::End) {
+            items.partition_point(|r| track(r).anchor != Anchor::End)
+        } else {
+            items.len()
+        };
         let mut wake = None;
         let mut run = |range: std::ops::Range<usize>, now: Tick, running: bool| {
             let group = &items[range.clone()];
             let count = group.partition_point(|r| track(r).begin <= now);
             if running && let Some(next) = group.get(count) {
-                wake = wake.into_iter().chain(Some(track(next).begin - now)).min();
+                wake = wake
+                    .into_iter()
+                    .chain(Some(track(next).begin.saturating_sub(now)))
+                    .min();
             }
             range.start..range.start + count
         };
-        let local = run(0..split, time.simple, time.held.is_none());
-        let parallel = run(split..items.len(), time.active(), true);
-        (
-            Layers {
-                local,
-                parallel,
-                iteration: time.iteration,
+        let runs = [
+            run(0..split, time.simple, time.held.is_none()),
+            run(split..exit, time.active(), true),
+            if time.duration == Tick::MAX {
+                0..0
+            } else {
+                run(
+                    exit..items.len(),
+                    time.active().saturating_sub(time.duration),
+                    true,
+                )
             },
-            wake,
-        )
+        ];
+        (Layers { runs }, wake)
     }
 
-    fn local_time(&self, active: Tick, time: SampleTime) -> Tick {
-        if self.parallel {
-            active
-        } else {
-            active.saturating_sub(time.iteration).min(time.simple)
+    fn priority(&self, time: SampleTime) -> (Tick, u64) {
+        let origin = match self.anchor {
+            Anchor::Iteration => time.iteration,
+            Anchor::Start => 0,
+            Anchor::End => time.duration,
+        };
+        (origin.saturating_add(self.begin), self.order)
+    }
+
+    fn moment(&self, active: Tick, time: SampleTime) -> Option<Sample> {
+        let at = match self.anchor {
+            Anchor::Iteration => active.saturating_sub(time.iteration).min(time.simple),
+            Anchor::Start => active,
+            Anchor::End => active.saturating_sub(time.duration),
+        };
+        let mut count = self.count;
+        if let Some(offset) = self.end_offset
+            && time.duration != Tick::MAX
+        {
+            let span = time
+                .duration
+                .saturating_add(offset)
+                .saturating_sub(self.begin);
+            if span <= 0 {
+                return None;
+            }
+            count = count.min(span as f64 / self.dur as f64);
         }
+        (at >= self.begin
+            && (self.freeze || (at.saturating_sub(self.begin) as f64 / self.dur as f64) < count))
+            .then_some(Sample { at, count })
     }
 
-    fn priority(&self) -> (Tick, u64) {
-        (self.begin, self.order)
-    }
-
-    fn iteration(&self, time: Tick) -> f32 {
+    fn iteration(&self, sample: Sample) -> f32 {
         if !self.cumulative {
             return 0.;
         }
-        let completed = (time.saturating_sub(self.begin)) / self.dur;
-        // The frozen endpoint of an integer repeat belongs to its final iteration.
-        (completed as f64).min(self.count.ceil() - 1.) as f32
+        let completed = sample.at.saturating_sub(self.begin) / self.dur;
+        (completed as f64).min(sample.count.ceil() - 1.) as f32
     }
 
     // First find the last replacement. Frozen to-animations capture their
@@ -538,34 +594,29 @@ impl<T: Copy> Track<T> {
         time: SampleTime,
         mut base: V,
         track: impl Fn(&R) -> &Self,
-        mut sample: impl FnMut(&R, Tick, V) -> (V, Option<Tick>),
+        mut sample: impl FnMut(&R, Sample, V) -> (V, Option<Tick>),
     ) -> (V, Option<Tick>) {
         let (mut layers, mut wake) = Self::layers(tracks, time, &track);
-        let key = |i: usize| track(&tracks[i]).priority();
+        let key = |i: usize| track(&tracks[i]).priority(time);
         let mut remaining = layers.clone();
         let mut at = time.active();
         let mut snapshots = Vec::new();
         while let Some(i) = remaining.pop(key, true) {
             let t = track(&tracks[i]);
-            let local = t.local_time(at, time);
-            if local < t.begin {
+            let Some(local) = t.moment(at, time) else {
                 continue;
-            }
-            let done = local.saturating_sub(t.begin) as f64 / t.dur as f64 >= t.count;
-            if done && !t.freeze {
-                continue;
-            }
-            if t.to_only && done && t.count.fract() != 0. {
+            };
+            let done = local.at.saturating_sub(t.begin) as f64 / t.dur as f64 >= local.count;
+            if t.to_only && done && local.count.fract() != 0. {
                 snapshots.push((i, at));
-                let start = if t.parallel {
-                    t.begin
-                } else {
-                    t.begin.saturating_add(time.iteration)
-                };
-                at = start.saturating_add((t.dur as f64 * t.count).round() as Tick);
+                at = t
+                    .priority(time)
+                    .0
+                    .saturating_add((t.dur as f64 * local.count).round() as Tick);
             } else if !t.additive && (!t.to_only || done) {
-                layers.local.start = remaining.local.end;
-                layers.parallel.start = remaining.parallel.end;
+                for (run, left) in layers.runs.iter_mut().zip(remaining.runs.iter()) {
+                    run.start = left.end;
+                }
                 break;
             }
         }
@@ -575,15 +626,12 @@ impl<T: Copy> Track<T> {
             }
             let r = &tracks[i];
             let t = track(r);
-            let local = t.local_time(at, time);
-            if local < t.begin
-                || (!t.freeze && local.saturating_sub(t.begin) as f64 / t.dur as f64 >= t.count)
-            {
+            let Some(local) = t.moment(at, time) else {
                 continue;
-            }
+            };
             let (value, next) = sample(r, local, base);
             base = value;
-            if snapshots.is_empty() && (t.parallel || time.held.is_none()) {
+            if snapshots.is_empty() && (t.anchor != Anchor::Iteration || time.held.is_none()) {
                 wake = wake.into_iter().chain(next).min();
             }
         }
@@ -607,7 +655,7 @@ impl<T: Copy> Track<T> {
 
     pub(super) fn evaluate<const N: usize>(
         &self,
-        at: Tick,
+        at: Sample,
         underlying: [f32; N],
         resolve: impl Fn(T) -> [f32; N],
     ) -> ([f32; N], Option<Tick>) {
@@ -650,7 +698,7 @@ impl<T: Copy> Track<T> {
 
     fn sample<const N: usize>(
         &self,
-        time: Tick,
+        Sample { at: time, count }: Sample,
         base: [f32; N],
         resolve: impl Fn(T) -> [f32; N],
     ) -> ([f32; N], Option<Tick>) {
@@ -660,29 +708,29 @@ impl<T: Copy> Track<T> {
         }
         let elapsed = time.saturating_sub(self.begin);
         let cycles = elapsed as f64 / self.dur as f64;
-        let done = cycles >= self.count;
+        let done = cycles >= count;
         if done && !self.freeze {
             return (base, None);
         }
         if self.frames.len() == 1 {
-            let wake = if self.cumulative && !done && cycles.floor() + 1. < self.count {
+            let wake = if self.cumulative && !done && cycles.floor() + 1. < count {
                 Some(self.dur - elapsed % self.dur)
             } else if done
                 || self.freeze
-                || self.count.is_infinite()
-                || (self.dur == Tick::MAX && self.count >= 1.)
+                || count.is_infinite()
+                || (self.dur == Tick::MAX && count >= 1.)
             {
                 None
             } else {
-                Some(((self.count - cycles) * self.dur as f64).ceil().max(1.) as Tick)
+                Some(((count - cycles) * self.dur as f64).ceil().max(1.) as Tick)
             };
             return (value(0), wake);
         }
         let phase = if done {
-            if self.count.fract() == 0. {
+            if count.fract() == 0. {
                 1.
             } else {
-                self.count.fract()
+                count.fract()
             }
         } else {
             (elapsed % self.dur) as f64 / self.dur as f64
@@ -693,11 +741,7 @@ impl<T: Copy> Track<T> {
         let mut wake = None;
         if !done {
             let until = self.frames.get(next).map_or(1., |p| p.0) - phase;
-            wake = Some(
-                (until.min(self.count - cycles) * self.dur as f64)
-                    .ceil()
-                    .max(1.) as Tick,
-            );
+            wake = Some((until.min(count - cycles) * self.dur as f64).ceil().max(1.) as Tick);
         }
         if !self.discrete
             && let Some((end, _)) = self.frames.get(next)
@@ -743,11 +787,13 @@ impl Filter {
 
     fn active(filters: &[Self], time: SampleTime) -> (Option<(&Self, f32)>, Option<Tick>) {
         let (mut layers, wake) = Track::layers(filters, time, |f| &f.progress);
-        while let Some(i) = layers.pop(|i| filters[i].progress.priority(), true) {
+        while let Some(i) = layers.pop(|i| filters[i].progress.priority(time), true) {
             let f = &filters[i];
-            let local = f.progress.local_time(time.active(), time);
-            if let Some((p, next)) = f.value(local) {
-                let next = next.filter(|_| f.progress.parallel || time.held.is_none());
+            if let Some(local) = f.progress.moment(time.active(), time) {
+                let ([p], next) = f.progress.sample(local, [0.], |p| [p]);
+                let p = p.clamp(0., 1.);
+                let next =
+                    next.filter(|_| f.progress.anchor != Anchor::Iteration || time.held.is_none());
                 return (Some((f, p)), wake.into_iter().chain(next).min());
             }
         }
@@ -757,18 +803,6 @@ impl Filter {
     pub(super) fn gain(filters: &[Self], time: SampleTime) -> Option<f64> {
         let (f, p) = Self::active(filters, time).0?;
         Some(f64::from(if f.out { 1. - p } else { p }))
-    }
-
-    fn value(&self, time: Tick) -> Option<(f32, Option<Tick>)> {
-        let track = &self.progress;
-        if time < track.begin
-            || (!track.freeze
-                && (time.saturating_sub(track.begin)) as f64 / track.dur as f64 >= track.count)
-        {
-            return None;
-        }
-        let ([p], next) = track.sample(time, [0.], |p| [p]);
-        Some((p.clamp(0., 1.), next))
     }
 
     fn parse(n: Animation) -> Result<Self> {
@@ -916,7 +950,7 @@ impl Styles {
         let filter = self
             .filters
             .iter()
-            .filter(|f| f.progress.begin == 0)
+            .filter(|f| f.progress.begin == 0 && f.progress.anchor != Anchor::End)
             .max_by_key(|f| f.progress.order)?;
         let track = &filter.progress;
         (!filter.out).then(|| (track.dur as f64 * track.count).ceil() as Tick)

@@ -221,7 +221,18 @@ impl Route {
         })
     }
 
+    #[cfg(test)]
     fn sample(&self, time: Tick, base: Vec2) -> (Vec2, Option<Tick>) {
+        self.sample_at(
+            super::Sample {
+                at: time,
+                count: self.track.count,
+            },
+            base,
+        )
+    }
+
+    fn sample_at(&self, time: super::Sample, base: Vec2) -> (Vec2, Option<Tick>) {
         let ([phase], wake) = self.track.sample(time, [-1.], |p| [p]);
         if phase < 0. {
             return (base, wake);
@@ -292,7 +303,7 @@ impl Axis {
                             (v, delay)
                         }
                         Coordinate::Path(route) => {
-                            let (v, delay) = route.sample(t, Vec2::splat(base));
+                            let (v, delay) = route.sample_at(t, Vec2::splat(base));
                             (v[axis], delay)
                         }
                     }

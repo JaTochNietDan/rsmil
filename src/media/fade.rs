@@ -25,17 +25,28 @@ impl From<Visual> for Timing {
         Self {
             offset: v.simple_offset,
             iteration_start: v.offset.saturating_sub(v.simple_offset),
-            duration: v.audio_duration,
-            natural: v.natural_audio_end,
+            duration: v.active_duration,
+            natural: v.natural_active_end,
         }
     }
 }
 
+#[derive(Clone)]
 pub(super) struct NaturalEnd {
     limit: Arc<AtomicI64>,
     clip: Tick,
 }
 impl NaturalEnd {
+    pub fn new(duration: Tick, clip: Tick) -> Self {
+        Self {
+            limit: Arc::new(AtomicI64::new(duration)),
+            clip,
+        }
+    }
+    pub fn duration(&self) -> Tick {
+        self.limit.load(Ordering::Relaxed)
+    }
+
     pub fn update(self, source_end: Tick) {
         self.limit.fetch_min(
             source_end.saturating_sub(self.clip).max(0),
@@ -48,16 +59,18 @@ pub(super) fn install(
     filter: &gst::Element,
     sound: Arc<Sound>,
     timing: Timing,
-) -> Result<Option<NaturalEnd>> {
+    measured: Option<&NaturalEnd>,
+) -> Result<()> {
     let controller = InterpolationControlSource::new();
     controller.set_mode(InterpolationMode::Linear);
     let binding = DirectControlBinding::new_absolute(filter, "volume", &controller);
     filter.add_control_binding(&binding)?;
-    let limit = Arc::new(AtomicI64::new(timing.duration));
-    let end = timing.natural.then(|| NaturalEnd {
-        limit: limit.clone(),
-        clip: sound.clip,
-    });
+    let measured = measured.cloned();
+    let duration = move || {
+        measured
+            .as_ref()
+            .map_or(timing.duration, NaturalEnd::duration)
+    };
     if let Some(effects) = sound.linear_fades() {
         // The clip and each repeat use source timestamps. Project the
         // transition boundaries onto this iteration's source timeline.
@@ -94,7 +107,7 @@ pub(super) fn install(
                 .static_pad("sink")
                 .context("missing fade filter input")?;
             sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let duration = limit.load(Ordering::Relaxed);
+                let duration = duration();
                 if duration != timing.duration {
                     schedule(duration);
                     return gst::PadProbeReturn::Remove;
@@ -103,7 +116,7 @@ pub(super) fn install(
             })
             .context("installing audio duration probe")?;
         }
-        return Ok(end);
+        return Ok(());
     }
     let sink = filter
         .static_pad("sink")
@@ -115,7 +128,7 @@ pub(super) fn install(
             && let Some(segment) = segment.segment().downcast_ref::<gst::ClockTime>()
             && let Some(time) = segment.to_stream_time(pts)
         {
-            let duration = limit.load(Ordering::Relaxed);
+            let duration = duration();
             let first = time.mseconds();
             let span = buffer
                 .duration()
@@ -139,5 +152,5 @@ pub(super) fn install(
         gst::PadProbeReturn::Ok
     })
     .context("installing audio fade")?;
-    Ok(end)
+    Ok(())
 }

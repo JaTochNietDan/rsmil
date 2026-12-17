@@ -63,7 +63,6 @@ enum Content {
 struct Layer {
     inline: Option<Content>,
     visual: Mutex<Visual>,
-    duration: std::sync::OnceLock<i64>,
     frame: Mutex<Option<gst::Sample>>,
 }
 
@@ -87,6 +86,12 @@ impl Output {
     pub fn freeze_motion(&self) {
         if let Some(layer) = &self.layer {
             let mut visual = layer.visual.lock().unwrap();
+            if visual.natural_active_end && visual.frozen_time.is_none() {
+                // An unbounded stream may report only EOS. Its held frame can
+                // still be the target of an animation beginning at that point.
+                let elapsed = visual.offset.saturating_add(visual.elapsed());
+                visual.active_duration = elapsed.max(visual.minimum_duration);
+            }
             visual.frozen_time = Some(visual.simple_time());
             self.ctx.request_repaint();
         }
@@ -100,17 +105,15 @@ impl Output {
             self.ctx.request_repaint();
         }
     }
-    pub fn needs_duration(&self) -> bool {
-        self.layer.as_ref().is_some_and(|l| {
-            let v = l.visual.lock().unwrap();
-            v.natural_end && v.effects.exit.is_some()
-        })
-    }
     pub fn set_remaining(&self, remaining: i64) {
         if let Some(layer) = &self.layer {
-            let visual = *layer.visual.lock().unwrap();
+            let mut visual = layer.visual.lock().unwrap();
+            if !visual.natural_active_end {
+                return;
+            }
             let elapsed = visual.offset.saturating_add(visual.elapsed());
-            let _ = layer.duration.set(elapsed.saturating_add(remaining));
+            visual.measure_duration(elapsed.saturating_add(remaining));
+            drop(visual);
             self.ctx.request_repaint();
         }
     }
@@ -171,7 +174,6 @@ impl Display {
         let layer = Arc::new(Layer {
             inline,
             visual: Mutex::new(visual),
-            duration: Default::default(),
             frame: Default::default(),
         });
         self.state
@@ -467,7 +469,7 @@ impl Presentation {
         // Pin the entire snapshot until painting finishes. A scheduler handoff
         // must not let another layer reuse a slot referenced by this frame.
         for layer in &layers {
-            let mut visual = *layer.visual.lock().unwrap();
+            let visual = *layer.visual.lock().unwrap();
             if matches!(visual.paused, Some((Pause::Hide, _))) {
                 continue;
             }
@@ -510,9 +512,6 @@ impl Presentation {
                 texture.idle_since = None;
             } else if !texture.owner.ptr_eq(&owner) {
                 continue;
-            }
-            if let Some(duration) = layer.duration.get() {
-                visual.duration = visual.duration.min(*duration);
             }
             ready.push((Content::Texture(slot), visual));
         }

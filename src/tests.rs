@@ -1402,8 +1402,9 @@ fn pan_zoom_uses_region_defaults_and_per_item_overrides() {
             offset: 0,
             duration: 1000,
             natural_end: false,
-            audio_duration: Tick::MAX,
-            natural_audio_end: false,
+            active_duration: Tick::MAX,
+            natural_active_end: false,
+            minimum_duration: 0,
             simple_offset: 0,
             frozen_time: Some(ms),
         };
@@ -1849,8 +1850,9 @@ fn moving_subregion_tracks_clipped_parent_at_each_scale() {
             offset: 0,
             duration: 2000,
             natural_end: false,
-            audio_duration: Tick::MAX,
-            natural_audio_end: false,
+            active_duration: Tick::MAX,
+            natural_active_end: false,
+            minimum_duration: 0,
             simple_offset: 0,
             frozen_time: Some(time),
         };
@@ -3480,17 +3482,17 @@ fn audio_fades_cross_on_the_active_clock_without_extending_frozen_sound() {
     let first = d.last_visual.get().unwrap();
     let outgoing = d.last_sound.borrow().clone().unwrap();
     assert_eq!(first.duration, 7000);
-    assert_eq!(first.audio_duration, 3000);
+    assert_eq!(first.active_duration, 3000);
     assert_eq!(first.effects.entrance_duration(), None);
     assert_eq!(first.effects.at(500, 7000).opacity, 1.);
-    assert_eq!(outgoing.level_at(500, 0, first.audio_duration), 0.5);
+    assert_eq!(outgoing.level_at(500, 0, first.active_duration), 0.5);
     settle(&mut a, &d, 2000);
     let incoming = d.last_sound.borrow().clone().unwrap();
     let second = d.last_visual.get().unwrap();
     assert_eq!(d.starts.borrow().last().unwrap().0, "file:///b");
     for t in [0, 125, 500, 750, 999] {
-        let out = outgoing.level_at(t, 2000, first.audio_duration);
-        let level = incoming.level_at(t, 0, second.audio_duration);
+        let out = outgoing.level_at(t, 2000, first.active_duration);
+        let level = incoming.level_at(t, 0, second.active_duration);
         let draw = second.effects.at(t, second.duration);
         assert!((out + level - 1.).abs() < 1e-6);
         assert!((level - t as f64 / 1000.).abs() < 1e-6);
@@ -3844,17 +3846,89 @@ fn independent_wallclock_effect_and_target_share_document_time_on_late_join() {
 }
 
 #[test]
-fn unrelated_effect_clocks_and_dynamic_endings_are_not_guessed() {
-    for timing in [
-        r#"begin="accesskey(k)""#,
-        r#"begin="a.end-1s""#,
-        r#"begin="a.begin" end="a.end""#,
-        r#"begin="a.begin;a.begin+1s""#,
-    ] {
+fn unrelated_effect_clocks_and_multiple_starts_are_not_guessed() {
+    for timing in [r#"begin="accesskey(k)""#, r#"begin="a.begin;a.begin+1s""#] {
         let body = format!(
             r#"<par><audio id="a" src="music"/>
             <set targetElement="a" attributeName="soundLevel" to="50%" {timing}/></par>"#
         );
         assert!(parse(&body).is_err(), "{timing}");
+    }
+}
+
+#[test]
+fn measured_exit_merges_nested_and_parallel_tracks_and_keeps_fill_separate() {
+    let xml = r#"<smil><body><par dur="8s">
+      <video id="clip" src="movie" fill="freeze">
+        <set attributeName="mediaOpacity" begin="2200ms" dur="200ms" to="25%"/>
+      </video>
+      <animate id="dim" targetElement="clip" attributeName="mediaOpacity" begin="clip.end-1s" end="clip.end" dur="1s" from="1" to="0" fill="freeze"/>
+      <set targetElement="clip" attributeName="mediaOpacity" begin="clip.begin+2500ms" dur="250ms" to="75%"/>
+      <transitionFilter targetElement="clip" type="fade" mode="out" begin="dim.begin+500ms" dur="500ms" fill="freeze"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake {
+        forecast: Some(3000),
+        ..Default::default()
+    };
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(2000));
+    let mut v = d.last_visual.get().unwrap();
+    v.measure_duration(3000);
+    assert_eq!((v.active_duration, v.duration), (3000, 8000));
+    for (ms, expected, fade) in [
+        (2100, 0.9, 1.),
+        (2300, 0.25, 1.),
+        (2400, 0.6, 1.),
+        (2600, 0.75, 0.8),
+        (2875, 0.125, 0.25),
+        (3500, 0., 0.),
+    ] {
+        let mut frame = v;
+        frame.paused = Some((
+            Pause::Show,
+            v.started + std::time::Duration::from_millis(ms),
+        ));
+        if ms > 3000 {
+            frame.frozen_time = Some(3000);
+        }
+        let (_, _, draw) = scene.animate(&mut frame);
+        assert!(
+            (frame.region.media_opacity.unwrap() - expected).abs() < 1e-5,
+            "{ms}"
+        );
+        assert!((draw.opacity - fade).abs() < 1e-5, "{ms}");
+    }
+}
+
+#[test]
+fn unknown_media_end_waits_for_measurement_and_freezes_at_fractional_progress() {
+    let xml = r#"<smil><body><par>
+      <video id="clip" src="movie" min="2s"/>
+      <animate targetElement="clip" attributeName="mediaOpacity" begin="clip.begin" end="clip.end-500ms" dur="4s" from="0" to="1" fill="freeze"/>
+      <transitionFilter targetElement="clip" type="fade" begin="clip.end-1s" dur="1s"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&root, 0, Tick::MAX), &d, 0);
+    let v = d.last_visual.get().unwrap();
+    for (duration, ms, opacity, fade) in [
+        (None, 1750, 0.4375, 1.),
+        (Some(1800), 1750, 0.375, 0.75),
+        (Some(3000), 2750, 0.625, 0.75),
+    ] {
+        let mut frame = v;
+        if let Some(duration) = duration {
+            frame.measure_duration(duration);
+        }
+        frame.paused = Some((
+            Pause::Show,
+            v.started + std::time::Duration::from_millis(ms),
+        ));
+        let (_, _, draw) = scene.animate(&mut frame);
+        assert_eq!(frame.region.media_opacity, Some(opacity));
+        assert_eq!(draw.opacity, fade);
     }
 }

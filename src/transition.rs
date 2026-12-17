@@ -178,8 +178,9 @@ pub struct Visual {
     pub offset: Tick,
     pub duration: Tick,
     pub natural_end: bool,
-    pub audio_duration: Tick,
-    pub natural_audio_end: bool,
+    pub active_duration: Tick,
+    pub minimum_duration: Tick,
+    pub natural_active_end: bool,
     pub simple_offset: Tick,
     pub frozen_time: Option<Tick>,
 }
@@ -268,6 +269,18 @@ impl Draw {
 }
 
 impl Visual {
+    // A held picture may outlive the media's actual active interval.
+    pub fn measure_duration(&mut self, duration: Tick) {
+        if self.natural_active_end {
+            self.active_duration = self
+                .active_duration
+                .min(duration.max(self.minimum_duration));
+        }
+        if self.natural_end {
+            self.duration = self.duration.min(duration);
+        }
+    }
+
     pub fn simple_time(self) -> Tick {
         self.frozen_time
             .unwrap_or_else(|| self.simple_offset.saturating_add(self.elapsed()))

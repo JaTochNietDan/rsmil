@@ -9,6 +9,7 @@ enum Base {
     Parent,
     Document,
     Trigger(usize),
+    MediaEnd(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -96,7 +97,22 @@ fn clocks(selected: &[Node], items: &[Item], order: &[usize], parent_limit: Tick
         };
         let end = limit
             .and_then(|limit| crate::player::Active::resolved_end(item, start.at, limit, cutoff))
-            .map(|at| Stamp { at, ..start });
+            .map(|at| Stamp { at, ..start })
+            .or_else(|| {
+                // A single natural media interval can publish its duration
+                // after preroll. Preserve its identity through sync chains.
+                (item.dur.is_none()
+                    && item.end.is_none()
+                    && item.repetitions == Some(1.)
+                    && matches!(
+                        selected[i].tag_name().name(),
+                        "audio" | "video" | "ref" | "textstream"
+                    ))
+                .then_some(Stamp {
+                    base: Base::MediaEnd(i),
+                    at: 0,
+                })
+            });
         clocks[i] = Clock {
             begin: Some(start),
             end,
@@ -152,22 +168,43 @@ pub(super) fn animation_targets<'a, 'i>(
         let origin = clocks[index]
             .begin
             .context("animation target requires a single start")?;
+        let from_end = start.base == Base::MediaEnd(index);
         ensure!(
-            origin.base == start.base,
+            from_end || origin.base == start.base,
             "animation start must share a clock with {id}, use {id}.begin with an offset"
         );
+        let mut end_offset = None;
         let span = match items[i].end {
             None | Some(Time::Indefinite) => None,
-            Some(_) => Some(
-                clocks[i]
-                    .end
-                    .context("animation end must resolve on the same clock as its start")?
-                    .at
-                    .saturating_sub(start.at),
-            ),
+            Some(_) => {
+                if let Some(end) = clocks[i].end {
+                    Some(end.at.saturating_sub(start.at))
+                } else if !from_end
+                    && let Some(Time::Sync {
+                        sibling,
+                        point: Point::End,
+                        offset,
+                    }) = items[i].end
+                    && sibling == index
+                    && clocks[index]
+                        .end
+                        .is_some_and(|s| s.base == Base::MediaEnd(index))
+                {
+                    end_offset = Some(offset);
+                    None
+                } else {
+                    anyhow::bail!("animation end must resolve on the same clock as its start")
+                }
+            }
         };
         let window = crate::layout::AnimationWindow {
-            begin: start.at.saturating_sub(origin.at),
+            begin: if from_end {
+                start.at
+            } else {
+                start.at.saturating_sub(origin.at)
+            },
+            from_end,
+            end_offset,
             span,
             order: clocks[i].priority,
         };
