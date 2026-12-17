@@ -176,6 +176,10 @@ impl Playback for Pending {
     }
     fn freeze(mut self: Box<Self>) -> Option<Box<dyn Playback>> {
         if self.media_type == MediaType::Image {
+            self.visual.frozen_time = Some(self.visual.simple_time());
+            if let Some(playback) = self.playback.take() {
+                self.playback = playback.freeze();
+            }
             return Some(self);
         }
         self.playback.take()?.freeze()
@@ -385,6 +389,9 @@ impl Playback for Pipeline {
         )
     }
     fn freeze(mut self: Box<Self>) -> Option<Box<dyn Playback>> {
+        if let Some(out) = &self.output {
+            out.freeze_motion();
+        }
         if self.media_type == MediaType::Image {
             // A zero-duration discrete item may still be waiting for preroll.
             return Some(self);

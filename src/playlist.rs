@@ -687,14 +687,16 @@ fn item(
                 "regPoint",
                 "regAlign",
                 "mediaAlign",
+                "panZoom",
                 "popName",
                 "popFileName",
                 "popTags",
             ],
         )?;
         ensure!(
-            n.children().all(|c| !c.is_element()),
-            "nested media content is unsupported"
+            name != "audio"
+                || (!n.has_attribute("panZoom") && n.children().all(|c| !c.is_element())),
+            "panZoom and nested content are unsupported on audio"
         );
         let src = media_url(n, base)?;
         let clip_time = |key| {

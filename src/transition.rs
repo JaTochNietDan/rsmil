@@ -114,6 +114,8 @@ pub struct Visual {
     pub offset: Tick,
     pub duration: Tick,
     pub natural_end: bool,
+    pub simple_offset: Tick,
+    pub frozen_time: Option<Tick>,
 }
 
 pub struct Draw {
@@ -141,6 +143,11 @@ impl Draw {
 }
 
 impl Visual {
+    pub fn simple_time(self) -> Tick {
+        self.frozen_time
+            .unwrap_or_else(|| self.simple_offset.saturating_add(self.elapsed()))
+    }
+
     pub fn elapsed(self) -> Tick {
         self.paused
             .map_or_else(Instant::now, |(_, at)| at)

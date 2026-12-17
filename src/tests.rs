@@ -1343,3 +1343,49 @@ fn brush_colors_and_validation() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn pan_zoom_uses_region_defaults_and_per_item_overrides() {
+    use eframe::egui::{Rect, pos2, vec2};
+    let xml = r#"<smil><head><layout><root-layout width="800" height="400"/>
+    <region id="wall" panZoom="0,0,50%,100%" mediaAlign="midRight"/></layout></head>
+    <body><img src="a" region="wall"/><video src="b" region="wall" panZoom="0,0,100%,100%">
+    <animate attributeName="panZoom" dur="1s" to="50%,0,50%,100%"/></video></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let playlist::Kind::Seq(items) = root.kind else {
+        panic!()
+    };
+    let draw = |i: usize, ms| {
+        let item = &items[i];
+        let playlist::Kind::Media {
+            region, effects, ..
+        } = item.kind
+        else {
+            panic!()
+        };
+        let visual = transition::Visual {
+            paused: None,
+            node: item.node,
+            region,
+            effects,
+            started: std::time::Instant::now(),
+            offset: 0,
+            duration: 1000,
+            natural_end: false,
+            simple_offset: 0,
+            frozen_time: Some(ms),
+        };
+        scene.project(
+            visual,
+            Rect::from_min_size(pos2(0., 0.), vec2(800., 400.)),
+            vec2(400., 200.),
+        )
+    };
+    assert_eq!(draw(0, 0).bounds.min, pos2(400., 0.));
+    assert_eq!(draw(0, 0).uv.max, pos2(0.5, 1.));
+    assert_eq!(draw(1, 0).bounds.min, pos2(0., 0.));
+    assert_eq!(draw(1, 500).bounds.min, pos2(200., 0.));
+    assert_eq!(draw(1, 500).uv.min, pos2(0.25, 0.));
+    assert_eq!(draw(1, 1000).bounds.min, pos2(0., 0.));
+}

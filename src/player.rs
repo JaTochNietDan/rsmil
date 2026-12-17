@@ -268,6 +268,8 @@ impl<'a> Active<'a> {
     ) -> crate::transition::Visual {
         crate::transition::Visual {
             paused: None,
+            simple_offset: now.saturating_sub(self.start),
+            frozen_time: None,
             node: self.item.node,
             region,
             effects,

@@ -77,6 +77,14 @@ impl Output {
         }
     }
 
+    pub fn freeze_motion(&self) {
+        if let Some(layer) = &self.layer {
+            let mut visual = layer.visual.lock().unwrap();
+            visual.frozen_time = Some(visual.simple_time());
+            self.ctx.request_repaint();
+        }
+    }
+
     pub fn freeze_text(&self) {
         if let Some(layer) = &self.layer
             && let Some(Content::Text(text)) = &layer.inline
@@ -401,17 +409,27 @@ impl Presentation {
                 Paint::Media(index) => &self.previous[index],
             };
             let region = visual.region;
-            let (clip, rect) = match content {
+            let clip = region.clip(screen);
+            let mut texture = None;
+            let rect = match content {
                 Content::Texture(slot) => {
                     let [w, h] = self.textures[*slot].size;
-                    region.rects(screen, egui::vec2(w as f32, h as f32))
+                    let projection =
+                        self.scene
+                            .project(*visual, screen, egui::vec2(w as f32, h as f32));
+                    if visual.paused.is_none()
+                        && visual.frozen_time.is_none()
+                        && let Some(ms) = projection.wake
+                    {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_millis(ms as u64));
+                    }
+                    texture = Some((projection.image, projection.uv));
+                    projection.bounds
                 }
-                Content::Brush(_) | Content::Text(_) => {
-                    let (bounds, _) = region.bounds(screen);
-                    (region.clip(screen), bounds)
-                }
+                Content::Brush(_) | Content::Text(_) => region.bounds(screen).0,
             };
-            if !clip.is_positive() {
+            if !clip.is_positive() || !rect.is_positive() {
                 continue;
             }
             let painter = ui.painter().with_clip_rect(clip);
@@ -432,12 +450,11 @@ impl Presentation {
                 painter.set_opacity(draw.opacity);
                 let bounds = match content {
                     Content::Texture(slot) => {
-                        painter.image(
-                            self.textures[*slot].id,
-                            rect,
-                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                            egui::Color32::WHITE,
-                        );
+                        if let Some((image, uv)) = texture
+                            && image.is_positive()
+                        {
+                            painter.image(self.textures[*slot].id, image, uv, egui::Color32::WHITE);
+                        }
                         rect
                     }
                     Content::Brush(color) => {

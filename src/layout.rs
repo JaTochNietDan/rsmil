@@ -1,5 +1,6 @@
 //! Resolve SMIL layout coordinates independently of the native window size.
 mod alignment;
+mod pan_zoom;
 use alignment::{Alignment, Points};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Color32, Rect, Vec2, pos2, vec2};
@@ -76,7 +77,12 @@ impl Region {
         .intersect(canvas)
     }
 
+    #[cfg(test)]
     pub fn rects(self, screen: Rect, size: Vec2) -> (Rect, Rect) {
+        (self.clip(screen), self.content_rect(screen, size))
+    }
+
+    fn content_rect(self, screen: Rect, size: Vec2) -> Rect {
         let (bounds, scale) = self.bounds(screen);
         let alignment = self.alignment.unwrap_or_else(|| {
             if self.fit == Fit::Hidden {
@@ -85,24 +91,30 @@ impl Region {
                 Alignment::centered()
             }
         });
-        let content = alignment.place(self.fit, bounds, scale, size);
-        (self.clip(screen), content)
+        alignment.place(self.fit, bounds, scale, size)
     }
 }
 
 #[derive(Default)]
 struct Plane {
+    crop: Option<pan_zoom::Area>,
     region: Region,
     background: Option<Color32>,
     when_active: bool,
     children: Vec<usize>,
 }
 
-pub struct Scene(Vec<Plane>);
+pub struct Scene {
+    planes: Vec<Plane>,
+    crops: HashMap<roxmltree::NodeId, pan_zoom::PanZoom>,
+}
 
 impl Default for Scene {
     fn default() -> Self {
-        Self(vec![Plane::default()])
+        Self {
+            planes: vec![Plane::default()],
+            crops: HashMap::new(),
+        }
     }
 }
 
@@ -120,25 +132,41 @@ pub enum Paint {
 }
 
 impl Scene {
+    pub fn project(
+        &self,
+        visual: crate::transition::Visual,
+        screen: Rect,
+        size: Vec2,
+    ) -> pan_zoom::Projection {
+        let crop = self.crops.get(&visual.node);
+        pan_zoom::project(
+            crop,
+            visual.region,
+            screen,
+            size,
+            crop.map_or(0, |_| visual.simple_time()),
+        )
+    }
+
     pub fn region(&self, index: usize) -> Region {
-        self.0[index].region
+        self.planes[index].region
     }
 
     // Build only when the active layers change. Keep activation order even
     // when individual media retire inside a still-active parent group.
     pub fn plan(&self, layers: &[usize], activation: &mut Vec<usize>) -> Vec<Paint> {
-        let mut media = vec![Vec::new(); self.0.len()];
+        let mut media = vec![Vec::new(); self.planes.len()];
         for (slot, index) in layers.iter().enumerate() {
             media[*index].push(slot);
         }
-        let mut first = vec![usize::MAX; self.0.len()];
-        for (i, plane) in self.0.iter().enumerate().rev() {
+        let mut first = vec![usize::MAX; self.planes.len()];
+        for (i, plane) in self.planes.iter().enumerate().rev() {
             first[i] = media[i].first().copied().unwrap_or(usize::MAX);
             for child in &plane.children {
                 first[i] = first[i].min(first[*child]);
             }
         }
-        activation.resize(self.0.len(), 0);
+        activation.resize(self.planes.len(), 0);
         let mut next = activation.iter().copied().max().unwrap_or(0);
         let mut entering = Vec::new();
         for (i, order) in activation.iter_mut().enumerate() {
@@ -156,7 +184,7 @@ impl Scene {
         let mut stack = vec![0];
         let mut result = Vec::new();
         while let Some(i) = stack.pop() {
-            let plane = &self.0[i];
+            let plane = &self.planes[i];
             if plane.when_active && activation[i] == 0 {
                 continue;
             }
@@ -167,7 +195,7 @@ impl Scene {
             let start = stack.len();
             stack.extend(plane.children.iter().copied());
             stack[start..]
-                .sort_by_key(|i| std::cmp::Reverse((self.0[*i].region.z, activation[*i], *i)));
+                .sort_by_key(|i| std::cmp::Reverse((self.planes[*i].region.z, activation[*i], *i)));
         }
         result
     }
@@ -289,7 +317,7 @@ impl Layout {
         );
         ensure!(size.x > 0. && size.y > 0., "invalid canvas dimensions");
         let mut result = Self::default();
-        result.scene.0[0] = Plane {
+        result.scene.planes[0] = Plane {
             region: Region {
                 canvas: Some(size),
                 alignment: Some(Alignment::default()),
@@ -351,7 +379,7 @@ impl Layout {
             bounds.is_finite() && bounds.is_positive(),
             "invalid region geometry"
         );
-        let index = self.scene.0.len();
+        let index = self.scene.planes.len();
         let region = Region {
             bounds: Some(bounds),
             clip: Some(bounds.intersect(p.clip.unwrap_or(frame))),
@@ -382,13 +410,21 @@ impl Layout {
             "whenActive" => true,
             v => bail!("invalid showBackground {v}"),
         };
-        self.scene.0.push(Plane {
+        let crop = if dynamic {
+            self.scene.planes[parent].crop
+        } else {
+            n.attribute("panZoom")
+                .map(pan_zoom::Area::parse)
+                .transpose()?
+        };
+        self.scene.planes.push(Plane {
+            crop,
             region,
             background: color(n)?,
             when_active,
             children: Vec::new(),
         });
-        self.scene.0[parent].children.push(index);
+        self.scene.planes[parent].children.push(index);
         Ok(index)
     }
 
@@ -420,6 +456,11 @@ impl Layout {
         if let Some(value) = n.attribute("fit") {
             region.fit = fit(value)?;
         }
+        if matches!(n.tag_name().name(), "img" | "video")
+            && let Some(crop) = pan_zoom::PanZoom::parse(n, self.scene.planes[index].crop)?
+        {
+            self.scene.crops.insert(n.id(), crop);
+        }
         region.media_opacity = opacity(n, "mediaOpacity")?.or(region.media_opacity);
         region.alignment = self.points.resolve(n, region.alignment)?;
         Ok(region)
@@ -447,14 +488,14 @@ mod tests {
     fn background_and_media_have_independent_opacities() {
         let mut layout=layout(r#"<region id="r" mediaOpacity="50%" backgroundColor="lime" backgroundOpacity="0.25"/>"#).unwrap();
         let index = layout.regions["r"];
-        assert_eq!(layout.scene.0[index].background.unwrap().a(), 64);
+        assert_eq!(layout.scene.planes[index].background.unwrap().a(), 64);
         assert_eq!(picture(&mut layout, "").media_opacity, Some(0.5));
         let sub = picture(
             &mut layout,
             r#"width="50%" mediaOpacity="1" backgroundColor="blue" backgroundOpacity="75%""#,
         );
         assert_eq!(sub.media_opacity, Some(1.));
-        assert_eq!(layout.scene.0[sub.index].background.unwrap().a(), 191);
+        assert_eq!(layout.scene.planes[sub.index].background.unwrap().a(), 191);
         assert_eq!(
             picture(&mut layout, r#"mediaOpacity="0%""#).media_opacity,
             Some(0.)
