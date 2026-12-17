@@ -43,24 +43,49 @@ struct Follower {
 }
 
 enum Source {
-    Fixed(super::Windows),
+    Fixed(super::Windows, Option<usize>),
     Live(usize),
 }
 
 #[derive(Default)]
 pub struct Siblings<'a> {
+    observed: HashSet<String>,
     earlier: HashMap<&'a str, Source>,
     plans: Vec<Plan>,
     upstream: Vec<Vec<(usize, bool)>>,
 }
 
 impl<'a> Siblings<'a> {
+    pub fn new(parent: Node) -> Self {
+        let observed = parent
+            .children()
+            .filter(|&n| super::is_area(n))
+            .flat_map(|n| {
+                ["begin", "end"]
+                    .into_iter()
+                    .filter_map(move |key| n.attribute(key))
+            })
+            .flat_map(crate::timing::values)
+            .filter_map(|value| match crate::timing::reference_value(value.trim()) {
+                Ok(Some((id, Point::Event(_), _))) => Some(id),
+                _ => None,
+            })
+            .collect();
+        Self {
+            observed,
+            ..Self::default()
+        }
+    }
+
     pub fn add(
         &mut self,
         n: Node<'a, '_>,
         area: &super::Area,
         parse: impl FnMut(&str) -> Result<Time>,
     ) -> Result<()> {
+        let id = n
+            .attribute("id")
+            .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")));
         let source = if area.event_timed {
             let index = self.plans.len();
             self.upstream.push(vec![]);
@@ -68,12 +93,34 @@ impl<'a> Siblings<'a> {
             self.plans.push(plan);
             Source::Live(index)
         } else {
-            Source::Fixed(area.windows.clone())
+            // Static geometry and automatic cues keep their compiled windows.
+            // Only a referenced event source needs an observation clock.
+            let observer = if id.is_some_and(|name| self.observed.contains(name)) {
+                let index = self.plans.len();
+                self.upstream.push(vec![]);
+                let mut plan = Plan::base(n)?;
+                plan.manual = false;
+                plan.cue = false;
+                plan.indefinite_end = true;
+                if crate::timing::legacy_repeat(n)?.is_some() {
+                    plan.duration.dur = area.windows.first().map(|w| w.cycle);
+                    plan.duration.repetitions = None;
+                    plan.duration.max = Tick::MAX;
+                }
+                for window in area.windows.iter() {
+                    plan.fixed.push((false, window.begin));
+                    if window.end != Tick::MAX {
+                        plan.fixed.push((true, window.end));
+                    }
+                }
+                self.plans.push(plan);
+                Some(index)
+            } else {
+                None
+            };
+            Source::Fixed(area.windows.clone(), observer)
         };
-        if let Some(id) = n
-            .attribute("id")
-            .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
-        {
+        if let Some(id) = id {
             self.earlier.insert(id, source);
         }
         Ok(())
@@ -86,15 +133,11 @@ impl<'a> Siblings<'a> {
         let Some(source) = self.earlier.get(id.as_str()) else {
             return Ok(false);
         };
-        ensure!(
-            !matches!(point, Point::Event(Event::Repeat(_))),
-            "hotspot repeat events are unsupported"
-        );
         match source {
-            Source::Fixed(windows) => {
+            Source::Fixed(windows, _) if !matches!(point, Point::Event(_)) => {
                 for window in windows.iter() {
                     let at = match point {
-                        Point::Begin | Point::Event(Event::Begin) => window.begin,
+                        Point::Begin => window.begin,
                         _ => window.end,
                     };
                     if at != Tick::MAX {
@@ -102,9 +145,16 @@ impl<'a> Siblings<'a> {
                     }
                 }
             }
-            Source::Live(i) => {
+            Source::Fixed(_, None) => anyhow::bail!("missing hotspot event clock"),
+            Source::Live(i) | Source::Fixed(_, Some(i)) => {
                 let target = self.plans.len() - i - 1;
-                self.plans[*i].followers.push(Follower {
+                let source = &mut self.plans[*i];
+                let list = if matches!(point, Point::Event(Event::Repeat(_))) {
+                    &mut source.repeats
+                } else {
+                    &mut source.followers
+                };
+                list.push(Follower {
                     target,
                     end,
                     point,
@@ -171,20 +221,13 @@ pub struct Plan {
     restart: Restart,
     indefinite_end: bool,
     followers: Vec<Follower>,
+    repeats: Vec<Follower>,
 }
 
 impl Plan {
-    pub fn parse(
-        n: Node,
-        mut siblings: Option<&mut Siblings>,
-        mut parse: impl FnMut(&str) -> Result<Time>,
-    ) -> Result<Self> {
-        ensure!(
-            crate::timing::legacy_repeat(n)?.is_none(),
-            "event timing needs repeatCount or repeatDur"
-        );
+    fn base(n: Node) -> Result<Self> {
         let manual = n.attribute("actuate") != Some("onLoad");
-        let mut plan = Self {
+        Ok(Self {
             node: n.id(),
             parent: n.has_tag_name("a"),
             manual,
@@ -195,7 +238,20 @@ impl Plan {
             restart: crate::playlist::restart(n)?,
             indefinite_end: false,
             followers: vec![],
-        };
+            repeats: vec![],
+        })
+    }
+
+    pub fn parse(
+        n: Node,
+        mut siblings: Option<&mut Siblings>,
+        mut parse: impl FnMut(&str) -> Result<Time>,
+    ) -> Result<Self> {
+        ensure!(
+            crate::timing::legacy_repeat(n)?.is_none(),
+            "event timing needs repeatCount or repeatDur"
+        );
+        let mut plan = Self::base(n)?;
         for (end, key, default) in [(false, "begin", "0"), (true, "end", "indefinite")] {
             for value in crate::timing::values(n.attribute(key).unwrap_or(default)) {
                 ensure!(
@@ -250,6 +306,7 @@ pub struct Clock<'a> {
     ends: BTreeSet<Tick>,
     last: Option<Span>,
     delivered: usize,
+    iteration: u64,
 }
 
 impl<'a> Clock<'a> {
@@ -261,6 +318,7 @@ impl<'a> Clock<'a> {
             ends: BTreeSet::new(),
             last: None,
             delivered: 0,
+            iteration: 0,
         };
         for &(end, at) in &plan.fixed {
             clock.insert(end, at);
@@ -280,6 +338,67 @@ impl<'a> Clock<'a> {
             times.pop_last();
         }
     }
+    fn repetition(&self, span: Span) -> Option<(Tick, Tick)> {
+        if self.plan.repeats.is_empty() {
+            return None;
+        }
+        let duration = &self.plan.duration;
+        let period = duration.dur?;
+        if period == 0 || period == Tick::MAX {
+            return None;
+        }
+        let limit = duration.repeating_span();
+        let end = if limit == Tick::MAX {
+            span.end
+        } else {
+            span.end.min(span.begin.saturating_add(limit))
+        };
+        Some((period, end))
+    }
+
+    // A numbered subscription can skip directly to its requested iteration,
+    // even for a millisecond period running indefinitely.
+    fn next_repeat(&self, span: Span) -> Option<Tick> {
+        let (period, end) = self.repetition(span)?;
+        let index = self
+            .plan
+            .repeats
+            .iter()
+            .filter_map(|f| match f.point {
+                Point::Event(Event::Repeat(None)) => self.iteration.checked_add(1),
+                Point::Event(Event::Repeat(Some(n))) if n > self.iteration => Some(n),
+                _ => None,
+            })
+            .min()?;
+        let at =
+            Tick::try_from(i128::from(span.begin) + i128::from(period) * i128::from(index)).ok()?;
+        (at < end).then_some(at)
+    }
+
+    fn repeat(&mut self, span: Span, time: Tick, later: &mut [Clock], joined: bool) {
+        let Some((period, end)) = self.repetition(span) else {
+            return;
+        };
+        let elapsed = i128::from(time) - i128::from(span.begin);
+        let iteration = (elapsed / i128::from(period)) as u64;
+        if iteration <= self.iteration {
+            return;
+        }
+        self.iteration = iteration;
+        if joined || time >= end {
+            return;
+        }
+        let at = time - (elapsed % i128::from(period)) as Tick;
+        for f in &self.plan.repeats {
+            if let Point::Event(Event::Repeat(Some(n))) = f.point
+                && n != iteration
+            {
+                continue;
+            }
+            later[f.target].insert(f.end, at.saturating_add(f.offset));
+        }
+    }
+
     pub fn next(&self) -> Option<Tick> {
         let boundary = self.last.and_then(|span| {
             let next = self.plan.followers.get(self.delivered)?;
@@ -290,31 +409,31 @@ impl<'a> Clock<'a> {
             .copied()
             .into_iter()
             .chain(boundary)
+            .chain(self.last.and_then(|span| self.next_repeat(span)))
             .min()
             .map(|at| self.origin.saturating_add(at))
     }
 
     // Only publish a projected end when its offset becomes due. An early
     // end or restart therefore cannot leave a stale instance in a follower.
-    fn notify(&mut self, span: Span, time: Tick, later: &mut [Clock]) {
+    fn notify(&mut self, span: Span, time: Tick, later: &mut [Clock], joined: bool) {
         for follower in &self.plan.followers[self.delivered..] {
             let base = match follower.point {
-                Point::Begin => span.begin,
-                Point::Event(Event::Begin) => time,
+                Point::Begin | Point::Event(Event::Begin) => span.begin,
                 _ => {
                     if span.end == Tick::MAX
                         || span.end.saturating_add(follower.deadline_offset()) > time
                     {
                         break;
                     }
-                    if follower.point == Point::End {
-                        span.end
-                    } else {
-                        time
-                    }
+                    span.end
                 }
             };
-            later[follower.target].insert(follower.end, base.saturating_add(follower.offset));
+            // Seeking over an entire interval resolves its syncbase times
+            // but does not raise lifecycle events for the missed interval.
+            if !(joined && span.end < time && matches!(follower.point, Point::Event(_))) {
+                later[follower.target].insert(follower.end, base.saturating_add(follower.offset));
+            }
             self.delivered += 1;
         }
     }
@@ -362,9 +481,10 @@ impl<'a> Clock<'a> {
             };
             if let Some(mut previous) = self.last {
                 previous.end = previous.end.min(begin);
-                self.notify(previous, time, later);
+                self.notify(previous, time, later, started);
             }
             self.delivered = 0;
+            self.iteration = 0;
             self.last = Some(Span {
                 parent: plan.parent,
                 origin,
@@ -374,7 +494,8 @@ impl<'a> Clock<'a> {
             started = true;
         }
         if let Some(span) = self.last {
-            self.notify(span, time, later);
+            self.notify(span, time, later, started);
+            self.repeat(span, time, later, started);
         }
         while self.ends.first().is_some_and(|&at| at <= time) {
             self.ends.pop_first();

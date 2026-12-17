@@ -415,6 +415,7 @@ impl Area {
                 for key in ["begin", "end"] {
                     for value in crate::timing::values(n.attribute(key).unwrap_or("indefinite")) {
                         let count = crate::timing::reference_value(value.trim())?
+                            .filter(|(_, point, _)| !matches!(point, Point::Event(_)))
                             .and_then(|(id, _, _)| intervals.get(id.as_str())?.as_ref())
                             .map_or(1, |source| source.len().max(1));
                         budget = budget

@@ -2790,12 +2790,111 @@ fn invalid_event_link_inputs_fail_before_playback() {
         let xml = format!(r#"<brush dur="1s"><area begin="{start}"/></brush>"#);
         assert!(parse(&xml).is_err(), "{xml}");
     }
-    for begin in ["live.repeat(1)", "missing.end", "later.begin"] {
+    for begin in ["live.repeat(-1)", "missing.end", "later.begin"] {
         let xml = format!(
             r#"<brush dur="2s"><area id="live" begin="accesskey(k)"/><area begin="{begin}"/><area id="later"/></brush>"#
         );
         assert!(parse(&xml).is_err(), "{xml}");
     }
+}
+
+#[test]
+fn hotspot_repeat_events_observe_fractional_limits_and_skip_minimum_holds() {
+    for attrs in [
+        r#"repeatCount="2.5" min="800ms""#,
+        r#"repeatDur="201ms""#,
+        r#"repeatCount="indefinite" max="300ms""#,
+    ] {
+        let item = parse(&format!(
+            r##"<par dur="2s"><brush dur="2s">
+          <area id="loop" begin="0;1s" dur="100ms" {attrs}/>
+          <area begin="loop.repeatEvent+50ms" dur="20ms" href="#each" actuate="onLoad"/>
+          <area begin="loop.repeat(0);loop.repeat(2)" dur="20ms" href="#second" actuate="onLoad"/>
+        </brush><img id="each" src="each" begin="indefinite" dur="10ms"/>
+        <img id="second" src="second" begin="indefinite" dur="10ms"/></par>"##
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for base in [0, 1000] {
+            assert_eq!(settle(&mut a, &d, base), Step::Wake(base + 100));
+            assert_eq!(settle(&mut a, &d, base + 120), Step::Wake(base + 150));
+            for t in [150, 160, 200, 210, 250, 260, 300, 350, 400, 450, 800] {
+                settle(&mut a, &d, base + t);
+            }
+        }
+        let starts = d.starts.borrow();
+        assert_eq!(
+            starts
+                .iter()
+                .map(|(url, _)| url.rsplit('/').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["each", "second", "each", "each", "second", "each"],
+            "{attrs}"
+        );
+    }
+}
+
+#[test]
+fn live_hotspot_repeats_reset_on_restart_and_end_other_hotspots() {
+    let item=parse(r##"<par dur="3s"><brush dur="3s">
+        <area id="live" begin="accesskey(k)" end="accesskey(x)" dur="100ms" repeatCount="indefinite"/>
+        <area id="relay" begin="live.begin" end="live.repeat(2)"/>
+        <area begin="relay.endEvent" href="#offer" actuate="onLoad" dur="20ms"/>
+    </brush><img id="offer" src="offer" begin="indefinite" dur="10ms"/></par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    for (at, key, wake) in [
+        (100, 'k', 300),
+        (240, 'k', 250),
+        (500, 'k', 700),
+        (700, 'x', 3000),
+    ] {
+        a.input(timing::Input::Key(key), at);
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(wake));
+        if at == 240 {
+            assert_eq!(settle(&mut a, &d, 250), Step::Wake(440));
+            settle(&mut a, &d, 440);
+            settle(&mut a, &d, 450);
+        }
+    }
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn numbered_hotspot_repeat_sleeps_until_requested_iteration() {
+    let item = parse(
+        r##"<par dur="indefinite"><brush dur="indefinite">
+        <area id="spin" dur="1ms" repeatCount="indefinite"/>
+        <area begin="spin.repeat(5000000000)" href="#offer" actuate="onLoad" dur="100ms"/>
+    </brush><img id="offer" src="offer" begin="indefinite" dur="20ms"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(5_000_000_000));
+    settle(&mut a, &d, 5_000_000_000);
+    assert_eq!(d.starts.borrow().len(), 1);
+}
+
+#[test]
+fn late_join_skips_missed_hotspot_repeats() {
+    let item = parse(
+        r##"<par dur="2s"><brush dur="2s">
+        <area id="spin" dur="100ms" repeatCount="indefinite"/>
+        <area id="missed" dur="100ms"/>
+        <area begin="spin.repeatEvent;missed.endEvent+420ms;missed.beginEvent+520ms" href="#offer" actuate="onLoad" dur="80ms"/>
+    </brush><img id="offer" src="offer" begin="indefinite" dur="20ms"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 530), Step::Wake(600));
+    assert!(d.starts.borrow().is_empty());
+    settle(&mut a, &d, 620);
+    settle(&mut a, &d, 670);
+    assert_eq!(d.starts.borrow().len(), 1);
 }
 
 #[test]
@@ -2839,7 +2938,7 @@ fn hotspot_chain_tracks_restarts_and_early_end_without_stale_wakes() {
 }
 
 #[test]
-fn hotspot_deadlines_distinguish_scheduled_end_from_late_event() {
+fn hotspot_deadlines_keep_end_timestamp_when_dispatch_is_late() {
     let item = parse(
         r##"<par dur="4s"><brush dur="4s">
         <area id="live" begin="accesskey(k)" dur="1s"/>
@@ -2854,8 +2953,8 @@ fn hotspot_deadlines_distinguish_scheduled_end_from_late_event() {
     assert_eq!(settle(&mut a, &d, 100), Step::Wake(900));
     settle(&mut a, &d, 900);
     assert_eq!(settle(&mut a, &d, 920), Step::Wake(1100));
-    assert_eq!(settle(&mut a, &d, 1150), Step::Wake(1200));
-    settle(&mut a, &d, 1200);
+    assert_eq!(settle(&mut a, &d, 1130), Step::Wake(1150));
+    settle(&mut a, &d, 1150);
     assert_eq!(d.starts.borrow().len(), 2);
 }
 

@@ -1320,7 +1320,7 @@ fn populate<'a, 'i>(
     };
     if let Some(mut areas) = context.layout.scene.areas.remove(&n.id()) {
         if areas.iter().any(|area| area.event_timed) {
-            let mut siblings = crate::area::events::Siblings::default();
+            let mut siblings = crate::area::events::Siblings::new(n);
             for area in &areas {
                 let link = n.document().get_node(area.node).unwrap();
                 if crate::area::is_area(link) {

@@ -127,15 +127,19 @@ impl DurationSpec {
         })
     }
 
-    pub fn link_span(&self, available: Tick) -> Tick {
+    // The minimum may keep a link active after its final iteration.
+    pub fn repeating_span(&self) -> Tick {
         let simple = self.dur.unwrap_or(Tick::MAX);
         let repeated = match (simple, self.repetitions) {
             (0, _) => 0,
             (Tick::MAX, _) | (_, None) => Tick::MAX,
             (_, Some(count)) => (simple as f64 * count) as Tick,
         };
-        repeated
-            .min(self.repeat_dur.unwrap_or(Tick::MAX))
+        repeated.min(self.repeat_dur.unwrap_or(Tick::MAX))
+    }
+
+    pub fn link_span(&self, available: Tick) -> Tick {
+        self.repeating_span()
             .min(available)
             .clamp(self.min, self.max)
     }
