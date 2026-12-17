@@ -263,6 +263,7 @@ pub fn text_path(src: &url::Url) -> bool {
     matches!(extension(src).as_str(), "txt" | "smiltext" | "st")
 }
 
+#[derive(Clone)]
 pub struct External {
     style: Style,
     timed: bool,
@@ -270,6 +271,13 @@ pub struct External {
 }
 
 impl External {
+    pub fn for_url(&self, src: &url::Url) -> Self {
+        Self {
+            timed: matches!(extension(src).as_str(), "smil" | "smiltext" | "st"),
+            ..self.clone()
+        }
+    }
+
     pub fn new(n: Node, styles: &Styles, duration: Option<Tick>, src: &url::Url) -> Result<Self> {
         let mime = n
             .attribute("type")

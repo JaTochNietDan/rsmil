@@ -16,14 +16,22 @@ pub struct Clip {
 
 impl Clip {
     pub fn parse(node: Node, image: bool) -> Result<Self> {
-        let read = |modern, legacy| {
-            node.attribute(modern)
-                .or_else(|| node.attribute(legacy))
-                .map(|s| timestamp(s.trim()).with_context(|| format!("invalid {modern} {s:?}")))
+        Self::values(
+            node.attribute("clipBegin")
+                .or_else(|| node.attribute("clip-begin")),
+            node.attribute("clipEnd")
+                .or_else(|| node.attribute("clip-end")),
+            image,
+        )
+    }
+
+    pub fn values(begin: Option<&str>, end: Option<&str>, image: bool) -> Result<Self> {
+        let read = |s: Option<&str>, key: &str| {
+            s.map(|s| timestamp(s.trim()).with_context(|| format!("invalid {key} {s:?}")))
                 .transpose()
         };
-        let start = read("clipBegin", "clip-begin")?;
-        let end_ns = read("clipEnd", "clip-end")?;
+        let start = read(begin, "clipBegin")?;
+        let end_ns = read(end, "clipEnd")?;
         ensure!(
             !image || (start.is_none() && end_ns.is_none()),
             "clipping a still image is unsupported"

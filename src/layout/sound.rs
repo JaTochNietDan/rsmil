@@ -86,11 +86,13 @@ impl Channel {
     }
 }
 
+#[derive(Clone)]
 struct Envelope {
     track: Track<Level>,
     decibels: bool,
 }
 
+#[derive(Clone)]
 pub struct Sound {
     channel: Channel,
     routing: Vec<Track<Channel>>,

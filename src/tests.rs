@@ -12,6 +12,9 @@ struct Fake {
     signage: bool,
     forecast: Option<Tick>,
     starts: RefCell<Vec<(String, Tick)>>,
+    prefetches: RefCell<Vec<Url>>,
+    last_inline: Cell<Option<crate::transition::Visual>>,
+    media: RefCell<Vec<(playlist::MediaType, timing::Clip, bool)>>,
     eof: Rc<Cell<bool>>,
     pauses: Pauses,
 }
@@ -35,7 +38,8 @@ impl Decoder for Fake {
     fn continuous(&self) -> bool {
         self.signage
     }
-    fn prefetch(&self, _: &Url) -> Result<Box<dyn Playback>> {
+    fn prefetch(&self, url: &Url) -> Result<Box<dyn Playback>> {
+        self.prefetches.borrow_mut().push(url.clone());
         Ok(Box::new(Handle(
             self.eof.clone(),
             self.forecast,
@@ -45,9 +49,10 @@ impl Decoder for Fake {
     fn inline(
         &self,
         _: crate::playlist::Inline,
-        _: crate::transition::Visual,
+        visual: crate::transition::Visual,
         _: Tick,
     ) -> Box<dyn Playback> {
+        self.last_inline.set(Some(visual));
         Box::new(Handle(self.eof.clone(), self.forecast, self.pauses.clone()))
     }
     fn failed(&self, err: anyhow::Error) {
@@ -60,11 +65,12 @@ impl Decoder for Fake {
         &self,
         src: &Url,
         clip: timing::Clip,
-        _: playlist::MediaType,
-        _: Option<std::sync::Arc<crate::smil_text::External>>,
+        kind: playlist::MediaType,
+        text: Option<std::sync::Arc<crate::smil_text::External>>,
         _: Option<std::sync::Arc<crate::layout::Sound>>,
         _: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
+        self.media.borrow_mut().push((kind, clip, text.is_some()));
         self.starts
             .borrow_mut()
             .push((src.to_string(), clip.start_ms()));
@@ -2932,4 +2938,185 @@ fn remote_state_rejects_unsafe_sources_before_io_and_ignores_payload_metadata() 
         Step::Wake(1000)
     );
     assert_eq!(d.starts.borrow().len(), 1);
+}
+
+#[test]
+fn activation_resolves_sources_clips_and_prefetch_after_state_edits() {
+    let xml = r#"<smil xml:base="media/"><head><state><data><slot>0</slot></data></state></head><body>
+    <seq repeatCount="2" xml:base="today/">
+      <setvalue ref="slot" value="slot+1"/>
+      <par>
+        <prefetch src="ad-{slot}.webm" dur="100ms"/>
+        <video src="ad-{slot}.webm" clipBegin="npt={slot}.25s" clipEnd="{slot+1}.5s" dur="1s"/>
+      </par>
+    </seq></body></smil>"#;
+    let item = playlist::parse(
+        xml,
+        &Url::parse("https://example.org/show.smil").unwrap(),
+        epoch(),
+    )
+    .unwrap();
+    assert!(item.first_resource().is_none());
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for at in [0, 100, 1000, 1100, 2000] {
+        for _ in 0..5 {
+            if a.step(at, &d).unwrap() != Step::Wake(at) {
+                break;
+            }
+        }
+    }
+    assert_eq!(d.starts.borrow().len(), 2);
+    for (index, (url, clip)) in d.starts.borrow().iter().enumerate() {
+        let slot = index + 1;
+        assert_eq!(
+            url,
+            &format!("https://example.org/media/today/ad-{slot}.webm")
+        );
+        assert_eq!(url, d.prefetches.borrow()[index].as_str());
+        assert_eq!(*clip, (slot as Tick) * 1000 + 250);
+        assert_eq!(d.media.borrow()[index].1.duration_ms(), Some(1250));
+    }
+}
+
+#[test]
+fn interpolated_refs_infer_media_type_after_expansion_and_respect_explicit_types() {
+    use playlist::MediaType::*;
+    let item = parse(
+        r#"<par>
+       <ref src="{'photo.PNG'}" dur="1s"/>
+       <ref src="{'notice.st'}" dur="1s"/>
+       <ref src="{'audio.wav'}" dur="1s"/>
+       <ref src="{'photo.PNG'}" type="video/webm" dur="1s"/>
+       <text src="daily-{smil-screenDepth()}.txt" dur="1s"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    Active::new(&item, 0, Tick::MAX).step(0, &d).unwrap();
+    assert_eq!(
+        d.media
+            .borrow()
+            .iter()
+            .map(|(ty, _, text)| (*ty, *text))
+            .collect::<Vec<_>>(),
+        [
+            (Image, false),
+            (Text, true),
+            (Audio, false),
+            (Video, false),
+            (Text, true)
+        ]
+    );
+    assert_eq!(
+        d.starts.borrow().last().unwrap().0,
+        "file:///demo/daily-24.txt"
+    );
+}
+
+#[test]
+fn templates_cannot_switch_remote_data_to_local_files_or_unsupported_schemes() {
+    for base in ["file:///display/show.smil", "https://example.org/show.smil"] {
+        for value in ["file:///private", "javascript:alert(1)", ""] {
+            let (item, _) = playlist::parse_with_state(
+                r#"<smil><head><state src="https://example.org/menu.xml"/></head>
+                <body><par><img src="{image}" dur="1s"/><prefetch src="{image}" dur="1s"/></par>
+                <img src="safe.png" dur="1s"/></body></smil>"#,
+                &Url::parse(base).unwrap(),
+                epoch(),
+                |_| Ok(Some(format!("<data><image>{value}</image></data>").into())),
+            )
+            .unwrap();
+            let d = Fake {
+                signage: true,
+                ..Default::default()
+            };
+            let mut a = Active::new(&item, 0, Tick::MAX);
+            assert_eq!(a.step(0, &d).unwrap(), Step::Wake(1000));
+            assert_eq!(d.failures.get(), 2);
+            assert!(d.starts.borrow().is_empty() && d.prefetches.borrow().is_empty());
+            assert_eq!(a.step(1000, &d).unwrap(), Step::Wake(2000));
+            assert!(d.starts.borrow()[0].0.ends_with("safe.png"));
+        }
+    }
+}
+
+#[test]
+fn animation_samples_interpolated_brush_color_and_opacity() {
+    let xml = r#"<smil><head><state><data><color>red</color><opacity>50</opacity></data></state></head>
+        <body><brush color="{color}" mediaOpacity="{opacity}%" dur="2s">
+        <animateColor attributeName="color" to="blue" dur="2s"/>
+        <animate attributeName="mediaOpacity" to="1" dur="2s"/>
+        </brush></body></smil>"#;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///menu.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    Active::new(&item, 0, Tick::MAX).step(0, &d).unwrap();
+    let mut visual = d.last_inline.get().unwrap();
+    visual.frozen_time = Some(1000);
+    assert_eq!(
+        scene.animate(&mut visual).0,
+        Some(eframe::egui::Color32::from_rgb(128, 0, 128))
+    );
+    assert_eq!(visual.region.media_opacity, Some(0.75));
+}
+
+#[test]
+fn attribute_templates_do_not_change_smil_timing_syntax() {
+    for key in ["begin", "dur", "end", "repeatCount"] {
+        assert!(parse(&format!(r#"<video src="movie" {key}="{{number}}"/>"#)).is_err());
+    }
+}
+
+#[test]
+fn attribute_values_stay_bound_until_the_next_activation() {
+    let xml = r#"<smil><head><state><data><name>first</name></data></state></head>
+    <body><par dur="5s">
+      <img src="{name}.png" begin="0s;3s" dur="1s" repeatCount="2"/>
+      <setvalue ref="name" value="'second'" begin="0.5s"/>
+    </par></body></smil>"#;
+    let item = playlist::parse(
+        xml,
+        &Url::parse("https://example.org/menu.smil").unwrap(),
+        epoch(),
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for at in [0, 500, 1000, 2000, 3000, 4000] {
+        for _ in 0..5 {
+            if a.step(at, &d).unwrap() != Step::Wake(at) {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|(s, _)| s.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["first.png", "first.png", "second.png", "second.png"]
+    );
+}
+
+#[test]
+fn invalid_expanded_clip_keeps_the_next_slot_on_time() {
+    let item = parse(
+        r#"<video src="clip.webm" clipBegin="{4}s" clipEnd="2s" dur="1s"/>
+        <img src="next.png" dur="500ms"/>"#,
+    )
+    .unwrap();
+    let d = Fake {
+        signage: true,
+        ..Default::default()
+    };
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(1000));
+    assert_eq!(d.failures.get(), 1);
+    assert_eq!(a.step(1000, &d).unwrap(), Step::Wake(1500));
+    assert_eq!(
+        d.starts.borrow().as_slice(),
+        &[("file:///demo/next.png".into(), 0)]
+    );
 }

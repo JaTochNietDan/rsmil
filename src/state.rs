@@ -1,6 +1,7 @@
 //! SMIL UserState. The XML model belongs to a playback run. Expressions
 //! cannot dereference URLs or access the playlist's document tree.
 mod expression;
+pub mod template;
 use anyhow::{Context, Result, bail, ensure};
 pub use expression::Expression;
 use oxml::{Document, NodeId, NodeKind, xpath::Value};

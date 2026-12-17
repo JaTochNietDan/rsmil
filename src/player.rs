@@ -75,6 +75,7 @@ pub enum Step {
 /// One interval, with offsets resolved into document time when its syncbase is known.
 pub struct Active<'a> {
     item: &'a Item,
+    resolved: Option<Box<Kind>>,
     model: Option<Box<crate::state::Model>>,
     anchor: Tick,
     active_end: Tick,
@@ -156,6 +157,7 @@ impl<'a> Active<'a> {
         let limit = active_end.min(item.dur.map_or(Tick::MAX, |d| start.saturating_add(d)));
         Self {
             item,
+            resolved: None,
             model: None,
             anchor: start,
             iteration: 0,
@@ -300,7 +302,10 @@ impl<'a> Active<'a> {
             });
         }
         let step = match self.advance(now, decoder, pending) {
-            Err(err) if matches!(self.item.kind, Kind::Media { .. } | Kind::Prefetch(_)) => {
+            Err(err)
+                if self.item.templates.is_some()
+                    || matches!(self.item.kind, Kind::Media { .. } | Kind::Prefetch(_)) =>
+            {
                 decoder.failed(err);
                 // Preserve scheduled boundaries. An indefinite failed source has
                 // no next boundary, so reopen it in signage mode instead of
@@ -479,7 +484,14 @@ impl<'a> Active<'a> {
             false
         };
         if matches!(self.state, State::New) {
-            self.state = match &self.item.kind {
+            // Interpolate on activation. A decoder retry or simple repeat keeps
+            // the same values. An interval restart gets a fresh Active.
+            if self.resolved.is_none()
+                && let Some(attrs) = &self.item.templates
+            {
+                self.resolved = Some(attrs.render(&self.item.kind, pending.model())?);
+            }
+            self.state = match self.resolved.as_deref().unwrap_or(&self.item.kind) {
                 Kind::Inline {
                     content,
                     region,
@@ -573,10 +585,18 @@ impl<'a> Active<'a> {
                     child: None,
                 },
                 Kind::Priority(_) => State::Priority(Default::default()),
-                Kind::Exclusive(items, policies) => State::Exclusive(Box::new(
-                    exclusive::Running::new(items, policies, self.start, self.limit),
-                )),
-                Kind::Par(items, order) => {
+                Kind::Exclusive(..) => {
+                    let Kind::Exclusive(items, policies) = &self.item.kind else {
+                        unreachable!()
+                    };
+                    State::Exclusive(Box::new(exclusive::Running::new(
+                        items, policies, self.start, self.limit,
+                    )))
+                }
+                Kind::Par(..) => {
+                    let Kind::Par(items, order) = &self.item.kind else {
+                        unreachable!()
+                    };
                     if order.is_empty() {
                         State::Par {
                             children: items

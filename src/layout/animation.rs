@@ -8,6 +8,7 @@ use eframe::egui::Color32;
 pub(super) use motion::Motion;
 use roxmltree::Node;
 
+#[derive(Clone)]
 struct Spline([f32; 4]);
 
 impl Spline {
@@ -47,6 +48,7 @@ impl Spline {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Track<T> {
     pub(super) begin: Tick,
     dur: Tick,
@@ -645,7 +647,11 @@ impl Styles {
             return Ok(None);
         }
         if !styles.color.is_empty() {
-            styles.base = color(n.attribute("color").unwrap_or("transparent"))?;
+            styles.base = color(
+                n.attribute("color")
+                    .filter(|v| !crate::state::template::dynamic(v))
+                    .unwrap_or("transparent"),
+            )?;
         }
         // Later starts take precedence. For simultaneous starts, keep document order.
         styles.filters.sort_by_key(|f| f.progress.begin);
@@ -678,14 +684,23 @@ impl Styles {
         (None, wake)
     }
 
+    #[cfg(test)]
     pub fn sample(&self, time: Tick, opacity: &mut Option<f32>) -> (Option<Color32>, Option<Tick>) {
+        self.sample_with_base(time, opacity, None)
+    }
+    pub fn sample_with_base(
+        &self,
+        time: Tick,
+        opacity: &mut Option<f32>,
+        brush_base: Option<Color32>,
+    ) -> (Option<Color32>, Option<Tick>) {
         let ([level], mut wake) =
             Track::stack(&self.opacity, time, [opacity.unwrap_or(1.)], |v| [v]);
         *opacity = Some(level.clamp(0., 1.));
         let brush = if self.color.is_empty() {
             None
         } else {
-            let (color, next) = sample_color(&self.color, time, self.base);
+            let (color, next) = sample_color(&self.color, time, brush_base.unwrap_or(self.base));
             if let Some(ms) = next {
                 wake = Some(wake.map_or(ms, |old| old.min(ms)));
             }

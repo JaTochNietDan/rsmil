@@ -111,6 +111,7 @@ pub struct Region {
     sound_db: f64,
     channel: sound::Channel,
     pub media_opacity: Option<f32>,
+    pub brush_base: Option<Color32>,
     pub media_background_opacity: Option<f32>,
     pub chroma: Chroma,
     pub sensitivity: Sensitivity,
@@ -255,7 +256,11 @@ impl Scene {
     ) {
         if let Some(styles) = self.animations.get(&visual.node) {
             let time = visual.simple_time();
-            let (brush, wake) = styles.sample(time, &mut visual.region.media_opacity);
+            let (brush, wake) = styles.sample_with_base(
+                time,
+                &mut visual.region.media_opacity,
+                visual.region.brush_base,
+            );
             let (filter, next) = styles.filter(time);
             (
                 brush,
@@ -354,12 +359,18 @@ fn opacity(node: Node, name: &str) -> Result<Option<f32>> {
     let Some(value) = node.attribute(name).map(str::trim) else {
         return Ok(None);
     };
+    if matches!(name, "mediaOpacity" | "mediaBackgroundOpacity")
+        && !node.has_tag_name("region")
+        && crate::state::template::dynamic(value)
+    {
+        return Ok(None);
+    }
     Ok(Some(
         parse_opacity(value).with_context(|| format!("invalid {name}"))?,
     ))
 }
 
-fn parse_opacity(value: &str) -> Result<f32> {
+pub fn parse_opacity(value: &str) -> Result<f32> {
     let level = if let Some(percent) = value.strip_suffix('%') {
         percent.parse::<f32>()? / 100.
     } else {
@@ -549,6 +560,7 @@ impl Layout {
         );
         let index = self.scene.planes.len();
         let region = Region {
+            brush_base: None,
             bounds: Some(bounds),
             clip: Some(bounds.intersect(p.clip.unwrap_or(frame))),
             canvas: Some(canvas),

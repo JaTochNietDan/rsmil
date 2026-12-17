@@ -27,15 +27,11 @@ impl<'a> Resources<'a> {
 
     fn resolve(&mut self, base: Option<NodeId>, value: &str) -> Result<Url> {
         let parent = base.map_or(self.document, |id| &self.bases[&id]);
-        let url = parent.join(value)?;
-        ensure!(
-            self.document.scheme() == "file" || url.scheme() != "file",
-            "network playlists cannot open local files"
-        );
-        ensure!(
-            matches!(url.scheme(), "file" | "http" | "https"),
-            "unsupported media URI scheme"
-        );
+        let url = join(parent, value, self.document.scheme() == "file")?;
+        self.reserve(url)
+    }
+
+    fn reserve(&mut self, url: Url) -> Result<Url> {
         self.remaining = self
             .remaining
             .checked_sub(url.as_str().len())
@@ -48,6 +44,16 @@ impl<'a> Resources<'a> {
             .attribute("src")
             .filter(|s| !s.trim().is_empty())
             .context("missing media src")?;
+        let base = self.base(n)?;
+        self.resolve(base, source)
+    }
+
+    pub fn template_base(&mut self, n: Node) -> Result<Url> {
+        let base = self.base(n)?;
+        self.reserve(base.map_or(self.document, |id| &self.bases[&id]).clone())
+    }
+
+    fn base(&mut self, n: Node) -> Result<Option<NodeId>> {
         let mut path = Vec::new();
         let mut base = None;
         for ancestor in n.ancestors().filter(Node::is_element) {
@@ -66,8 +72,21 @@ impl<'a> Resources<'a> {
             self.bases.insert(ancestor.id(), resolved);
             base = Some(ancestor.id());
         }
-        self.resolve(base, source)
+        Ok(base)
     }
+}
+
+pub(super) fn join(parent: &Url, value: &str, allow_local: bool) -> Result<Url> {
+    let url = parent.join(value)?;
+    ensure!(
+        allow_local || url.scheme() != "file",
+        "network playlists cannot open local files"
+    );
+    ensure!(
+        matches!(url.scheme(), "file" | "http" | "https"),
+        "unsupported media URI scheme"
+    );
+    Ok(url)
 }
 
 impl MediaType {
@@ -109,21 +128,27 @@ pub(super) fn media_type(n: Node, src: &Url) -> Result<MediaType> {
     }
     Ok(match name {
         "text" | "textstream" => MediaType::Text,
-        "ref" if crate::smil_text::text_path(src) => MediaType::Text,
         "img" => MediaType::Image,
         "audio" => MediaType::Audio,
-        "ref" => match src
-            .path()
-            .rsplit_once('.')
-            .map(|p| p.1.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("jpg" | "jpeg" | "png" | "bmp" | "webp" | "gif" | "tiff" | "tif" | "avif") => {
-                MediaType::Image
-            }
-            Some("wav" | "mp3" | "flac" | "aac" | "m4a" | "oga" | "opus") => MediaType::Audio,
-            _ => MediaType::Video,
-        },
+        "ref" => infer(src),
         _ => MediaType::Video,
     })
+}
+
+pub(super) fn infer(src: &Url) -> MediaType {
+    if crate::smil_text::text_path(src) {
+        return MediaType::Text;
+    }
+    match src
+        .path()
+        .rsplit_once('.')
+        .map(|p| p.1.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg" | "png" | "bmp" | "webp" | "gif" | "tiff" | "tif" | "avif") => {
+            MediaType::Image
+        }
+        Some("wav" | "mp3" | "flac" | "aac" | "m4a" | "oga" | "opus") => MediaType::Audio,
+        _ => MediaType::Video,
+    }
 }

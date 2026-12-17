@@ -1,3 +1,4 @@
+mod interpolation;
 mod resources;
 mod sync;
 use crate::layout::{Layout, Region};
@@ -127,6 +128,7 @@ pub struct Cue {
 }
 
 pub struct Item {
+    pub templates: Option<Box<interpolation::Attributes>>,
     pub initial: Option<Box<crate::state::Model>>,
     pub guard: Option<Box<crate::state::Expression>>,
     pub publish: Option<Box<sync::Publish>>,
@@ -334,6 +336,7 @@ pub fn parse_with_state(
     let mut tests = crate::content::Tests::device();
     let mut schema = crate::state::Schema::default();
     let mut resources = resources::Resources::new(base);
+    let mut allow_file = base.scheme() == "file";
     let mut initial = None;
     for n in root.children().filter(crate::metadata::element) {
         ensure!(
@@ -359,6 +362,7 @@ pub fn parse_with_state(
                                 url.fragment().is_none(),
                                 "state source fragments are unsupported"
                             );
+                            allow_file &= url.scheme() == "file";
                             load(&url)?
                         } else {
                             None
@@ -400,7 +404,10 @@ pub fn parse_with_state(
     let mut timed = HashMap::new();
     let mut needs_state = false;
     for n in crate::metadata::elements(body) {
-        needs_state |= n.has_attribute("expr")
+        needs_state |= n
+            .attributes()
+            .any(|a| crate::state::template::dynamic(a.value()))
+            || n.has_attribute("expr")
             || matches!(n.tag_name().name(), "setvalue" | "delvalue" | "newvalue");
         if let Some(id) = n
             .attribute("id")
@@ -442,6 +449,7 @@ pub fn parse_with_state(
         media_ids,
         timed,
         cross: false,
+        allow_file,
         schema,
         resources,
         epoch,
@@ -565,6 +573,7 @@ struct ParseContext<'a, 'doc, 'input> {
     automatic: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
     cross: bool,
+    allow_file: bool,
     schema: crate::state::Schema,
     timed: HashMap<&'doc str, Option<roxmltree::NodeId>>,
     media_ids: HashMap<&'doc str, Option<roxmltree::NodeId>>,
@@ -628,6 +637,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         classes.push(Class {
             window,
             sequence: Item {
+                templates: None,
                 guard: None,
                 initial: None,
                 publish: None,
@@ -797,6 +807,13 @@ fn item(
         name,
         "audio" | "video" | "img" | "ref" | "text" | "textstream"
     );
+    let mut templates =
+        if (media && n.has_attribute("src")) || matches!(name, "brush" | "smilText" | "prefetch") {
+            interpolation::Attributes::parse(n, context)?
+        } else {
+            None
+        };
+    let dynamic_url = templates.as_ref().is_some_and(|t| t.source.is_some());
     let mut cues = Vec::new();
     let kind = if matches!(name, "setvalue" | "delvalue" | "newvalue") {
         Kind::Edit(Box::new(context.schema.edit(n)?))
@@ -834,10 +851,15 @@ fn item(
             n.attribute(*key)
                 .is_none_or(|v| matches!(v.trim(), "100%" | "0%"))
         });
-        let src = context.resources.media_url(n)?;
+        let src = if dynamic_url {
+            context.resources.template_base(n)?
+        } else {
+            context.resources.media_url(n)?
+        };
         if whole {
             Kind::Prefetch(src)
         } else {
+            templates = None;
             Kind::Seq(Vec::new())
         }
     } else if name == "brush" {
@@ -875,8 +897,12 @@ fn item(
                 .any(|c| c.is_text() && !c.text().unwrap_or_default().trim().is_empty()),
             "unexpected text inside brush"
         );
-        let color = crate::layout::parse_color(n.attribute("color").unwrap_or("transparent"))?
-            .unwrap_or(eframe::egui::Color32::TRANSPARENT);
+        let color = crate::layout::parse_color(
+            n.attribute("color")
+                .filter(|v| !crate::state::template::dynamic(v))
+                .unwrap_or("transparent"),
+        )?
+        .unwrap_or(eframe::egui::Color32::TRANSPARENT);
         Kind::Inline {
             content: Inline::Brush(color),
             region: context.layout.resolve(n)?,
@@ -940,14 +966,38 @@ fn item(
             ],
         )?;
         if n.has_attribute("src") {
-            let src = context.resources.media_url(n)?;
-            let media_type = resources::media_type(n, &src)?;
+            let src = if dynamic_url {
+                context.resources.template_base(n)?
+            } else {
+                context.resources.media_url(n)?
+            };
+            let media_type = if let Some(t) = templates.as_mut()
+                && t.infer
+            {
+                t.text = Some(crate::smil_text::External::new(
+                    n,
+                    &context.styles,
+                    dur,
+                    &src,
+                )?);
+                MediaType::Video
+            } else {
+                resources::media_type(n, &src)?
+            };
             ensure!(
                 !matches!(media_type, MediaType::Audio | MediaType::Text)
                     || !n.has_attribute("panZoom"),
                 "panZoom requires video or image media"
             );
-            let clip = crate::timing::Clip::parse(n, media_type == MediaType::Image)?;
+            let clip = if templates.as_ref().is_some_and(|t| t.clip.is_some()) {
+                ensure!(
+                    media_type != MediaType::Image,
+                    "clipping a still image is unsupported"
+                );
+                crate::timing::Clip::default()
+            } else {
+                crate::timing::Clip::parse(n, media_type == MediaType::Image)?
+            };
             let region = context.layout.resolve_media(n, media_type)?;
             let text = if media_type == MediaType::Text {
                 Some(std::sync::Arc::new(crate::smil_text::External::new(
@@ -958,7 +1008,8 @@ fn item(
                 )?))
             } else {
                 ensure!(
-                    !n.attributes().any(|a| a.name().starts_with("text")),
+                    templates.as_ref().is_some_and(|t| t.infer)
+                        || !n.attributes().any(|a| a.name().starts_with("text")),
                     "text styles require text media"
                 );
                 None
@@ -1131,6 +1182,7 @@ fn item(
     }
     cues.sort_by_key(|c| c.begin);
     Ok(Item {
+        templates,
         guard: context.schema.guard(n),
         initial: None,
         publish: None,
@@ -1235,6 +1287,7 @@ impl Item {
     }
     pub fn first_source(&self) -> Option<(&Url, bool)> {
         if self.guard.is_some()
+            || self.templates.as_ref().is_some_and(|t| t.source.is_some())
             || self.times().any(|(end, time)| {
                 !end && matches!(time, Time::Input(crate::timing::Input::StateChange(_), _))
             })
