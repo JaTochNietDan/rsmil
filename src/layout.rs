@@ -146,6 +146,15 @@ impl Scene {
         self.animations.get(&n.id())?.entrance()
     }
 
+    pub fn stack_level(
+        &self,
+        visual: &mut crate::transition::Visual,
+    ) -> Option<crate::timing::Tick> {
+        self.motions
+            .get(&visual.node)?
+            .stack_level(visual.simple_time(), &mut visual.region)
+    }
+
     pub fn move_media(
         &self,
         visual: &mut crate::transition::Visual,
@@ -153,8 +162,7 @@ impl Scene {
         let Some(motion) = self.motions.get(&visual.node) else {
             return (None, None);
         };
-        let wake = motion.apply(visual.simple_time(), &mut visual.region);
-        (motion.background, wake)
+        motion.apply(visual.simple_time(), &mut visual.region)
     }
 
     pub fn animate(
@@ -199,9 +207,19 @@ impl Scene {
         self.planes[index].region
     }
 
-    // Build only when the active layers change. Keep activation order even
+    // Rebuild when active layers or their depth change. Keep activation order even
     // when individual media retire inside a still-active parent group.
-    pub fn plan(&self, layers: &[usize], activation: &mut Vec<usize>) -> Vec<Paint> {
+    #[cfg(test)]
+    fn plan(&self, layers: &[usize], activation: &mut Vec<usize>) -> Vec<Paint> {
+        self.plan_with_depth(layers, activation, |i| self.region(layers[i]).z)
+    }
+
+    pub fn plan_with_depth(
+        &self,
+        layers: &[usize],
+        activation: &mut Vec<usize>,
+        depth: impl Fn(usize) -> i32,
+    ) -> Vec<Paint> {
         let mut media = vec![Vec::new(); self.planes.len()];
         for (slot, index) in layers.iter().enumerate() {
             media[*index].push(slot);
@@ -241,8 +259,12 @@ impl Scene {
             result.extend(media[i].iter().copied().map(Paint::Media));
             let start = stack.len();
             stack.extend(plane.children.iter().copied());
-            stack[start..]
-                .sort_by_key(|i| std::cmp::Reverse((self.planes[*i].region.z, activation[*i], *i)));
+            stack[start..].sort_by_key(|i| {
+                let z = media[*i]
+                    .first()
+                    .map_or(self.planes[*i].region.z, |&slot| depth(slot));
+                std::cmp::Reverse((z, activation[*i], *i))
+            });
         }
         result
     }
@@ -334,27 +356,40 @@ fn pixels(value: &str) -> Result<f32> {
     Ok(n)
 }
 
+fn length(value: &str, size: f32) -> Result<f32> {
+    if let Some(percent) = value.strip_suffix('%') {
+        Ok(pixels(percent)? * size / 100.)
+    } else {
+        pixels(value)
+    }
+}
+
 fn axis(n: Node, size: f32, start: &str, end: &str, extent: &str) -> Result<(f32, f32)> {
     let length = |key| {
         n.attribute(key)
             .filter(|s| *s != "auto")
-            .map(|v| {
-                if let Some(percent) = v.strip_suffix('%') {
-                    Ok(pixels(percent)? * size / 100.)
-                } else {
-                    pixels(v)
-                }
-            })
+            .map(|v| length(v, size))
             .transpose()
     };
-    let a = length(start)?;
-    let b = length(end)?;
-    let width = length(extent)?.unwrap_or(size - a.unwrap_or(0.) - b.unwrap_or(0.));
-    ensure!(width > 0. && width.is_finite(), "invalid region {extent}");
-    Ok((
-        a.unwrap_or_else(|| b.map_or(0., |gap| size - gap - width)),
-        width,
-    ))
+    let (offset, width) = resolve_axis(size, length(start)?, length(extent)?, length(end)?);
+    ensure!(width >= 0. && width.is_finite(), "invalid region {extent}");
+    Ok((offset, width))
+}
+
+// SMIL placeholder constraints. A specified start and extent override the
+// opposite edge. An automatic extent fills the space between the edges.
+fn resolve_axis(
+    size: f32,
+    start: Option<f32>,
+    extent: Option<f32>,
+    end: Option<f32>,
+) -> (f32, f32) {
+    let width = extent.unwrap_or(size - start.unwrap_or(0.) - end.unwrap_or(0.));
+    let offset = start.unwrap_or(match (extent, end) {
+        (Some(_), Some(gap)) => size - gap - width,
+        _ => 0.,
+    });
+    (offset, width)
 }
 
 impl Layout {
@@ -429,7 +464,7 @@ impl Layout {
         let (y, h) = axis(n, frame.height(), "top", "bottom", "height")?;
         let bounds = Rect::from_min_size(frame.min + vec2(x, y), vec2(w, h));
         ensure!(
-            bounds.is_finite() && bounds.is_positive(),
+            bounds.is_finite() && (dynamic || bounds.is_positive()),
             "invalid region geometry"
         );
         let index = self.scene.planes.len();
@@ -515,7 +550,12 @@ impl Layout {
                 .with_context(|| format!("unknown region {name}"))?,
             None => 0,
         };
-        let moving = n.children().any(|c| c.has_tag_name("animateMotion"));
+        let moving = n.children().any(|c| {
+            c.has_tag_name("animateMotion")
+                || (index != 0
+                    && c.attribute("attributeName")
+                        .is_some_and(animation::Motion::target))
+        });
         let parent = self.scene.region(index);
         if moving
             || (index != 0
@@ -542,14 +582,13 @@ impl Layout {
                     .bounds
                     .unwrap_or_else(|| Rect::from_min_size(pos2(0., 0.), parent.logical_size()));
                 // The dynamic sub-region's background travels with the media.
-                let background = self.scene.planes[index].background.take();
+                self.scene.planes[index].background = None;
                 self.scene.motions.insert(
                     n.id(),
                     animation::Motion::parse(
                         n,
                         frame,
                         parent.clip.unwrap_or(frame),
-                        background,
                         &mut self.motion_points,
                     )?,
                 );
@@ -829,5 +868,100 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    fn animated_region(xml: &str, time: i64) -> (Rect, Rect, Option<Color32>, i32, Option<i64>) {
+        let mut layout =
+            layout(r#"<region id="r" left="100" top="50" width="400" height="200"/>"#).unwrap();
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let n = doc.root_element();
+        let mut region = layout.resolve(n).unwrap();
+        let animation = &layout.scene.motions[&n.id()];
+        let (background, wake) = animation.apply(time, &mut region);
+        let next = animation.stack_level(time, &mut region);
+        (
+            region.bounds.unwrap(),
+            region.clip.unwrap(),
+            background,
+            region.z,
+            wake.into_iter().chain(next).min(),
+        )
+    }
+
+    #[test]
+    fn animated_size_stays_anchored_and_restores_automatic_edges() {
+        let xml = r#"<img region="r" width="0" right="10%" bottom="20">
+            <animate attributeName="width" from="0" to="50%" dur="2s" fill="freeze"/>
+            <set attributeName="height" begin="500ms" dur="1s" to="50%"/>
+        </img>"#;
+        assert!(!animated_region(xml, 0).1.is_positive());
+        assert_eq!(
+            animated_region(xml, 1000).0,
+            Rect::from_min_size(pos2(360., 130.), vec2(100., 100.))
+        );
+        let (bounds, clip, _, _, wake) = animated_region(xml, 2000);
+        assert_eq!(
+            bounds,
+            Rect::from_min_size(pos2(260., 50.), vec2(200., 180.))
+        );
+        assert_eq!(clip, bounds);
+        assert_eq!(wake, None);
+    }
+
+    #[test]
+    fn animated_edges_recompute_auto_extent_and_preserve_ancestor_clip() {
+        let xml = r#"<brush region="r">
+            <animate attributeName="left" values="-100;100" dur="2s"/>
+            <set attributeName="right" to="25%" dur="2s"/>
+            <animate attributeName="top" values="0;50%" dur="2s"/>
+            <set attributeName="bottom" to="10%" dur="2s"/>
+        </brush>"#;
+        let (bounds, clip, ..) = animated_region(xml, 0);
+        assert_eq!(bounds, Rect::from_min_max(pos2(0., 50.), pos2(400., 230.)));
+        assert_eq!(clip.min, pos2(100., 50.));
+        assert_eq!(
+            animated_region(xml, 1000).0,
+            Rect::from_min_max(pos2(100., 100.), pos2(400., 230.))
+        );
+        assert_eq!(
+            animated_region(xml, 2000).0,
+            Rect::from_min_size(pos2(100., 50.), vec2(400., 200.))
+        );
+    }
+
+    #[test]
+    fn path_and_scalar_animation_share_priority_per_axis() {
+        let xml = r#"<video region="r" width="100" height="60">
+            <animateMotion dur="2s" from="(0,0)" to="(200,100)"/>
+            <animate attributeName="left" begin="500ms" dur="1s" by="40"/>
+            <set attributeName="top" begin="500ms" dur="1s" to="10%"/>
+        </video>"#;
+        assert_eq!(animated_region(xml, 1000).0.min, pos2(220., 70.));
+        assert_eq!(animated_region(xml, 1500).0.min, pos2(250., 125.));
+    }
+
+    #[test]
+    fn animated_background_respects_opacity_and_stacking_updates_keep_activation_order() {
+        let xml = r#"<img region="r" z-index="-1" backgroundColor="blue" backgroundOpacity="50%">
+            <animateColor attributeName="backgroundColor" from="blue" to="red" dur="2s" fill="freeze"/>
+            <set attributeName="z-index" to="2" begin="1s" dur="1s"/>
+        </img>"#;
+        let (_, _, color, z, wake) = animated_region(xml, 1000);
+        assert_eq!(z, 2);
+        assert_eq!(wake, Some(0));
+        assert_eq!(
+            color,
+            Some(Color32::from_rgb(128, 0, 128).gamma_multiply(0.5))
+        );
+        let (_, _, color, z, wake) = animated_region(xml, 2000);
+        assert_eq!(color, Some(Color32::RED.gamma_multiply(0.5)));
+        assert_eq!((z, wake), (-1, None));
+        let scene = layout("<region/><region/>").unwrap().scene;
+        let mut activation = vec![];
+        let mut plan =
+            |z| scene.plan_with_depth(&[1, 2], &mut activation, |i| if i == 0 { z } else { 0 });
+        assert_eq!(plan(-1), [Media(0), Media(1)]);
+        assert_eq!(plan(2), [Media(1), Media(0)]);
+        assert_eq!(plan(0), [Media(0), Media(1)]);
     }
 }

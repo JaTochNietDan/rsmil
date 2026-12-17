@@ -353,7 +353,7 @@ impl Presentation {
         if changed {
             self.activation.clear();
         }
-        let indices = |(_, visual): &(Content, Visual)| visual.region.index;
+        let indices = |(_, visual): &(Content, Visual)| (visual.region.index, visual.region.z);
         if changed
             || self
                 .previous
@@ -361,9 +361,13 @@ impl Presentation {
                 .map(indices)
                 .ne(ready.iter().map(indices))
         {
-            self.plan = scene.plan(
-                &ready.iter().map(indices).collect::<Vec<_>>(),
+            self.plan = scene.plan_with_depth(
+                &ready
+                    .iter()
+                    .map(|(_, v)| v.region.index)
+                    .collect::<Vec<_>>(),
                 &mut self.activation,
+                |i| ready[i].1.region.z,
             );
         }
         self.scene = scene;
@@ -427,6 +431,15 @@ impl Presentation {
                 visual.duration = visual.duration.min(*duration);
             }
             ready.push((Content::Texture(slot), visual));
+        }
+        for (_, visual) in &mut ready {
+            if let Some(delay) = scene.stack_level(visual)
+                && visual.paused.is_none()
+                && visual.frozen_time.is_none()
+            {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_millis(delay as u64));
+            }
         }
         // Bridge short decoder handoffs with the last frame. A scheduled gap must
         // still clear a previous creative even if the decoder sends no more events.
@@ -492,6 +505,9 @@ impl Presentation {
             schedule(wake);
             let region = visual.region;
             let clip = region.clip(screen);
+            if !clip.is_positive() {
+                continue;
+            }
             let mut texture = None;
             let rect = match content {
                 Content::Texture(slot) => {
@@ -505,7 +521,7 @@ impl Presentation {
                 }
                 Content::Brush(_) | Content::Text(_) => region.bounds(screen).0,
             };
-            if !clip.is_positive() || !rect.is_positive() {
+            if !rect.is_positive() {
                 continue;
             }
             let painter = ui.painter().with_clip_rect(clip);

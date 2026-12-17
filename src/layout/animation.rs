@@ -355,7 +355,7 @@ impl<T: Copy> Track<T> {
         time: Tick,
         mut base: V,
         track: impl Fn(&R) -> &Self,
-        sample: impl Fn(&R, Tick, V) -> (V, Option<Tick>),
+        mut sample: impl FnMut(&R, Tick, V) -> (V, Option<Tick>),
     ) -> (V, Option<Tick>) {
         let end = tracks.partition_point(|r| track(r).begin <= time);
         let mut wake = tracks.get(end).map(|r| track(r).begin - time);
@@ -581,6 +581,13 @@ fn color(v: &str) -> Result<Color32> {
     Ok(super::parse_color(v)?.unwrap_or(Color32::TRANSPARENT))
 }
 
+fn sample_color(tracks: &[Track<Color32>], time: Tick, base: Color32) -> (Color32, Option<Tick>) {
+    let rgba = |c: Color32| c.to_srgba_unmultiplied().map(f32::from);
+    let (channels, wake) = Track::stack(tracks, time, rgba(base), rgba);
+    let [r, g, b, a] = channels.map(|x| x.round() as u8);
+    (Color32::from_rgba_unmultiplied(r, g, b, a), wake)
+}
+
 impl Styles {
     pub fn parse(n: Node, media: Option<MediaType>) -> Result<Option<Self>> {
         let mut styles = Self::default();
@@ -603,6 +610,9 @@ impl Styles {
             let target = child
                 .attribute("attributeName")
                 .context("missing animation attributeName")?;
+            if Motion::target(target) {
+                continue;
+            }
             ensure!(
                 tag != "animateColor" || target == "color",
                 "animateColor requires a color target"
@@ -675,13 +685,11 @@ impl Styles {
         let brush = if self.color.is_empty() {
             None
         } else {
-            let rgba = |c: Color32| c.to_srgba_unmultiplied().map(f32::from);
-            let (channels, next) = Track::stack(&self.color, time, rgba(self.base), rgba);
+            let (color, next) = sample_color(&self.color, time, self.base);
             if let Some(ms) = next {
                 wake = Some(wake.map_or(ms, |old| old.min(ms)));
             }
-            let [r, g, b, a] = channels.map(|x| x.round() as u8);
-            Some(Color32::from_rgba_unmultiplied(r, g, b, a))
+            Some(color)
         };
         (brush, wake)
     }

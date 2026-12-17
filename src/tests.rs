@@ -1908,3 +1908,23 @@ fn sound_offsets_keep_their_units_across_overlapping_envelopes() {
         );
     }
 }
+
+#[test]
+fn animated_layout_validates_targets_and_units() {
+    let xml = |effect: &str| {
+        format!(
+            r#"<smil><head><layout><region id="panel"/></layout></head>
+      <body><img src="logo.png" region="panel">{effect}</img></body></smil>"#
+        )
+    };
+    let base = Url::parse("file:///show.smil").unwrap();
+    for bad in [
+        r#"<animateColor attributeName="width" to="100" dur="1s"/>"#,
+        r#"<set attributeName="z-index" to="1.5"/>"#,
+        r#"<set attributeName="top" to="NaN"/>"#,
+        r#"<set attributeName="height" to="12em"/>"#,
+        r#"<animate attributeName="backgroundColor" to="none" dur="1s"/>"#,
+    ] {
+        assert!(playlist::parse(&xml(bad), &base, epoch()).is_err(), "{bad}");
+    }
+}

@@ -1,5 +1,5 @@
-//! Media sub-region motion. Resolve geometry once in the parent's logical
-//! coordinate system. The render loop only searches keyframes and samples.
+//! Media sub-region animation. Resolve lengths against the parent once, then
+//! recompute automatic edges from the animated constraints at presentation time.
 use super::{Source, Track};
 use crate::{
     layout::{Region, pixels},
@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Color32, Rect, Vec2, vec2};
 use roxmltree::Node;
+use std::sync::Arc;
 use svgtypes::{PathParser, PathSegment::*};
 
 const STEPS: usize = 64;
@@ -242,59 +243,195 @@ impl Route {
     }
 }
 
+const AXES: [[&str; 3]; 2] = [["left", "width", "right"], ["top", "height", "bottom"]];
+
+// Each coordinate participates in its own animation stack. A path contributes
+// to both left and top, but the two stacks share its arc-length tables.
+enum Coordinate {
+    Length(Track<f32>),
+    Path(Arc<Route>),
+}
+impl Coordinate {
+    fn track(&self) -> &Track<f32> {
+        match self {
+            Self::Length(t) => t,
+            Self::Path(route) => &route.track,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Axis {
+    specified: [bool; 3],
+    tracks: [Vec<Coordinate>; 3],
+}
+
+impl Axis {
+    fn sample(
+        &self,
+        axis: usize,
+        time: Tick,
+        size: f32,
+        start: f32,
+        extent: f32,
+    ) -> (f32, f32, Option<Tick>) {
+        let mut values = [start, extent, size - start - extent];
+        let mut defined = self.specified;
+        let mut wake = None;
+        for (i, tracks) in self.tracks.iter().enumerate() {
+            if tracks.is_empty() {
+                continue;
+            }
+            let (value, next) = Track::compose(
+                tracks,
+                time,
+                values[i],
+                Coordinate::track,
+                |coord, t, base| {
+                    defined[i] = true;
+                    match coord {
+                        Coordinate::Length(track) => {
+                            let ([v], delay) = track.evaluate(t, [base], |v| [v]);
+                            (v, delay)
+                        }
+                        Coordinate::Path(route) => {
+                            let (v, delay) = route.sample(t, Vec2::splat(base));
+                            (v[axis], delay)
+                        }
+                    }
+                },
+            );
+            values[i] = value;
+            wake = wake.into_iter().chain(next).min();
+        }
+        let [start, extent, end] = std::array::from_fn(|i| defined[i].then_some(values[i]));
+        let (left, width) = crate::layout::resolve_axis(size, start, extent, end);
+        (left, width.max(0.), wake)
+    }
+}
+
 pub(in crate::layout) struct Motion {
-    routes: Vec<Route>,
+    axes: [Axis; 2],
     frame: Rect,
     clip: Rect,
-    pub(in crate::layout) background: Option<Color32>,
+    background: Option<Color32>,
+    alpha: f32,
+    colors: Vec<Track<Color32>>,
+    depth: Vec<Track<f32>>,
 }
 
 impl Motion {
+    pub(in crate::layout) fn target(name: &str) -> bool {
+        AXES.iter().any(|keys| keys.contains(&name))
+            || matches!(name, "backgroundColor" | "z-index")
+    }
+
     pub(in crate::layout) fn parse(
         n: Node,
         frame: Rect,
         clip: Rect,
-        background: Option<Color32>,
         motion_points: &mut usize,
     ) -> Result<Self> {
-        let mut routes = n
-            .children()
-            .filter(|child| child.has_tag_name("animateMotion"))
-            .map(|child| {
-                let route = Route::parse(child, frame.size())?;
+        let mut axes: [Axis; 2] = std::array::from_fn(|i| Axis {
+            specified: AXES[i].map(|key| n.attribute(key).is_some_and(|s| s != "auto")),
+            ..Default::default()
+        });
+        let mut colors = Vec::new();
+        let mut depth = Vec::new();
+        for child in n.children().filter(Node::is_element) {
+            if child.has_tag_name("animateMotion") {
+                let route = Arc::new(Route::parse(child, frame.size())?);
                 *motion_points += route.points.len();
                 ensure!(
                     *motion_points <= 65_536,
                     "playlist exceeds motion point budget"
                 );
-                Ok(route)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        routes.sort_by_key(|r| r.track.begin);
+                for axis in &mut axes {
+                    axis.tracks[0].push(Coordinate::Path(route.clone()));
+                }
+                continue;
+            }
+            let Some(name) = child.attribute("attributeName").filter(|s| Self::target(s)) else {
+                continue;
+            };
+            ensure!(
+                matches!(child.tag_name().name(), "animate" | "set")
+                    || (child.has_tag_name("animateColor") && name == "backgroundColor"),
+                "invalid layout animation"
+            );
+            match name {
+                "backgroundColor" => colors.push(Track::parse(child, super::color)?),
+                "z-index" => depth.push(Track::parse(child, |v| Ok(v.parse::<i32>()? as f32))?),
+                _ => {
+                    for (i, keys) in AXES.iter().enumerate() {
+                        if let Some(j) = keys.iter().position(|&k| k == name) {
+                            let track =
+                                Track::parse(child, |s| crate::layout::length(s, frame.size()[i]))?;
+                            axes[i].tracks[j].push(Coordinate::Length(track));
+                        }
+                    }
+                }
+            }
+        }
+        for axis in &mut axes {
+            for tracks in &mut axis.tracks {
+                tracks.sort_by_key(|t| t.track().begin);
+            }
+        }
+        Track::sort(&mut colors);
+        Track::sort(&mut depth);
         Ok(Self {
-            routes,
+            axes,
             frame,
             clip,
-            background,
+            colors,
+            depth,
+            background: n
+                .attribute("backgroundColor")
+                .map(crate::layout::parse_color)
+                .transpose()?
+                .flatten(),
+            alpha: crate::layout::opacity(n, "backgroundOpacity")?.unwrap_or(1.),
         })
     }
 
-    pub(in crate::layout) fn apply(&self, time: Tick, region: &mut Region) -> Option<Tick> {
-        let mut bounds = region.bounds.unwrap();
-        let (pos, wake) = Track::compose(
-            &self.routes,
-            time,
-            bounds.min - self.frame.min,
-            |route| &route.track,
-            Route::sample,
-        );
-        bounds = Rect::from_min_size(self.frame.min + pos, bounds.size());
-        region.bounds = Some(bounds);
-        region.clip = Some(self.clip.intersect(bounds));
+    pub(in crate::layout) fn stack_level(&self, time: Tick, region: &mut Region) -> Option<Tick> {
+        if self.depth.is_empty() {
+            return None;
+        }
+        let ([z], wake) = Track::stack(&self.depth, time, [region.z as f32], |v| [v]);
+        region.z = (f64::from(z) + 0.5).floor() as i32;
         wake
     }
-}
 
+    pub(in crate::layout) fn apply(
+        &self,
+        time: Tick,
+        region: &mut Region,
+    ) -> (Option<Color32>, Option<Tick>) {
+        let bounds = region.bounds.unwrap();
+        let mut pos = bounds.min - self.frame.min;
+        let mut size = bounds.size();
+        let mut wake = None;
+        for (i, axis) in self.axes.iter().enumerate() {
+            let (start, extent, next) = axis.sample(i, time, self.frame.size()[i], pos[i], size[i]);
+            pos[i] = start;
+            size[i] = extent;
+            wake = wake.into_iter().chain(next).min();
+        }
+        let bounds = Rect::from_min_size(self.frame.min + pos, size);
+        region.bounds = Some(bounds);
+        region.clip = Some(self.clip.intersect(bounds));
+        let mut color = self.background;
+        if !self.colors.is_empty() {
+            let (sample, next) =
+                super::sample_color(&self.colors, time, color.unwrap_or(Color32::TRANSPARENT));
+            color = Some(sample);
+            wake = wake.into_iter().chain(next).min();
+        }
+        (color.map(|c| c.gamma_multiply(self.alpha)), wake)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
