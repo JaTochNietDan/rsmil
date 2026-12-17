@@ -2736,6 +2736,7 @@ fn natural_eof_forecasts_can_start_a_link_before_observed_end() {
 fn event_links_reject_inactive_or_cyclic_sources_and_ignore_failed_guards() {
     for source in [
         r##"<a begin="offer.beginEvent" actuate="onLoad" href="#offer"><brush dur="2s"/></a>"##,
+        r##"<brush dur="2s"><area id="live" begin="offer.beginEvent"/><area begin="live.begin" href="#offer" actuate="onLoad"/></brush>"##,
         r##"<brush id="relay" begin="offer.beginEvent" dur="1s"/><a begin="relay.beginEvent" actuate="onLoad" href="#offer"><brush dur="2s"/></a>"##,
         r##"<brush dur="2s"><area begin="missing.endEvent" actuate="onLoad" href="#offer"/></brush>"##,
         r##"<brush id="skip" systemRequired="unsupported"/><a begin="skip.beginEvent" href="#offer"><brush dur="1s"/></a>"##,
@@ -2789,9 +2790,95 @@ fn invalid_event_link_inputs_fail_before_playback() {
         let xml = format!(r#"<brush dur="1s"><area begin="{start}"/></brush>"#);
         assert!(parse(&xml).is_err(), "{xml}");
     }
-    let xml = r#"<brush dur="2s"><area id="live" begin="accesskey(k)"/><area begin="live.end+1s"/></brush>"#;
-    let error = parse(xml).err().unwrap();
-    assert!(format!("{error:#}").contains("event-driven area"));
+    for begin in ["live.repeat(1)", "missing.end", "later.begin"] {
+        let xml = format!(
+            r#"<brush dur="2s"><area id="live" begin="accesskey(k)"/><area begin="{begin}"/><area id="later"/></brush>"#
+        );
+        assert!(parse(&xml).is_err(), "{xml}");
+    }
+}
+
+#[test]
+fn hotspot_chain_tracks_restarts_and_early_end_without_stale_wakes() {
+    let item = parse(
+        r##"<par dur="4s"><brush dur="4s">
+        <area id="live" begin="accesskey(k)" end="accesskey(x)" dur="1s"/>
+        <area id="next" begin="live.end+100ms" dur="200ms"/>
+        <area begin="next.beginEvent+50ms" href="#offer" actuate="onLoad" dur="40ms"/>
+        <area begin="next.end" href="#final" actuate="onLoad" dur="40ms"/>
+    </brush><img id="offer" src="offer" begin="indefinite" dur="20ms"/>
+    <img id="final" src="final" begin="indefinite" dur="20ms"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    for (at, key, wake) in [(100, 'k', 1100), (400, 'k', 500), (900, 'x', 1000)] {
+        a.input(timing::Input::Key(key), at);
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(wake));
+        if key == 'k' && at == 100 {
+            continue;
+        }
+        assert_eq!(settle(&mut a, &d, wake), Step::Wake(wake + 50));
+        settle(&mut a, &d, wake + 50);
+        settle(&mut a, &d, wake + 70);
+        settle(&mut a, &d, wake + 200);
+        settle(&mut a, &d, wake + 220);
+    }
+    for t in [1400, 1500, 1550, 1700] {
+        settle(&mut a, &d, t);
+    }
+    let starts = d.starts.borrow();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|(url, _)| url.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["offer", "final", "offer", "final"]
+    );
+}
+
+#[test]
+fn hotspot_deadlines_distinguish_scheduled_end_from_late_event() {
+    let item = parse(
+        r##"<par dur="4s"><brush dur="4s">
+        <area id="live" begin="accesskey(k)" dur="1s"/>
+        <area begin="live.end-200ms;live.endEvent+50ms" href="#offer" actuate="onLoad" dur="50ms"/>
+    </brush><img id="offer" src="offer" begin="indefinite" dur="20ms"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    a.input(timing::Input::Key('k'), 100);
+    assert_eq!(settle(&mut a, &d, 100), Step::Wake(900));
+    settle(&mut a, &d, 900);
+    assert_eq!(settle(&mut a, &d, 920), Step::Wake(1100));
+    assert_eq!(settle(&mut a, &d, 1150), Step::Wake(1200));
+    settle(&mut a, &d, 1200);
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn hotspot_end_accepts_local_begin_and_mixed_clock_sources() {
+    let item = parse(
+        r##"<par dur="3s"><brush dur="3s">
+        <area id="fixed" begin="100ms;1s" dur="100ms"/>
+        <area id="live" begin="fixed.end;accesskey(k)" dur="200ms"/>
+        <area id="relay" begin="0;800ms;1500ms" end="live.begin+50ms"/>
+        <area begin="relay.end" href="#offer" actuate="onLoad" dur="50ms"/>
+    </brush><img id="offer" src="offer" begin="indefinite" dur="20ms"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for t in [0, 200, 250, 270, 800, 1100, 1150, 1170, 1500, 1700, 1750] {
+        if t == 1700 {
+            a.input(timing::Input::Key('k'), t);
+        }
+        settle(&mut a, &d, t);
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
 }
 
 #[test]

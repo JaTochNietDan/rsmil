@@ -840,20 +840,23 @@ fn direct_link<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     crate::content::timing_parent(n).filter(|a| a.has_tag_name("a"))
 }
 
+fn link_time(link: Node, context: &mut ParseContext, v: &str) -> Result<Time> {
+    if let Some(change) = context.schema.change(v)? {
+        return Ok(change);
+    }
+    Time::scoped(
+        v,
+        context.epoch,
+        Some(&HashMap::new()),
+        link.id(),
+        &context.timed,
+        &context.media_ids,
+    )
+}
+
 fn event_plan(link: Node, context: &mut ParseContext) -> Result<crate::area::events::Plan> {
-    let plan = crate::area::events::Plan::parse(link, |v| {
-        if let Some(change) = context.schema.change(v)? {
-            return Ok(change);
-        }
-        Time::scoped(
-            v,
-            context.epoch,
-            Some(&HashMap::new()),
-            link.id(),
-            &context.timed,
-            &context.media_ids,
-        )
-    })?;
+    let plan = crate::area::events::Plan::parse(link, None, |v| link_time(link, context, v))?;
+
     for &(input, end, _) in &plan.triggers {
         if let crate::timing::Input::Boundary(id, _) = input {
             context.cross = true;
@@ -1316,11 +1319,20 @@ fn populate<'a, 'i>(
         }
     };
     if let Some(mut areas) = context.layout.scene.areas.remove(&n.id()) {
-        for area in areas.iter().filter(|a| a.event_timed) {
-            let link = n.document().get_node(area.node).unwrap();
-            if crate::area::is_area(link) {
-                plans.push(event_plan(link, context)?);
+        if areas.iter().any(|area| area.event_timed) {
+            let mut siblings = crate::area::events::Siblings::default();
+            for area in &areas {
+                let link = n.document().get_node(area.node).unwrap();
+                if crate::area::is_area(link) {
+                    siblings.add(link, area, |v| link_time(link, context, v))?;
+                }
             }
+            let local = siblings.finish(&mut context.link_sources)?;
+            context.cross |= local
+                .iter()
+                .flat_map(|p| &p.triggers)
+                .any(|(input, _, _)| matches!(input, crate::timing::Input::Boundary(..)));
+            plans.extend(local);
         }
         areas.retain(|area| {
             let link = n.document().get_node(area.node).unwrap();

@@ -395,19 +395,32 @@ impl Area {
                     "tabindex",
                 ],
             )?;
-            // Earlier hotspots use the bounded, static interval expansion.
-            // References to document media use the shared scheduler instead.
-            let event_timed = events::uses(n) || ["begin","end"].into_iter().filter_map(|key|n.attribute(key)).flat_map(crate::timing::values).any(|value|{
-                matches!(crate::timing::reference_value(value.trim()),Ok(Some((id,_,_))) if !intervals.contains_key(id.as_str()) && timed.contains_key(id.as_str()))
-            });
+            // An event source moves its dependents onto the same iteration clock.
+            let event_timed = events::uses(n)
+                || ["begin", "end"]
+                    .into_iter()
+                    .filter_map(|key| n.attribute(key))
+                    .flat_map(crate::timing::values)
+                    .any(|value| {
+                        let Ok(Some((id, _, _))) = crate::timing::reference_value(value.trim())
+                        else {
+                            return false;
+                        };
+                        match intervals.get(id.as_str()) {
+                            Some(previous) => previous.is_none(),
+                            None => timed.contains_key(id.as_str()),
+                        }
+                    });
             let windows = if event_timed {
                 for key in ["begin", "end"] {
-                    let count = n
-                        .attribute(key)
-                        .map_or(1, |v| crate::timing::values(v).count());
-                    budget = budget
-                        .checked_sub(count)
-                        .context("too many link timing instances")?;
+                    for value in crate::timing::values(n.attribute(key).unwrap_or("indefinite")) {
+                        let count = crate::timing::reference_value(value.trim())?
+                            .and_then(|(id, _, _)| intervals.get(id.as_str())?.as_ref())
+                            .map_or(1, |source| source.len().max(1));
+                        budget = budget
+                            .checked_sub(count)
+                            .context("too many link timing instances")?;
+                    }
                 }
                 Arc::from([])
             } else {

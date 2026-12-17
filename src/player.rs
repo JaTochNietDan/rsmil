@@ -603,11 +603,12 @@ impl<'a> Active<'a> {
 
     fn advance_link(
         clock: &mut crate::area::events::Clock,
+        later: &mut [crate::area::events::Clock],
         now: Tick,
         decoder: &dyn Decoder,
         pending: &mut Traversals,
     ) {
-        let (activated, changed) = clock.advance(now);
+        let (activated, changed) = clock.advance(now, later);
         let plan = clock.plan;
         if activated && plan.cue {
             pending.traverse(plan.node);
@@ -733,8 +734,10 @@ impl<'a> Active<'a> {
                     .map(|plan| crate::area::events::Clock::new(plan, self.start)),
             );
         }
-        for clock in &mut self.area_clocks {
-            Self::advance_link(clock, now, decoder, pending);
+        let mut remaining = self.area_clocks.as_mut_slice();
+        while let Some((clock, later)) = remaining.split_first_mut() {
+            Self::advance_link(clock, later, now, decoder, pending);
+            remaining = later;
         }
         self.fire_cues(elapsed, pending);
         if let Some(queue) = &mut self.sequence_cues
@@ -937,7 +940,7 @@ impl<'a> Active<'a> {
                         *link_start = Some(*cursor);
                         if let Some(plan) = link.events.as_deref() {
                             let mut clock = crate::area::events::Clock::new(plan, *cursor);
-                            Self::advance_link(&mut clock, now, decoder, pending);
+                            Self::advance_link(&mut clock, &mut [], now, decoder, pending);
                             self.area_clocks.push(clock);
                         }
                         if !link.windows.is_empty() {
