@@ -1,6 +1,7 @@
 //! SMIL UserState. The XML model belongs to a playback run. Expressions
 //! cannot dereference URLs or access the playlist's document tree.
 mod expression;
+pub mod links;
 pub mod template;
 use anyhow::{Context, Result, bail, ensure};
 pub use expression::Expression;
@@ -13,6 +14,7 @@ const MAX_DEPTH: usize = 48;
 
 #[derive(Clone)]
 pub struct Model {
+    pub links: Option<Box<links::Routes>>,
     doc: Document,
     pub device: Option<std::sync::Arc<crate::content::Tests>>,
     pub watches: Vec<Expression>,
@@ -91,6 +93,7 @@ impl Schema {
         ensure!(nodes <= MAX_NODES, "too many state nodes");
         Ok(Model {
             watches: Vec::new(),
+            links: None,
             device: None,
             doc,
             bytes: root.range().len(),
@@ -221,6 +224,7 @@ impl Model {
     pub fn empty() -> Self {
         Self {
             watches: Vec::new(),
+            links: None,
             device: None,
             doc: oxml::parse("<data/>").expect("empty state"),
             nodes: 2,

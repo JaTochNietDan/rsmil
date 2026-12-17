@@ -229,6 +229,15 @@ impl<'a> Active<'a> {
     }
 
     pub fn input(&mut self, input: Input, now: Tick) {
+        if let Input::Activate(node) = input
+            && let Some(target) = self
+                .model
+                .as_ref()
+                .and_then(|m| m.links.as_ref())
+                .and_then(|links| links.destination(node))
+        {
+            self.dispatch(Signal::User(Input::Traverse(target)), now);
+        }
         self.dispatch(Signal::User(input), now)
     }
 
@@ -471,7 +480,13 @@ impl<'a> Active<'a> {
             }
             self.next_cue += 1;
             if elapsed < cue.end && (!cue.wrapper || self.iteration == 0) {
-                pending.signals.insert(Input::Traverse(cue.node), 0);
+                let target = match pending.model.as_mut() {
+                    Some(model) => model.cue_link(cue.node),
+                    None => Some(cue.node),
+                };
+                if let Some(target) = target {
+                    pending.signals.insert(Input::Traverse(target), 0);
+                }
             }
         }
         let retrying = if let State::Retry(at) = self.state {

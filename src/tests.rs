@@ -3120,3 +3120,86 @@ fn invalid_expanded_clip_keeps_the_next_slot_on_time() {
         &[("file:///demo/next.png".into(), 0)]
     );
 }
+
+#[test]
+fn dynamic_link_snapshots_at_area_begin_and_clears_invalid_rebindings() {
+    let xml = r##"<smil><head><state><data><pick>#a</pick></data></state></head>
+    <body><par dur="4s">
+      <brush dur="1s" repeatCount="4"><area begin="200ms" href="{pick}" accesskey="x"/></brush>
+      <setvalue begin="500ms" ref="pick" value="'#b'"/>
+      <setvalue begin="2100ms" ref="pick" value="'https://example.org/#a'"/>
+      <setvalue begin="3100ms" ref="pick" value="'#missing'"/>
+      <img id="a" src="a" begin="indefinite" dur="100ms"/>
+      <img xml:id="b" src="b" begin="indefinite" dur="100ms"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let input = timing::Input::Activate(scene.areas.values().next().unwrap()[0].node);
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    assert_eq!(inputs, [input].into());
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for at in [
+        0, 200, 500, 600, 700, 1000, 1200, 1600, 1700, 2000, 2100, 2200, 2600, 3000, 3100, 3200,
+        3600,
+    ] {
+        settle(&mut a, &d, at);
+        if at % 1000 == 600 {
+            a.input(input, at);
+            settle(&mut a, &d, at);
+        }
+    }
+    let starts = d.starts.borrow();
+    assert_eq!(
+        starts
+            .iter()
+            .filter(|(s, _)| s.starts_with("file:"))
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>(),
+        ["file:///a", "file:///b"]
+    );
+}
+
+#[test]
+fn dynamic_link_wrapper_binds_once_before_delayed_children() {
+    let xml = r##"<smil><head><state><data><pick>a</pick></data></state></head>
+    <body><par dur="4s">
+      <a href="#{pick}"><brush begin="1s" dur="3s"/><brush begin="2s" dur="2s"/></a>
+      <setvalue begin="500ms" ref="pick" value="'b'"/>
+      <img id="a" src="a" begin="indefinite" dur="100ms"/>
+      <img id="b" src="b" begin="indefinite" dur="100ms"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let input = timing::Input::Activate(scene.areas.values().next().unwrap()[0].node);
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    assert_eq!(inputs, [input].into());
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for at in [0, 500, 1000, 2000] {
+        settle(&mut a, &d, at);
+    }
+    a.input(input, 2100);
+    settle(&mut a, &d, 2100);
+    assert_eq!(d.starts.borrow().last().unwrap().0, "file:///a");
+}
+
+#[test]
+fn dynamic_link_onload_blocks_mixed_and_dynamic_cycles() {
+    for href in ["#b", "#{'b'}"] {
+        let item=parse(&format!(r##"<par dur="4s">
+          <a href="#{{'a'}}" actuate="onLoad"><brush dur="4s"/></a>
+          <img id="a" begin="indefinite" src="a" dur="2s"><area href="{href}" actuate="onLoad" begin="1s"/></img>
+          <img id="b" begin="indefinite" src="b" dur="2s"><area href="#{{'a'}}" actuate="onLoad"/></img>
+        </par>"##)).unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        settle(&mut a, &d, 0);
+        assert_eq!(d.starts.borrow().last().unwrap().0, "file:///demo/a");
+        settle(&mut a, &d, 1000);
+        assert_eq!(d.starts.borrow().last().unwrap().0, "file:///demo/b");
+    }
+    assert!(parse(r##"<par><brush><area href="#{'a'}"/><area actuate="onLoad" href="#missing"/></brush></par>"##).is_err());
+}

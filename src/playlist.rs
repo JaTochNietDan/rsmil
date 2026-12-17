@@ -445,7 +445,7 @@ pub fn parse_with_state(
         }
     }
     let mut context = ParseContext {
-        automatic: Default::default(),
+        cued: Default::default(),
         media_ids,
         timed,
         cross: false,
@@ -496,30 +496,38 @@ pub fn parse_with_state(
                 .push(crate::timing::Input::Activate(area.node));
         }
     }
-    for &node in context.automatic.keys() {
-        let id = crate::area::destination(doc.get_node(node).context("unknown automatic link")?)?
-            .context("missing automatic destination")?;
-        links
-            .entry(id)
-            .or_default()
-            .push(crate::timing::Input::Traverse(node));
+    let mut plan = crate::state::links::Plan::default();
+    for &node in context.cued.keys() {
+        let link = doc.get_node(node).context("unknown cued link")?;
+        if let Some(id) = crate::area::destination(link)? {
+            links
+                .entry(id)
+                .or_default()
+                .push(crate::timing::Input::Traverse(node));
+        } else {
+            plan.add(link, &context.schema)?;
+        }
     }
-    if !links.is_empty() {
+    if !links.is_empty() || !plan.is_empty() {
         let mut seen = std::collections::HashSet::new();
         for n in crate::metadata::elements(body) {
             if let Some(id) = n
                 .attribute("id")
                 .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
-                && links.contains_key(id)
+                && (!plan.is_empty() || links.contains_key(id))
             {
                 ensure!(seen.insert(id), "ambiguous local link target {id}");
             }
         }
-        if !context.automatic.is_empty() {
-            check_traversals(&doc, &context.automatic)?;
+        if !context.cued.is_empty() {
+            check_traversals(&doc, &context.cued)?;
         }
-        root.bind_links(&doc, &mut links, false)?;
+        root.bind_links(&doc, &mut links, &mut plan, false)?;
         ensure!(links.is_empty(), "missing or inactive link target");
+        if !plan.is_empty() {
+            root.initial.as_mut().context("missing link state")?.links =
+                Some(plan.finish(&doc, &context.cued)?);
+        }
     }
     if context.cross {
         sync::bind(&mut root)?;
@@ -536,7 +544,9 @@ fn check_traversals(
     let mut incoming = HashMap::new();
     let mut edges = HashMap::<_, Vec<_>>::new();
     for (&link, &source) in sources {
-        let target = crate::area::destination(doc.get_node(link).unwrap())?.unwrap();
+        let Some(target) = crate::area::destination(doc.get_node(link).unwrap())? else {
+            continue;
+        };
         incoming.entry(target).or_insert(0usize);
         for parent in doc.get_node(source).unwrap().ancestors() {
             if let Some(id) = parent
@@ -570,7 +580,7 @@ fn check_traversals(
 }
 
 struct ParseContext<'a, 'doc, 'input> {
-    automatic: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
+    cued: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
     cross: bool,
     allow_file: bool,
@@ -1121,7 +1131,7 @@ fn item(
                 let mut own = Vec::new();
                 for mut cue in std::mem::take(&mut child.cues).into_vec() {
                     if cue.wrapper {
-                        context.automatic.insert(cue.node, n.id());
+                        context.cued.insert(cue.node, n.id());
                         cue.wrapper = false;
                         cues.push(cue);
                     } else {
@@ -1147,17 +1157,18 @@ fn item(
     };
     if let Some(areas) = context.layout.scene.areas.get_mut(&n.id()) {
         areas.retain(|area| {
-            if !area.automatic {
+            let link = n.document().get_node(area.node).unwrap();
+            if !area.automatic && (link.has_tag_name("a") || !crate::area::dynamic(link)) {
                 return true;
             }
-            context.automatic.insert(area.node, n.id());
+            context.cued.insert(area.node, n.id());
             cues.push(Cue {
                 node: area.node,
                 begin: area.begin,
                 end: area.end,
                 wrapper: false,
             });
-            false
+            !area.automatic
         });
         if areas.is_empty() {
             context.layout.scene.areas.remove(&n.id());
@@ -1169,8 +1180,8 @@ fn item(
         .skip(1)
         .take_while(|a| matches!(a.tag_name().name(), "a" | "switch" | "priorityClass"))
         .find(|a| a.has_tag_name("a"))
-        && link.attribute("actuate") == Some("onLoad")
-        && let std::collections::hash_map::Entry::Vacant(entry) = context.automatic.entry(link.id())
+        && (link.attribute("actuate") == Some("onLoad") || crate::area::dynamic(link))
+        && let std::collections::hash_map::Entry::Vacant(entry) = context.cued.entry(link.id())
     {
         entry.insert(n.id());
         cues.push(Cue {
@@ -1211,6 +1222,7 @@ impl Item {
         &mut self,
         doc: &Document,
         links: &mut HashMap<&str, Vec<crate::timing::Input>>,
+        plan: &mut crate::state::links::Plan,
         concurrent: bool,
     ) -> Result<()> {
         let n = doc
@@ -1219,8 +1231,14 @@ impl Item {
         if let Some(id) = n
             .attribute("id")
             .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
-            && let Some(actions) = links.remove(id)
+            && (links.contains_key(id)
+                || (!plan.is_empty() && concurrent && matches!(self.begin, Time::Indefinite)))
         {
+            let mut actions = links.remove(id).unwrap_or_default();
+            if !plan.is_empty() {
+                plan.targets.insert(id.to_owned(), self.node);
+                actions.push(crate::timing::Input::Traverse(self.node));
+            }
             ensure!(
                 concurrent && matches!(self.begin, Time::Indefinite),
                 "link target {id} must await a start in par or excl"
@@ -1240,12 +1258,15 @@ impl Item {
         | Kind::Seq(items) = &mut self.kind
         {
             for child in items {
-                child.bind_links(doc, links, concurrent)?;
+                child.bind_links(doc, links, plan, concurrent)?;
             }
         }
         Ok(())
     }
     pub fn inputs(&self, inputs: &mut std::collections::HashSet<crate::timing::Input>) {
+        if let Some(routes) = self.initial.as_ref().and_then(|m| m.links.as_ref()) {
+            inputs.extend(routes.inputs());
+        }
         for (_, time) in self.times() {
             if let Time::Input(input, _) = time
                 && !matches!(

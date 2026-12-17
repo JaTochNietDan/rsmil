@@ -87,8 +87,14 @@ fn offset(value: &str, intervals: &Intervals) -> Result<Tick> {
     clock(v)
 }
 
+pub fn dynamic(n: Node) -> bool {
+    n.attribute("href")
+        .is_some_and(crate::state::template::dynamic)
+}
+
 pub fn destination<'a>(n: Node<'a, '_>) -> Result<Option<&'a str>> {
     n.attribute("href")
+        .filter(|_| !dynamic(n))
         .map(|value| {
             value
                 .strip_prefix('#')
@@ -141,7 +147,8 @@ pub fn validate_link(n: Node) -> Result<()> {
         !n.ancestors().skip(1).any(|a| a.has_tag_name("a")),
         "nested links are invalid"
     );
-    destination(n)?.context("a link requires href")?;
+    ensure!(n.has_attribute("href"), "a link requires href");
+    destination(n)?;
     controls(n)?;
     automatic(n)?;
     ensure!(
