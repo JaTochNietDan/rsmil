@@ -24,12 +24,13 @@ fn fill_behavior(n: Node) -> Result<Fill> {
         .attribute("fill")
         .filter(|v| *v != "default")
         .unwrap_or(inherited);
-    let value =
-        if value == "transition" && !matches!(n.tag_name().name(), "video" | "img" | "smilText") {
-            "auto"
-        } else {
-            value
-        };
+    let value = if value == "transition"
+        && !matches!(n.tag_name().name(), "video" | "img" | "smilText" | "brush")
+    {
+        "auto"
+    } else {
+        value
+    };
     Ok(match value {
         "transition" => Fill::Transition,
         "freeze" => Fill::Freeze,
@@ -138,14 +139,20 @@ pub enum MediaType {
     Image,
 }
 
+#[derive(Clone)]
+pub enum Inline {
+    Text(std::sync::Arc<crate::smil_text::Text>),
+    Brush(eframe::egui::Color32),
+}
+
 pub enum Kind {
     Prefetch(Url),
     Seq(Vec<Item>),
     Par(Vec<Item>, Vec<usize>),
     Priority(crate::priority::Schedule),
     Exclusive(Vec<Item>, Vec<crate::player::exclusive::Policy>),
-    Text {
-        text: std::sync::Arc<crate::smil_text::Text>,
+    Inline {
+        content: Inline,
         region: Region,
         effects: crate::transition::Effects,
     },
@@ -173,6 +180,7 @@ pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
                     | "audio"
                     | "video"
                     | "img"
+                    | "brush"
                     | "prefetch"
             )
         {
@@ -319,7 +327,11 @@ pub fn parse_scene(
     let body = body.context("missing body")?;
     let mut media_ids = HashMap::new();
     for n in body.descendants().filter(|n| {
-        n.is_element() && matches!(n.tag_name().name(), "img" | "video" | "audio" | "smilText")
+        n.is_element()
+            && matches!(
+                n.tag_name().name(),
+                "img" | "video" | "audio" | "smilText" | "brush"
+            )
     }) {
         if let Some(id) = n
             .attribute("id")
@@ -597,6 +609,43 @@ fn item(
         } else {
             Kind::Seq(Vec::new())
         }
+    } else if name == "brush" {
+        attributes(
+            n,
+            &[
+                "color",
+                "begin",
+                "end",
+                "dur",
+                "repeatCount",
+                "repeatDur",
+                "transIn",
+                "transOut",
+                "region",
+                "top",
+                "left",
+                "width",
+                "height",
+                "bottom",
+                "right",
+                "backgroundColor",
+                "backgroundOpacity",
+                "mediaOpacity",
+                "z-index",
+            ],
+        )?;
+        ensure!(
+            !n.children().any(|c| c.is_element()
+                || c.is_text() && !c.text().unwrap_or_default().trim().is_empty()),
+            "brush must be empty"
+        );
+        let color = crate::layout::parse_color(n.attribute("color").unwrap_or("transparent"))?
+            .unwrap_or(eframe::egui::Color32::TRANSPARENT);
+        Kind::Inline {
+            content: Inline::Brush(color),
+            region: context.layout.resolve(n)?,
+            effects: context.transitions.resolve(n),
+        }
     } else if name == "smilText" {
         let region = context.layout.resolve(n)?;
         let mut text = crate::smil_text::Text::parse(n, &context.styles)?;
@@ -604,8 +653,8 @@ fn item(
         if dur.is_none() && end.is_none() && text.duration() > 0 {
             dur = Some(text.duration());
         }
-        Kind::Text {
-            text: std::sync::Arc::new(text),
+        Kind::Inline {
+            content: Inline::Text(std::sync::Arc::new(text)),
             region,
             effects: context.transitions.resolve(n),
         }
@@ -631,6 +680,8 @@ fn item(
                 "bottom",
                 "right",
                 "backgroundColor",
+                "backgroundOpacity",
+                "mediaOpacity",
                 "z-index",
                 "fit",
                 "regPoint",
@@ -809,7 +860,7 @@ impl Item {
     }
     pub fn first_resource(&self) -> Option<&Url> {
         match &self.kind {
-            Kind::Exclusive(..) | Kind::Priority(_) | Kind::Text { .. } => None,
+            Kind::Exclusive(..) | Kind::Priority(_) | Kind::Inline { .. } => None,
             Kind::Media { src, .. } | Kind::Prefetch(src) => Some(src),
             Kind::Seq(children) | Kind::Par(children, _) => {
                 children.iter().find_map(Item::first_resource)

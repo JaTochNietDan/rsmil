@@ -10,9 +10,9 @@ pub trait Decoder {
     }
     fn lookahead(&self, _url: &Url) {}
     fn prefetch(&self, url: &Url) -> Result<Box<dyn Playback>>;
-    fn text(
+    fn inline(
         &self,
-        text: std::sync::Arc<crate::smil_text::Text>,
+        text: crate::playlist::Inline,
         visual: crate::transition::Visual,
         offset: Tick,
     ) -> Box<dyn Playback>;
@@ -325,13 +325,13 @@ impl<'a> Active<'a> {
         };
         if matches!(self.state, State::New) {
             self.state = match &self.item.kind {
-                Kind::Text {
-                    text,
+                Kind::Inline {
+                    content,
                     region,
                     effects,
                 } => {
-                    let player = decoder.text(
-                        text.clone(),
+                    let player = decoder.inline(
+                        content.clone(),
                         self.visual(now, *region, *effects),
                         now.saturating_sub(self.start),
                     );
@@ -489,7 +489,7 @@ impl<'a> Active<'a> {
                                     self.gap.append(&mut active.held);
                                     self.transition_end = items.get(*index + 1).and_then(|next| {
                                         let (Kind::Media { effects, .. }
-                                        | Kind::Text { effects, .. }) = &next.kind
+                                        | Kind::Inline { effects, .. }) = &next.kind
                                         else {
                                             return None;
                                         };

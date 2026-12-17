@@ -46,13 +46,15 @@ impl Caption {
     }
 }
 
+#[derive(Clone)]
 enum Content {
+    Brush(egui::Color32),
     Texture(usize),
     Text(Arc<Caption>),
 }
 
 struct Layer {
-    text: Option<Arc<Caption>>,
+    inline: Option<Content>,
     visual: Mutex<Visual>,
     duration: std::sync::OnceLock<i64>,
     frame: Mutex<Option<gst::Sample>>,
@@ -77,7 +79,7 @@ impl Output {
 
     pub fn freeze_text(&self) {
         if let Some(layer) = &self.layer
-            && let Some(text) = &layer.text
+            && let Some(Content::Text(text)) = &layer.inline
         {
             let _ = text.frozen.set(text.elapsed(*layer.visual.lock().unwrap()));
             self.ctx.request_repaint();
@@ -125,18 +127,16 @@ impl Display {
         receive
     }
 
-    pub fn text(
-        &self,
-        content: Arc<crate::smil_text::Text>,
-        visual: Visual,
-        offset: i64,
-    ) -> Output {
-        let text = Arc::new(Caption {
-            content,
-            offset,
-            frozen: Default::default(),
-        });
-        let layer = self.add(visual, Some(text));
+    pub fn inline(&self, content: crate::playlist::Inline, visual: Visual, offset: i64) -> Output {
+        let inline = match content {
+            crate::playlist::Inline::Brush(color) => Content::Brush(color),
+            crate::playlist::Inline::Text(content) => Content::Text(Arc::new(Caption {
+                content,
+                offset,
+                frozen: Default::default(),
+            })),
+        };
+        let layer = self.add(visual, Some(inline));
         self.ctx.request_repaint();
         Output {
             layer: Some(layer),
@@ -144,9 +144,9 @@ impl Display {
         }
     }
 
-    fn add(&self, visual: Visual, text: Option<Arc<Caption>>) -> Arc<Layer> {
+    fn add(&self, visual: Visual, inline: Option<Content>) -> Arc<Layer> {
         let layer = Arc::new(Layer {
-            text,
+            inline,
             visual: Mutex::new(visual),
             duration: Default::default(),
             frame: Default::default(),
@@ -333,8 +333,8 @@ impl Presentation {
             if matches!(visual.paused, Some((Pause::Hide, _))) {
                 continue;
             }
-            if let Some(text) = &layer.text {
-                ready.push((Content::Text(text.clone()), visual));
+            if let Some(content) = &layer.inline {
+                ready.push((content.clone(), visual));
                 continue;
             }
             let owner = Arc::downgrade(&layer);
@@ -406,7 +406,7 @@ impl Presentation {
                     let [w, h] = self.textures[*slot].size;
                     region.rects(screen, egui::vec2(w as f32, h as f32))
                 }
-                Content::Text(_) => {
+                Content::Brush(_) | Content::Text(_) => {
                     let (bounds, _) = region.bounds(screen);
                     (region.clip(screen), bounds)
                 }
@@ -438,6 +438,10 @@ impl Presentation {
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                             egui::Color32::WHITE,
                         );
+                        rect
+                    }
+                    Content::Brush(color) => {
+                        painter.rect_filled(rect, 0., *color);
                         rect
                     }
                     Content::Text(text) => {

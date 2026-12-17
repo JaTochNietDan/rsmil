@@ -64,15 +64,15 @@ impl Decoder for Engine {
         self.continuous
     }
 
-    fn text(
+    fn inline(
         &self,
-        text: std::sync::Arc<crate::smil_text::Text>,
+        content: crate::playlist::Inline,
         visual: crate::transition::Visual,
         offset: Tick,
     ) -> Box<dyn Playback> {
         match &self.display {
-            Some(display) => Box::new(display.text(text, visual, offset)),
-            None => Box::new(Prefetch(None)),
+            Some(display) => Box::new(display.inline(content, visual, offset)),
+            None => Box::new(HeadlessInline),
         }
     }
 
@@ -120,6 +120,13 @@ impl Decoder for Engine {
             }));
         }
         self.open(src, seek, stop, media_type, visual)
+    }
+}
+
+struct HeadlessInline;
+impl Playback for HeadlessInline {
+    fn finished(&mut self) -> Result<bool> {
+        Ok(false)
     }
 }
 

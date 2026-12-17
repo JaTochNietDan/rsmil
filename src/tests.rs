@@ -42,9 +42,9 @@ impl Decoder for Fake {
             self.pauses.clone(),
         )))
     }
-    fn text(
+    fn inline(
         &self,
-        _: std::sync::Arc<crate::smil_text::Text>,
+        _: crate::playlist::Inline,
         _: crate::transition::Visual,
         _: Tick,
     ) -> Box<dyn Playback> {
@@ -1281,4 +1281,65 @@ fn exclusive_paused_end_event_removes_waiting_item() {
     assert_eq!(settle(&mut a, &d, 2000), Step::Wake(4000));
     assert_eq!(settle(&mut a, &d, 4000), Step::Done(4000));
     assert_eq!(*d.pauses.borrow(), [Some(Pause::Show)]);
+}
+
+#[test]
+fn brush_repeats_then_starts_sibling_without_a_resource() {
+    let item=parse(r#"<par><brush id="panel" color="rgb(100%,0%,20%)" dur="1s" repeatCount="2"/><brush begin="panel.end" color="blue" dur="1s"/></par>"#).unwrap();
+    assert!(item.first_resource().is_none());
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    for time in [0, 1000, 2000] {
+        assert_eq!(
+            active.step(time, &decoder).unwrap(),
+            Step::Wake(time + 1000)
+        );
+        assert_eq!(Rc::strong_count(&decoder.eof), 2);
+    }
+    assert_eq!(active.step(3000, &decoder).unwrap(), Step::Done(3000));
+    assert!(decoder.starts.borrow().is_empty());
+}
+
+#[test]
+fn implicit_brush_freezes_under_parallel_media() {
+    let item = parse(r#"<par><brush color="red"/><img src="slide" dur="1s"/></par>"#).unwrap();
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(active.step(0, &decoder).unwrap(), Step::Wake(1000));
+    assert_eq!(Rc::strong_count(&decoder.eof), 3);
+    assert_eq!(active.step(1000, &decoder).unwrap(), Step::Done(1000));
+}
+
+#[test]
+fn brush_colors_and_validation() {
+    use eframe::egui::Color32;
+    for (value, expected) in [
+        ("rgb(300, -10, 0)", Color32::RED),
+        ("RGB(0%, 50%, 100%)", Color32::from_rgb(0, 128, 255)),
+        ("#0F0", Color32::GREEN),
+        ("transparent", Color32::TRANSPARENT),
+    ] {
+        let body = parse(&format!(r#"<brush color="{value}"/>"#)).unwrap();
+        let playlist::Kind::Seq(v) = body.kind else {
+            panic!()
+        };
+        let playlist::Kind::Inline {
+            content: playlist::Inline::Brush(c),
+            ..
+        } = v[0].kind
+        else {
+            panic!()
+        };
+        assert_eq!(c, expected);
+    }
+    for bad in [
+        r#"<brush color="inherit"/>"#,
+        r#"<brush color="rgb(0,20%,0)"/>"#,
+        r#"<brush src="bad"/>"#,
+        r#"<brush mediaOpacity="NaN"/>"#,
+        r#"<brush mediaOpacity="101%"/>"#,
+        r#"<brush><img src="x"/></brush>"#,
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
 }

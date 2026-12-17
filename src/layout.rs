@@ -33,6 +33,7 @@ pub struct Region {
     bounds: Option<Rect>,
     pub z: i32,
     pub fit: Fit,
+    pub media_opacity: Option<f32>,
     pub index: usize,
     clip: Option<Rect>,
     alignment: Option<Alignment>,
@@ -172,18 +173,56 @@ impl Scene {
     }
 }
 
+fn opacity(node: Node, name: &str) -> Result<Option<f32>> {
+    let Some(value) = node.attribute(name).map(str::trim) else {
+        return Ok(None);
+    };
+    let level = if let Some(percent) = value.strip_suffix('%') {
+        percent.parse::<f32>()? / 100.
+    } else {
+        value.parse::<f32>()?
+    };
+    ensure!((0.0..=1.).contains(&level), "invalid {name} {value}");
+    Ok(Some(level))
+}
+
 fn color(node: Node) -> Result<Option<Color32>> {
+    let alpha = opacity(node, "backgroundOpacity")?.unwrap_or(1.);
+
     let Some(value) = node
         .attribute("backgroundColor")
         .or_else(|| node.attribute("background-color"))
     else {
         return Ok(None);
     };
-    parse_color(value)
+    Ok(parse_color(value)?.map(|c| c.gamma_multiply(alpha)))
+}
+
+// CSS2 allows either three integers or three percentages and clips excess values.
+fn rgb(value: &str) -> Result<Color32> {
+    let mut components = value.split(',').map(str::trim);
+    let mut channels = [0; 3];
+    let percent = value.contains('%');
+    for channel in &mut channels {
+        let s = components.next().context("missing rgb component")?;
+        *channel = if percent {
+            let pct = s
+                .strip_suffix('%')
+                .context("mixed rgb units")?
+                .parse::<f32>()?;
+            ensure!(pct.is_finite(), "invalid rgb percentage");
+            (pct.clamp(0., 100.) * 255. / 100.).round() as u8
+        } else {
+            s.parse::<i32>()?.clamp(0, 255) as u8
+        };
+    }
+    ensure!(components.next().is_none(), "extra rgb component");
+    Ok(Color32::from_rgb(channels[0], channels[1], channels[2]))
 }
 
 pub fn parse_color(value: &str) -> Result<Option<Color32>> {
-    Ok(Some(match value.to_ascii_lowercase().as_str() {
+    Ok(Some(match value.trim().to_ascii_lowercase().as_str() {
+        v if v.starts_with("rgb(") && v.ends_with(')') => rgb(&v[4..v.len() - 1])?,
         "transparent" => return Ok(None),
         "black" => Color32::BLACK,
         "white" => Color32::WHITE,
@@ -201,8 +240,7 @@ pub fn parse_color(value: &str) -> Result<Option<Color32>> {
         "navy" => Color32::from_rgb(0, 0, 128),
         "teal" => Color32::from_rgb(0, 128, 128),
         "aqua" | "cyan" => Color32::from_rgb(0, 255, 255),
-        _ => Color32::from_hex(value)
-            .map_err(|_| anyhow::anyhow!("unsupported background color {value}"))?,
+        v => Color32::from_hex(v).map_err(|_| anyhow::anyhow!("unsupported color {value}"))?,
     }))
 }
 
@@ -323,6 +361,11 @@ impl Layout {
                 Some("auto") | None => 0,
                 Some(v) => v.parse().context("invalid region z-index")?,
             },
+            media_opacity: if dynamic {
+                p.media_opacity
+            } else {
+                opacity(n, "mediaOpacity")?
+            },
             alignment: if dynamic {
                 p.alignment
             } else {
@@ -377,6 +420,7 @@ impl Layout {
         if let Some(value) = n.attribute("fit") {
             region.fit = fit(value)?;
         }
+        region.media_opacity = opacity(n, "mediaOpacity")?.or(region.media_opacity);
         region.alignment = self.points.resolve(n, region.alignment)?;
         Ok(region)
     }
@@ -397,6 +441,28 @@ mod tests {
         layout
             .resolve(roxmltree::Document::parse(&xml).unwrap().root_element())
             .unwrap()
+    }
+
+    #[test]
+    fn background_and_media_have_independent_opacities() {
+        let mut layout=layout(r#"<region id="r" mediaOpacity="50%" backgroundColor="lime" backgroundOpacity="0.25"/>"#).unwrap();
+        let index = layout.regions["r"];
+        assert_eq!(layout.scene.0[index].background.unwrap().a(), 64);
+        assert_eq!(picture(&mut layout, "").media_opacity, Some(0.5));
+        let sub = picture(
+            &mut layout,
+            r#"width="50%" mediaOpacity="1" backgroundColor="blue" backgroundOpacity="75%""#,
+        );
+        assert_eq!(sub.media_opacity, Some(1.));
+        assert_eq!(layout.scene.0[sub.index].background.unwrap().a(), 191);
+        assert_eq!(
+            picture(&mut layout, r#"mediaOpacity="0%""#).media_opacity,
+            Some(0.)
+        );
+        assert_eq!(
+            picture(&mut layout, r#"height="25%""#).media_opacity,
+            Some(0.5)
+        );
     }
 
     #[test]
