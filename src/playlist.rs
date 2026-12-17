@@ -61,8 +61,8 @@ fn end_sync(n: Node, selected: &[Node]) -> Result<EndSync> {
         return Ok(EndSync::Last);
     };
     ensure!(
-        n.tag_name().name() == "par",
-        "endsync requires a parallel container"
+        matches!(n.tag_name().name(), "par" | "excl"),
+        "endsync requires par or excl"
     );
     match value {
         "last" => Ok(EndSync::Last),
@@ -143,6 +143,7 @@ pub enum Kind {
     Seq(Vec<Item>),
     Par(Vec<Item>, Vec<usize>),
     Priority(crate::priority::Schedule),
+    Exclusive(Vec<Item>, Vec<crate::player::exclusive::Policy>),
     Text {
         text: std::sync::Arc<crate::smil_text::Text>,
         region: Region,
@@ -507,14 +508,14 @@ fn item(
                 .with_context(|| format!("<{name}> {key}={s:?}"))?;
             ensure!(
                 key == "end" || siblings.is_some() || !matches!(time, Time::Input(..)),
-                "input-based starts require a parallel parent"
+                "input-based starts require par or excl"
             );
             if first.is_none() {
                 first = Some(time);
             } else {
                 ensure!(
                     key == "end" || siblings.is_some(),
-                    "multiple begin times require a parallel parent"
+                    "multiple begin times require par or excl"
                 );
                 extra_times.push((key == "end", time));
             }
@@ -670,12 +671,20 @@ fn item(
                 _ => MediaType::Video,
             },
         }
-    } else if name == "excl" {
+    } else if name == "excl"
+        && n.children()
+            .filter(|c| c.has_tag_name("priorityClass"))
+            .flat_map(|c| c.children())
+            .any(|c| {
+                c.attribute("begin")
+                    .is_some_and(|v| v.starts_with("wallclock(R/"))
+            })
+    {
         attributes(n, &["begin", "end", "dur"])?;
         priority_schedule(n, context, depth)?
     } else {
         ensure!(
-            matches!(name, "body" | "seq" | "par"),
+            matches!(name, "body" | "seq" | "par" | "excl"),
             "unsupported element <{name}>"
         );
         attributes(
@@ -683,10 +692,34 @@ fn item(
             &["begin", "end", "dur", "repeatCount", "repeatDur", "endsync"],
         )?;
         let mut children = Vec::new();
-        let selected = context.tests.children(n)?;
+        let mut selected = context.tests.children(n)?;
+        let mut policies = Vec::new();
+        let concurrent = matches!(name, "par" | "excl");
+        if name == "excl" {
+            use crate::player::exclusive::Policy;
+            if selected.iter().any(|c| c.has_tag_name("priorityClass")) {
+                let mut flattened = Vec::new();
+                for (rank, class) in selected.into_iter().enumerate() {
+                    ensure!(
+                        class.has_tag_name("priorityClass")
+                            && class.tag_name().namespace() == n.tag_name().namespace(),
+                        "cannot mix priority classes and timed children"
+                    );
+                    attributes(class, &["higher", "lower", "peers", "pauseDisplay"])?;
+                    let policy = Policy::parse(class, rank)?;
+                    for child in context.tests.children(class)? {
+                        policies.push(policy);
+                        flattened.push(child);
+                    }
+                }
+                selected = flattened;
+            } else {
+                policies.resize(selected.len(), Policy::default());
+            }
+        }
         sync = end_sync(n, &selected)?;
         let mut ids = HashMap::new();
-        if name == "par" {
+        if concurrent {
             for (index, c) in selected.iter().enumerate() {
                 if let Some(id) = c
                     .attribute("id")
@@ -705,15 +738,22 @@ fn item(
                     && c.tag_name().name() != "body",
                 "unexpected child of <{name}>"
             );
-            children.push(item(
+            let mut child = item(
                 c,
                 context,
-                name != "par",
+                !concurrent,
                 depth + 1,
-                (name == "par").then_some(&ids),
-            )?);
+                concurrent.then_some(&ids),
+            )?;
+            if name == "excl" && !c.has_attribute("begin") {
+                child.begin = Time::Indefinite;
+            }
+            children.push(child);
         }
-        if name == "par" {
+        if name == "excl" {
+            sync_order(&children)?;
+            Kind::Exclusive(children, policies)
+        } else if name == "par" {
             let order = sync_order(&children)?;
             Kind::Par(children, order)
         } else {
@@ -746,7 +786,7 @@ impl Item {
             }
         }
         match &self.kind {
-            Kind::Seq(children) | Kind::Par(children, _) => {
+            Kind::Seq(children) | Kind::Par(children, _) | Kind::Exclusive(children, _) => {
                 for child in children {
                     child.inputs(inputs);
                 }
@@ -766,7 +806,7 @@ impl Item {
     }
     pub fn first_resource(&self) -> Option<&Url> {
         match &self.kind {
-            Kind::Priority(_) | Kind::Text { .. } => None,
+            Kind::Exclusive(..) | Kind::Priority(_) | Kind::Text { .. } => None,
             Kind::Media { src, .. } | Kind::Prefetch(src) => Some(src),
             Kind::Seq(children) | Kind::Par(children, _) => {
                 children.iter().find_map(Item::first_resource)

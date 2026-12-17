@@ -1,0 +1,304 @@
+//! SMIL exclusive timing. A suspended child keeps its local clock and decoder.
+//! The enclosing exclusive timeline continues to advance while it waits.
+use super::{Active, Decoder, Step, events::Events};
+use crate::{
+    playlist::{EndSync, Item, Restart},
+    timing::{Input, Tick},
+};
+use anyhow::{Result, bail};
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pause {
+    Show,
+    Hide,
+    Disable,
+}
+#[derive(Clone, Copy)]
+enum Action {
+    Stop,
+    Pause,
+    Defer,
+    Never,
+}
+#[derive(Clone, Copy)]
+pub struct Policy {
+    rank: usize,
+    peers: Action,
+    higher: Action,
+    lower: Action,
+    display: Pause,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            rank: 0,
+            peers: Action::Stop,
+            higher: Action::Pause,
+            lower: Action::Defer,
+            display: Pause::Show,
+        }
+    }
+}
+impl Policy {
+    pub fn parse(node: roxmltree::Node, rank: usize) -> Result<Self> {
+        let mut policy = Self {
+            rank,
+            ..Default::default()
+        };
+        for (key, target) in [
+            ("peers", &mut policy.peers),
+            ("higher", &mut policy.higher),
+            ("lower", &mut policy.lower),
+        ] {
+            if let Some(value) = node.attribute(key) {
+                *target = match value {
+                    "stop" if key != "lower" => Action::Stop,
+                    "pause" if key != "lower" => Action::Pause,
+                    "defer" if key != "higher" => Action::Defer,
+                    "never" if key != "higher" => Action::Never,
+                    _ => bail!("invalid priorityClass {key}={value}"),
+                };
+            }
+        }
+        policy.display = match node.attribute("pauseDisplay").unwrap_or("show") {
+            "hide" => Pause::Hide,
+            "show" => Pause::Show,
+            "disable" => Pause::Disable,
+            other => bail!("invalid pauseDisplay {other}"),
+        };
+        Ok(policy)
+    }
+    fn interrupt(self, other: Self) -> Action {
+        match other.rank.cmp(&self.rank) {
+            std::cmp::Ordering::Less => self.higher,
+            std::cmp::Ordering::Equal => self.peers,
+            std::cmp::Ordering::Greater => self.lower,
+        }
+    }
+}
+
+struct Playing<'a> {
+    index: usize,
+    child: Active<'a>,
+    delay: Tick,
+}
+struct Waiting<'a> {
+    index: usize,
+    since: Tick,
+    suspended: Option<Box<Playing<'a>>>,
+}
+pub struct Running<'a> {
+    items: &'a [Item],
+    policies: &'a [Policy],
+    events: Events,
+    current: Option<Box<Playing<'a>>>,
+    queue: VecDeque<Waiting<'a>>,
+    started: Vec<bool>,
+    ended: Vec<bool>,
+    last: Tick,
+    limit: Tick,
+}
+
+impl<'a> Running<'a> {
+    pub fn new(items: &'a [Item], policies: &'a [Policy], base: Tick, limit: Tick) -> Self {
+        Self {
+            items,
+            policies,
+            events: Events::exclusive(items, base, limit),
+            current: None,
+            queue: VecDeque::new(),
+            started: vec![false; items.len()],
+            ended: vec![false; items.len()],
+            last: base,
+            limit,
+        }
+    }
+    pub fn input(&mut self, input: Input, now: Tick) {
+        self.events.input(input, now);
+        if let Some(p) = &mut self.current {
+            p.child.input(input, now.saturating_sub(p.delay));
+        }
+    }
+    pub fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
+        if let Some(p) = &mut self.current {
+            p.child.pause(mode)?;
+        }
+        Ok(())
+    }
+    fn play(&mut self, index: usize, at: Tick) {
+        self.started[index] = true;
+        self.ended[index] = false;
+        self.events.reset(index);
+        self.current = Some(Box::new(Playing {
+            index,
+            delay: 0,
+            child: Active::interval(&self.items[index], at, Tick::MAX, Tick::MAX),
+        }));
+    }
+    fn enqueue(&mut self, entry: Waiting<'a>) {
+        let rank = self.policies[entry.index].rank;
+        self.queue.retain(|e| e.index != entry.index);
+        let pos = self.queue.partition_point(|e| {
+            let other = self.policies[e.index].rank;
+            other < rank || (other == rank && entry.suspended.is_none())
+        });
+        self.queue.insert(pos, entry);
+    }
+    fn finish(&mut self, at: Tick) {
+        let current = self.current.take().unwrap();
+        self.ended[current.index] = true;
+        self.last = self.last.max(at);
+        self.events
+            .observe(current.index, &current.child, &Step::Done(at), at);
+    }
+    fn request(&mut self, index: usize, at: Tick) -> Result<()> {
+        let item = &self.items[index];
+        if self.started[index] && item.restart == Restart::Never {
+            return Ok(());
+        }
+        if let Some(p) = &self.current {
+            let policy = self.policies[p.index];
+            let action = if index == p.index {
+                if item.restart != Restart::Always {
+                    return Ok(());
+                }
+                Action::Stop
+            } else {
+                policy.interrupt(self.policies[index])
+            };
+            match action {
+                Action::Stop => self.finish(at),
+                Action::Never => return Ok(()),
+                Action::Defer => {
+                    self.enqueue(Waiting {
+                        index,
+                        since: at,
+                        suspended: None,
+                    });
+                    return Ok(());
+                }
+                Action::Pause => {
+                    let mut old = self.current.take().unwrap();
+                    old.child.pause(Some(policy.display))?;
+                    self.enqueue(Waiting {
+                        index: old.index,
+                        since: at,
+                        suspended: Some(old),
+                    });
+                }
+            }
+        }
+        self.queue.retain(|e| e.index != index);
+        self.play(index, at);
+        Ok(())
+    }
+    fn resume(&mut self, at: Tick) -> Result<()> {
+        if let Some(entry) = self.queue.pop_front() {
+            if let Some(mut p) = entry.suspended {
+                p.delay = p.delay.saturating_add(at.saturating_sub(entry.since));
+                p.child.pause(None)?;
+                self.current = Some(p);
+            } else {
+                self.play(entry.index, at);
+            }
+        }
+        Ok(())
+    }
+    fn expire(&mut self, now: Tick) -> Tick {
+        let mut wake = self.limit;
+        // Explicit end times remain in the parent clock while a child waits.
+        let mut i = 0;
+        while i < self.queue.len() {
+            let entry = &self.queue[i];
+            if let Some(end) = self.events.end(entry.index, entry.since) {
+                if end <= now {
+                    let entry = self.queue.remove(i).unwrap();
+                    if let Some(p) = entry.suspended {
+                        self.events
+                            .observe(p.index, &p.child, &Step::Done(end), end);
+                        self.ended[p.index] = true;
+                        self.last = self.last.max(end);
+                    }
+                    continue;
+                }
+                wake = wake.min(end);
+            }
+            i += 1;
+        }
+        wake
+    }
+
+    pub fn step(&mut self, now: Tick, decoder: &dyn Decoder, sync: EndSync) -> Result<Step> {
+        let mut wake = self.limit;
+        // An interval ending at the requested start no longer arbitrates
+        // against that request, including after a late join.
+        for (at, index) in self.events.due(now) {
+            if let Some(p) = &self.current {
+                let scheduled = self
+                    .events
+                    .end(p.index, p.child.anchor)
+                    .unwrap_or(Tick::MAX);
+                let end = p
+                    .child
+                    .active_end
+                    .max(p.child.earliest_end)
+                    .saturating_add(p.delay)
+                    .min(scheduled);
+                if end <= at {
+                    self.finish(end);
+                    self.expire(end);
+                    self.resume(end)?;
+                }
+            }
+            self.request(index, at)?;
+        }
+        wake = wake.min(self.expire(now));
+        if self.current.is_none() {
+            self.resume(self.last)?;
+        }
+        if let Some(p) = &mut self.current {
+            let end = self
+                .events
+                .end(p.index, p.child.anchor)
+                .unwrap_or(Tick::MAX);
+            let step = if now >= end {
+                Step::Done(end)
+            } else {
+                match p.child.step(now.saturating_sub(p.delay), decoder)? {
+                    Step::Wake(t) => Step::Wake(t.saturating_add(p.delay).min(end)),
+                    Step::Done(t) => Step::Done(t.saturating_add(p.delay)),
+                }
+            };
+            match step {
+                Step::Wake(t) => {
+                    self.events.observe(p.index, &p.child, &step, now);
+                    wake = wake.min(t);
+                }
+                Step::Done(t) => {
+                    self.finish(t);
+                }
+            }
+        }
+        if (sync == EndSync::First && self.ended.contains(&true))
+            || matches!(sync,EndSync::Child(i) if self.ended[i])
+        {
+            return Ok(Step::Done(self.last));
+        }
+        if self.events.changed() || (self.current.is_none() && !self.queue.is_empty()) {
+            return Ok(Step::Wake(now));
+        }
+        if let Some((at, _)) = self.events.request() {
+            wake = wake.min(at.max(now));
+        }
+        if self.current.is_some()
+            || wake < self.limit
+            || (sync == EndSync::All && self.ended.contains(&false))
+            || matches!(sync, EndSync::First | EndSync::Child(_))
+        {
+            Ok(Step::Wake(wake))
+        } else {
+            Ok(Step::Done(self.last))
+        }
+    }
+}

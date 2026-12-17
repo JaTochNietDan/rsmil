@@ -1,5 +1,6 @@
 use crate::playlist::{EndSync, Fill, Item, Kind, MediaType};
 mod events;
+pub mod exclusive;
 use crate::timing::Tick;
 use anyhow::{Context, Result};
 use url::Url;
@@ -27,6 +28,9 @@ pub trait Decoder {
 }
 
 pub trait Playback {
+    fn pause(&mut self, _mode: Option<exclusive::Pause>) -> Result<()> {
+        Ok(())
+    }
     // A forecast is only useful for offsets that must fire before natural EOF.
     fn remaining(&self) -> Option<Tick> {
         None
@@ -76,6 +80,7 @@ enum State<'a> {
         child: Option<Box<Active<'a>>>,
     },
     Priority(crate::priority::Running<'a>),
+    Exclusive(Box<exclusive::Running<'a>>),
     Par {
         children: Vec<Option<Active<'a>>>,
         events: Option<Box<events::Events>>,
@@ -166,6 +171,25 @@ impl<'a> Active<'a> {
         }
     }
 
+    pub fn pause(&mut self, mode: Option<exclusive::Pause>) -> Result<()> {
+        for frame in self.held.iter_mut().chain(&mut self.gap) {
+            frame.pause(mode)?;
+        }
+        match &mut self.state {
+            State::Media(p) | State::Frozen { _player: p } => p.pause(mode)?,
+            State::Seq { child: Some(c), .. } => c.pause(mode)?,
+            State::Par { children, .. } => {
+                for c in children.iter_mut().flatten() {
+                    c.pause(mode)?;
+                }
+            }
+            State::Exclusive(r) => r.pause(mode)?,
+            State::Priority(r) => r.pause(mode)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn input(&mut self, input: crate::timing::Input, now: Tick) {
         if now < self.start || now >= self.limit || matches!(self.state, State::Done(_)) {
             return;
@@ -183,6 +207,7 @@ impl<'a> Active<'a> {
                 child: Some(child), ..
             } => child.input(input, now),
             State::Priority(running) => running.input(input, now),
+            State::Exclusive(running) => running.input(input, now),
             State::Par { children, events } => {
                 if let Some(events) = events {
                     events.input(input, now);
@@ -242,6 +267,7 @@ impl<'a> Active<'a> {
         effects: crate::transition::Effects,
     ) -> crate::transition::Visual {
         crate::transition::Visual {
+            paused: None,
             node: self.item.node,
             region,
             effects,
@@ -363,6 +389,9 @@ impl<'a> Active<'a> {
                     child: None,
                 },
                 Kind::Priority(_) => State::Priority(Default::default()),
+                Kind::Exclusive(items, policies) => State::Exclusive(Box::new(
+                    exclusive::Running::new(items, policies, self.start, self.limit),
+                )),
                 Kind::Par(items, order) => {
                     if order.is_empty() {
                         State::Par {
@@ -483,6 +512,22 @@ impl<'a> Active<'a> {
                     }
                 }
                 *cursor
+            }
+            State::Exclusive(running) => {
+                let fixed = self.item.dur.is_some() || self.item.end.is_some();
+                match running.step(
+                    now,
+                    decoder,
+                    if fixed {
+                        EndSync::Last
+                    } else {
+                        self.item.end_sync
+                    },
+                )? {
+                    Step::Wake(t) => return Ok(Step::Wake(t.min(self.limit))),
+                    Step::Done(_) if fixed => return Ok(Step::Wake(self.limit)),
+                    Step::Done(t) => t,
+                }
             }
             State::Priority(running) => {
                 let Kind::Priority(schedule) = &self.item.kind else {

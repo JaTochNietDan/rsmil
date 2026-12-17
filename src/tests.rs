@@ -1,5 +1,6 @@
 use super::*;
-use player::{Decoder, Playback};
+use player::{Decoder, Playback, exclusive::Pause};
+type Pauses = Rc<RefCell<Vec<Option<Pause>>>>;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use timing::{Tick, Time};
@@ -12,9 +13,14 @@ struct Fake {
     forecast: Option<Tick>,
     starts: RefCell<Vec<(String, Tick)>>,
     eof: Rc<Cell<bool>>,
+    pauses: Pauses,
 }
-struct Handle(Rc<Cell<bool>>, Option<Tick>);
+struct Handle(Rc<Cell<bool>>, Option<Tick>, Pauses);
 impl Playback for Handle {
+    fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
+        self.2.borrow_mut().push(mode);
+        Ok(())
+    }
     fn remaining(&self) -> Option<Tick> {
         self.1
     }
@@ -30,7 +36,11 @@ impl Decoder for Fake {
         self.signage
     }
     fn prefetch(&self, _: &Url) -> Result<Box<dyn Playback>> {
-        Ok(Box::new(Handle(self.eof.clone(), self.forecast)))
+        Ok(Box::new(Handle(
+            self.eof.clone(),
+            self.forecast,
+            self.pauses.clone(),
+        )))
     }
     fn text(
         &self,
@@ -38,7 +48,7 @@ impl Decoder for Fake {
         _: crate::transition::Visual,
         _: Tick,
     ) -> Box<dyn Playback> {
-        Box::new(Handle(self.eof.clone(), self.forecast))
+        Box::new(Handle(self.eof.clone(), self.forecast, self.pauses.clone()))
     }
     fn failed(&self, err: anyhow::Error) {
         if !self.signage {
@@ -58,7 +68,11 @@ impl Decoder for Fake {
         if self.simulate_failure.replace(false) {
             bail!("test decoder unavailable");
         }
-        Ok(Box::new(Handle(self.eof.clone(), self.forecast)))
+        Ok(Box::new(Handle(
+            self.eof.clone(),
+            self.forecast,
+            self.pauses.clone(),
+        )))
     }
 }
 fn epoch() -> chrono::DateTime<Utc> {
@@ -1126,4 +1140,143 @@ fn literal_separator_access_key_and_ambiguous_id_validation() {
         std::collections::HashSet::from([timing::Input::Key(';'), timing::Input::Key(' ')])
     );
     assert!(parse(r#"<seq><img src="one" id="a"/><img src="two" id="a"/></seq><par><img src="third" begin="a.activateEvent"/></par>"#).is_err());
+}
+
+#[test]
+fn exclusive_peers_stop_and_missing_begin_waits_for_a_trigger() {
+    let item = parse(
+        r#"<excl><img src="unused" dur="20s"/><video src="a" begin="0" dur="10s"/>
+       <img src="b" begin="2s" dur="1s"/></excl>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(2000));
+    assert_eq!(settle(&mut a, &d, 2000), Step::Wake(3000));
+    assert_eq!(settle(&mut a, &d, 3000), Step::Done(3000));
+    assert_eq!(d.starts.borrow().len(), 2);
+    assert_eq!(Rc::strong_count(&d.eof), 1);
+}
+
+#[test]
+fn exclusive_pause_resumes_decoder_and_preserves_nested_sequence_clock() {
+    for (attr, mode) in [
+        ("", Pause::Show),
+        ("pauseDisplay=\"hide\"", Pause::Hide),
+        ("pauseDisplay=\"disable\"", Pause::Disable),
+    ] {
+        let item=parse(&format!(r#"<excl><priorityClass><img src="alert" begin="1s" dur="2s"/></priorityClass>
+            <priorityClass {attr}><seq begin="0"><video src="a" dur="4s"/><video src="b" dur="1s"/></seq></priorityClass></excl>"#)).unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for (now, next) in [(0, 1000), (1000, 3000), (3000, 6000), (6000, 7000)] {
+            assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
+        }
+        assert_eq!(settle(&mut a, &d, 7000), Step::Done(7000));
+        assert_eq!(*d.pauses.borrow(), [Some(mode), None]);
+        assert_eq!(d.starts.borrow().len(), 3);
+        assert_eq!(d.starts.borrow()[2], ("file:///demo/b".into(), 0));
+    }
+}
+
+#[test]
+fn exclusive_deferred_queue_orders_by_priority_then_arrival_and_deduplicates() {
+    let item=parse(r#"<excl><priorityClass><video begin="0" src="intro" dur="5s"/></priorityClass>
+        <priorityClass peers="never"><img begin="2s;4s" src="b" dur="1s"/><img begin="3s" src="a" dur="1s"/></priorityClass>
+        <priorityClass><img begin="1s" src="last" dur="1s"/></priorityClass></excl>"#).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for t in 0..=7 {
+        settle(&mut a, &d, t * 1000);
+    }
+    assert_eq!(settle(&mut a, &d, 8000), Step::Done(8000));
+    let starts = d.starts.borrow();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|(s, _)| s.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["intro", "a", "b", "last"]
+    );
+    assert!(starts.iter().all(|(_, seek)| *seek == 0));
+}
+
+#[test]
+fn exclusive_paused_item_expires_against_parent_even_while_hidden() {
+    let item = parse(
+        r#"<excl><priorityClass peers="pause" pauseDisplay="hide">
+        <img begin="0s" end="3s" src="first"/><img begin="1s" dur="4s" src="second"/>
+    </priorityClass></excl>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [(0, 1000), (1000, 3000), (3000, 5000)] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next));
+    }
+    assert_eq!(settle(&mut a, &d, 5000), Step::Done(5000));
+    assert_eq!(*d.pauses.borrow(), [Some(Pause::Hide)]);
+}
+
+#[test]
+fn exclusive_input_interrupt_and_lower_never_preserve_only_selected_items() {
+    let item=parse(r#"<excl dur="10s"><priorityClass lower="never"><img begin="accesskey(a)" dur="3s" src="alert"/></priorityClass>
+      <priorityClass higher="stop"><video src="base" begin="0" dur="6s"/><video src="blocked" begin="2s" dur="1s"/></priorityClass></excl>"#).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    a.input(timing::Input::Key('a'), 1000);
+    for now in [1000, 2000, 4000, 6000] {
+        settle(&mut a, &d, now);
+    }
+    assert_eq!(d.starts.borrow().len(), 2);
+    assert!(d.pauses.borrow().is_empty());
+    assert_eq!(settle(&mut a, &d, 10000), Step::Done(10000));
+}
+
+#[test]
+fn exclusive_validation_rejects_mixed_content_and_illegal_policies() {
+    for body in [
+        r#"<priorityClass/><img src="a"/>"#,
+        r#"<priorityClass higher="never"/>"#,
+        r#"<priorityClass lower="pause"/>"#,
+        r#"<priorityClass peers="start"/>"#,
+        r#"<priorityClass pauseDisplay="none"/>"#,
+    ] {
+        assert!(parse(&format!("<excl>{body}</excl>")).is_err());
+    }
+}
+
+#[test]
+fn exclusive_deferred_request_expires_before_resume_and_does_not_displace_successor() {
+    let item=parse(r#"<excl><priorityClass><video begin="0" dur="5s" src="program"/></priorityClass>
+        <priorityClass><img begin="1s" end="3s" src="expired"/><img begin="5s" dur="1s" src="next"/></priorityClass></excl>"#).unwrap();
+    for times in [&[0, 1000, 3000, 5000][..], &[0, 5100][..]] {
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for &t in times {
+            settle(&mut a, &d, t);
+        }
+        assert_eq!(d.starts.borrow().len(), 2);
+        assert!(d.starts.borrow()[1].0.ends_with("next"));
+        assert_eq!(settle(&mut a, &d, 6000), Step::Done(6000));
+    }
+}
+
+#[test]
+fn exclusive_paused_end_event_removes_waiting_item() {
+    let item = parse(
+        r#"<excl><priorityClass peers="pause">
+        <img src="base" begin="0" end="ad.beginEvent+1s"/>
+        <video id="ad" src="ad" begin="1s" dur="3s"/>
+    </priorityClass></excl>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(1000));
+    assert_eq!(settle(&mut a, &d, 1000), Step::Wake(2000));
+    assert_eq!(settle(&mut a, &d, 2000), Step::Wake(4000));
+    assert_eq!(settle(&mut a, &d, 4000), Step::Done(4000));
+    assert_eq!(*d.pauses.borrow(), [Some(Pause::Show)]);
 }

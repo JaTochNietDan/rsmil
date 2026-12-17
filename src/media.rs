@@ -1,5 +1,5 @@
 use crate::{
-    player::{Decoder, Playback},
+    player::{Decoder, Playback, exclusive::Pause},
     playlist::MediaType,
     timing::Tick,
 };
@@ -48,6 +48,7 @@ struct Pipeline {
     events: mpsc::Receiver<gst::Message>,
     src: Url,
     media_type: MediaType,
+    paused: Option<Instant>,
     preroll: Option<Instant>,
     expected_end: Option<Instant>,
     buffering: Option<(i32, Instant)>,
@@ -112,6 +113,7 @@ impl Decoder for Engine {
                 visual,
                 seek,
                 stop,
+                paused: None,
                 started: Instant::now(),
                 playback: None,
                 asset: None,
@@ -143,11 +145,25 @@ struct Pending {
     seek: Tick,
     stop: Option<Tick>,
     visual: crate::transition::Visual,
+    paused: Option<Instant>,
     started: Instant,
     playback: Option<Box<dyn Playback>>,
     asset: Option<crate::cache::SharedAsset>,
 }
 impl Playback for Pending {
+    fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
+        if let Some(p) = &mut self.playback {
+            return p.pause(mode);
+        }
+        if let Some(at) = self.paused.take() {
+            let delay = at.elapsed();
+            self.started += delay;
+            self.visual.started += delay;
+        }
+        self.paused = mode.map(|_| Instant::now());
+        Ok(())
+    }
+
     fn remaining(&self) -> Option<Tick> {
         self.playback.as_ref()?.remaining()
     }
@@ -237,6 +253,7 @@ impl Engine {
             element,
             src: src.clone(),
             media_type,
+            paused: None,
             preroll: Some(Instant::now()),
             expected_end: None,
             buffering: None,
@@ -312,6 +329,11 @@ impl Pipeline {
 }
 
 impl Playback for crate::display::Output {
+    fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
+        self.pause_visual(mode);
+        Ok(())
+    }
+
     fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
         self.freeze_text();
         Some(self)
@@ -322,6 +344,32 @@ impl Playback for crate::display::Output {
 }
 
 impl Playback for Pipeline {
+    fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
+        if let Some(out) = &self.output {
+            out.pause_visual(mode);
+        }
+        if mode.is_some() {
+            self.paused.get_or_insert_with(Instant::now);
+            self.element.set_state(gst::State::Paused)?;
+        } else if let Some(at) = self.paused.take() {
+            let delay = at.elapsed();
+            if let Some(opened) = &mut self.preroll {
+                *opened += delay;
+            }
+            if let Some((_, since)) = &mut self.buffering {
+                *since += delay;
+            }
+            self.expected_end = self.expected_end.and_then(|end| end.checked_add(delay));
+            if self.media_type != MediaType::Image
+                && self.preroll.is_none()
+                && self.buffering.is_none()
+            {
+                self.element.set_state(gst::State::Playing)?;
+            }
+        }
+        Ok(())
+    }
+
     fn remaining(&self) -> Option<Tick> {
         Some(
             self.expected_end?

@@ -73,6 +73,12 @@ pub struct Running<'a> {
     child: Option<Box<Active<'a>>>,
 }
 impl<'a> Running<'a> {
+    pub fn pause(&mut self, mode: Option<crate::player::exclusive::Pause>) -> Result<()> {
+        if let Some(child) = &mut self.child {
+            child.pause(mode)?;
+        }
+        Ok(())
+    }
     pub fn input(&mut self, input: crate::timing::Input, now: Tick) {
         if let Some(child) = &mut self.child {
             child.input(input, now);

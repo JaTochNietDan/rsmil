@@ -106,6 +106,7 @@ pub struct Effects {
 
 #[derive(Clone, Copy)]
 pub struct Visual {
+    pub paused: Option<(crate::player::exclusive::Pause, Instant)>,
     pub node: roxmltree::NodeId,
     pub region: Region,
     pub effects: Effects,
@@ -140,11 +141,23 @@ impl Draw {
 }
 
 impl Visual {
+    pub fn elapsed(self) -> Tick {
+        self.paused
+            .map_or_else(Instant::now, |(_, at)| at)
+            .saturating_duration_since(self.started)
+            .as_millis() as Tick
+    }
+
     pub fn sample(self, clip: Rect) -> Draw {
-        let elapsed = self
-            .offset
-            .saturating_add(self.started.elapsed().as_millis() as Tick);
-        self.effects.at(clip, elapsed, self.duration)
+        let elapsed = self.offset.saturating_add(self.elapsed());
+        let mut draw = self.effects.at(clip, elapsed, self.duration);
+        if let Some((mode, _)) = self.paused {
+            draw.wake_ms = None;
+            if mode == crate::player::exclusive::Pause::Disable {
+                draw.opacity *= 0.45;
+            }
+        }
+        draw
     }
 }
 

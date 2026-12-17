@@ -146,6 +146,72 @@ impl Events {
         }
     }
 
+    // Exclusive starts and ends are determined by arbitration. Publish
+    // references when the interval actually begins or finishes.
+    pub fn exclusive(items: &[Item], base: Tick, limit: Tick) -> Self {
+        let mut result = Self::new(items, base, limit);
+        for (target, times) in result.times.iter_mut().enumerate() {
+            for link in times.references.drain(..) {
+                result
+                    .sources
+                    .entry(link.source)
+                    .or_default()
+                    .listeners
+                    .push(Listener {
+                        target,
+                        end: link.end,
+                        offset: link.offset,
+                        once: false,
+                        consumed: false,
+                        event: if matches!(link.point, Point::Begin) {
+                            Event::Begin
+                        } else {
+                            Event::End
+                        },
+                    });
+            }
+        }
+        result
+    }
+
+    pub fn request(&self) -> Option<(Tick, usize)> {
+        self.times
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| Some((*t.begins.first()?, i)))
+            .min()
+    }
+    pub fn due(&mut self, now: Tick) -> Vec<(Tick, usize)> {
+        self.dirty = false;
+        let mut result = Vec::new();
+        for (i, times) in self.times.iter_mut().enumerate() {
+            while let Some(&at) = times.begins.first()
+                && at <= now
+            {
+                times.begins.pop_first();
+                result.push((at, i));
+            }
+        }
+        result.sort_unstable();
+        result
+    }
+    pub fn changed(&self) -> bool {
+        self.dirty
+    }
+    pub fn end(&mut self, index: usize, start: Tick) -> Option<Tick> {
+        let times = &mut self.times[index];
+        while times.ends.first().is_some_and(|t| *t < start) {
+            times.ends.pop_first();
+        }
+        times.deadline(start)
+    }
+    pub fn reset(&mut self, index: usize) {
+        if let Some(obs) = self.sources.get_mut(&index) {
+            obs.ended = false;
+            obs.iteration = None;
+        }
+    }
+
     pub fn interactive(&self) -> bool {
         !self.inputs.is_empty()
     }

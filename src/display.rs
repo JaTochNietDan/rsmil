@@ -1,5 +1,6 @@
 //! The presentation owns the native window. Decoders publish only their latest frame.
 mod input;
+use crate::player::exclusive::Pause;
 use crate::{
     layout::{Paint, Scene},
     transition::Visual,
@@ -38,10 +39,10 @@ struct Caption {
 
 impl Caption {
     fn elapsed(&self, visual: Visual) -> i64 {
-        self.frozen.get().copied().unwrap_or_else(|| {
-            self.offset
-                .saturating_add(visual.started.elapsed().as_millis() as i64)
-        })
+        self.frozen
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.offset.saturating_add(visual.elapsed()))
     }
 }
 
@@ -52,7 +53,7 @@ enum Content {
 
 struct Layer {
     text: Option<Arc<Caption>>,
-    visual: Visual,
+    visual: Mutex<Visual>,
     duration: std::sync::OnceLock<i64>,
     frame: Mutex<Option<gst::Sample>>,
 }
@@ -62,25 +63,36 @@ pub struct Output {
     ctx: egui::Context,
 }
 impl Output {
+    pub fn pause_visual(&self, mode: Option<Pause>) {
+        if let Some(layer) = &self.layer {
+            let mut visual = layer.visual.lock().unwrap();
+            if let Some((_, at)) = visual.paused.take() {
+                visual.started += at.elapsed();
+            }
+            visual.paused = mode.map(|m| (m, Instant::now()));
+            drop(visual);
+            self.ctx.request_repaint();
+        }
+    }
+
     pub fn freeze_text(&self) {
         if let Some(layer) = &self.layer
             && let Some(text) = &layer.text
         {
-            let _ = text.frozen.set(text.elapsed(layer.visual));
+            let _ = text.frozen.set(text.elapsed(*layer.visual.lock().unwrap()));
             self.ctx.request_repaint();
         }
     }
     pub fn needs_duration(&self) -> bool {
-        self.layer
-            .as_ref()
-            .is_some_and(|l| l.visual.natural_end && l.visual.effects.exit.is_some())
+        self.layer.as_ref().is_some_and(|l| {
+            let v = l.visual.lock().unwrap();
+            v.natural_end && v.effects.exit.is_some()
+        })
     }
     pub fn set_remaining(&self, remaining: i64) {
         if let Some(layer) = &self.layer {
-            let elapsed = layer
-                .visual
-                .offset
-                .saturating_add(layer.visual.started.elapsed().as_millis() as i64);
+            let visual = *layer.visual.lock().unwrap();
+            let elapsed = visual.offset.saturating_add(visual.elapsed());
             let _ = layer.duration.set(elapsed.saturating_add(remaining));
             self.ctx.request_repaint();
         }
@@ -135,7 +147,7 @@ impl Display {
     fn add(&self, visual: Visual, text: Option<Arc<Caption>>) -> Arc<Layer> {
         let layer = Arc::new(Layer {
             text,
-            visual,
+            visual: Mutex::new(visual),
             duration: Default::default(),
             frame: Default::default(),
         });
@@ -317,8 +329,12 @@ impl Presentation {
         let screen = ui.max_rect();
         let mut ready = Vec::with_capacity(layers.len());
         for layer in layers {
+            let mut visual = *layer.visual.lock().unwrap();
+            if matches!(visual.paused, Some((Pause::Hide, _))) {
+                continue;
+            }
             if let Some(text) = &layer.text {
-                ready.push((Content::Text(text.clone()), layer.visual));
+                ready.push((Content::Text(text.clone()), visual));
                 continue;
             }
             let owner = Arc::downgrade(&layer);
@@ -346,7 +362,6 @@ impl Presentation {
             } else if !texture.owner.ptr_eq(&owner) {
                 continue;
             }
-            let mut visual = layer.visual;
             if let Some(duration) = layer.duration.get() {
                 visual.duration = visual.duration.min(*duration);
             }
@@ -432,14 +447,15 @@ impl Presentation {
                             rect,
                             scale,
                             text.elapsed(*visual),
-                            text.frozen.get().is_none(),
+                            text.frozen.get().is_none() && visual.paused.is_none(),
                         )
                     }
                 }
                 .intersect(clip);
                 if interactive && bounds.is_positive() {
                     hits.push(Hit {
-                        node: Some(visual.node),
+                        node: (!matches!(visual.paused, Some((Pause::Disable, _))))
+                            .then_some(visual.node),
                         bounds,
                         visible: if draw.opacity > 0. {
                             bounds.intersect(visible)
