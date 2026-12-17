@@ -1,7 +1,7 @@
 use crate::{
     player::{Decoder, Playback, exclusive::Pause},
     playlist::MediaType,
-    timing::Tick,
+    timing::{Clip, Tick},
 };
 use anyhow::{Context, Result, bail};
 use gst::prelude::*;
@@ -53,8 +53,7 @@ struct Pipeline {
     expected_end: Option<Instant>,
     buffering: Option<(i32, Instant)>,
     deadline: Rc<Cell<Option<Instant>>>,
-    seek: Tick,
-    stop: Option<Tick>,
+    clip: Clip,
     live: bool,
     output: Option<crate::display::Output>,
 }
@@ -97,8 +96,7 @@ impl Decoder for Engine {
     fn start(
         &self,
         src: &Url,
-        seek: Tick,
-        stop: Option<Tick>,
+        clip: Clip,
         media_type: MediaType,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
@@ -113,15 +111,14 @@ impl Decoder for Engine {
                 media_type,
                 sound,
                 visual,
-                seek,
-                stop,
+                clip,
                 paused: None,
                 started: Instant::now(),
                 playback: None,
                 asset: None,
             }));
         }
-        self.open(src, seek, stop, media_type, sound, visual)
+        self.open(src, clip, media_type, sound, visual)
     }
 }
 
@@ -147,8 +144,7 @@ struct Pending {
     engine: Engine,
     sound: Option<std::sync::Arc<crate::layout::Sound>>,
     media_type: MediaType,
-    seek: Tick,
-    stop: Option<Tick>,
+    clip: Clip,
     visual: crate::transition::Visual,
     paused: Option<Instant>,
     started: Instant,
@@ -187,19 +183,13 @@ impl Playback for Pending {
             let Some(asset) = self.ticket.poll()? else {
                 return Ok(false);
             };
-            let seek = if self.seek == 0 {
-                0
-            } else {
-                self.seek
-                    .saturating_add(self.started.elapsed().as_millis() as Tick)
-            };
-            if self.stop.is_some_and(|end| seek >= end) {
+            let clip = self.clip.advance(self.started.elapsed());
+            if clip.expired() {
                 return Ok(true);
             }
             self.playback = Some(self.engine.open(
                 &asset.playback_url()?,
-                seek,
-                self.stop,
+                clip,
                 self.media_type,
                 self.sound.take(),
                 self.visual,
@@ -214,8 +204,7 @@ impl Engine {
     fn open(
         &self,
         src: &Url,
-        seek: Tick,
-        stop: Option<Tick>,
+        clip: Clip,
         media_type: MediaType,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
@@ -236,7 +225,7 @@ impl Engine {
             .display
             .as_ref()
             .filter(|_| media_type != MediaType::Audio)
-            .map(|display| display.attach(&element, visual));
+            .map(|display| display.attach(&element, visual, media_type == MediaType::Image));
         let (sender, events) = mpsc::channel();
         let wake = self.wake.clone();
         element
@@ -265,8 +254,7 @@ impl Engine {
             expected_end: None,
             buffering: None,
             deadline: self.deadline.clone(),
-            seek,
-            stop,
+            clip,
             live: false,
             output,
         };
@@ -287,48 +275,41 @@ impl Pipeline {
             self.element.set_state(gst::State::Null)?;
             return Ok(false);
         }
-        let seeking = self.seek > 0 || self.stop.is_some();
-        let start = if seeking {
-            self.seek
-                .saturating_add(opened.elapsed().as_millis() as Tick)
-        } else {
-            0
-        };
-        if let Some(duration) = self.element.query_duration::<gst::ClockTime>() {
-            let end = self
-                .stop
-                .unwrap_or(Tick::MAX)
-                .min(duration.mseconds() as Tick);
-            let remaining = end.saturating_sub(start).max(0);
-            self.expected_end = Instant::now().checked_add(Duration::from_millis(remaining as u64));
+        let clip = self.clip.advance(opened.elapsed());
+        let duration = self
+            .element
+            .query_duration::<gst::ClockTime>()
+            .map(|d| d.nseconds());
+        let stop = clip.end_ns.filter(|end| duration.is_none_or(|d| *end < d));
+        if let Some(end) = stop.or(duration) {
+            if clip.start_ns >= end {
+                return Ok(true);
+            }
+            let remaining = Duration::from_nanos(end - clip.start_ns);
+            self.expected_end = Instant::now().checked_add(remaining);
             if let Some(output) = &self.output
                 && output.needs_duration()
             {
-                output.set_remaining(remaining);
+                output.set_remaining(remaining.as_millis() as Tick);
             }
         }
-        if seeking {
-            if self.stop.is_some_and(|end| start >= end) {
-                return Ok(true);
-            }
-            let time = |t: Tick| -> Result<gst::ClockTime> {
-                let ns = (t as u64)
-                    .checked_mul(1_000_000)
-                    .context("seek exceeds decoder clock range")?;
-                Ok(gst::ClockTime::from_nseconds(ns))
-            };
+        if clip.start_ns > 0 || stop.is_some() {
+            anyhow::ensure!(
+                clip.start_ns <= i64::MAX as u64,
+                "seek exceeds decoder clock range"
+            );
             self.element
                 .seek(
                     1.0,
                     gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
                     gst::SeekType::Set,
-                    time(start)?,
-                    if self.stop.is_some() {
+                    gst::ClockTime::from_nseconds(clip.start_ns),
+                    if stop.is_some() {
                         gst::SeekType::Set
                     } else {
                         gst::SeekType::None
                     },
-                    self.stop.map(time).transpose()?,
+                    stop.map(gst::ClockTime::from_nseconds),
                 )
                 .with_context(|| format!("seeking {}", self.src))?;
         }
@@ -584,8 +565,7 @@ mod tests {
             expected_end: None,
             buffering: None,
             deadline: Default::default(),
-            seek: 0,
-            stop: None,
+            clip: Default::default(),
             live: false,
             output: None,
         };

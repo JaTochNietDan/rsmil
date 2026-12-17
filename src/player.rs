@@ -20,8 +20,7 @@ pub trait Decoder {
     fn start(
         &self,
         src: &Url,
-        seek: Tick,
-        stop: Option<Tick>,
+        clip: crate::timing::Clip,
         media_type: MediaType,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
@@ -348,7 +347,6 @@ impl<'a> Active<'a> {
                 Kind::Media {
                     src,
                     clip,
-                    clip_end,
                     media_type,
                     sound,
                     region,
@@ -362,8 +360,7 @@ impl<'a> Active<'a> {
                         if self.item.fill != Fill::Remove {
                             self.state = State::Media(decoder.start(
                                 src,
-                                0,
-                                None,
+                                *clip,
                                 *media_type,
                                 None,
                                 visual,
@@ -376,20 +373,15 @@ impl<'a> Active<'a> {
                     } else {
                         now.saturating_sub(self.start)
                     };
-                    // Avoid turning normal wake-up jitter into a range request on streaming sources.
-                    let seek = if *clip == 0 && late < 40 {
-                        0
-                    } else {
-                        clip.saturating_add(late)
-                    };
-                    if let Some(stop) = clip_end
-                        && seek >= *stop
-                    {
-                        return Ok(self.complete(self.start.saturating_add(stop - clip)));
+                    let range = clip.late(late);
+                    if range.expired() {
+                        return Ok(
+                            self.complete(self.start.saturating_add(clip.duration_ms().unwrap()))
+                        );
                     }
                     State::Media(
                         decoder
-                            .start(src, seek, *clip_end, *media_type, sound.clone(), visual)
+                            .start(src, range, *media_type, sound.clone(), visual)
                             .with_context(|| format!("opening {src}"))?,
                     )
                 }

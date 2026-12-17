@@ -158,8 +158,7 @@ pub enum Kind {
     },
     Media {
         src: Url,
-        clip: Tick,
-        clip_end: Option<Tick>,
+        clip: crate::timing::Clip,
         media_type: MediaType,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         region: Region,
@@ -671,6 +670,8 @@ fn item(
                 "src",
                 "clipBegin",
                 "clipEnd",
+                "clip-begin",
+                "clip-end",
                 "transIn",
                 "transOut",
                 "region",
@@ -701,22 +702,7 @@ fn item(
             "panZoom is unsupported on audio"
         );
         let src = media_url(n, base)?;
-        let clip_time = |key| {
-            n.attribute(key)
-                .map(|s| clock(s.strip_prefix("npt=").unwrap_or(s)))
-                .transpose()
-        };
-        ensure!(
-            name != "img"
-                || (n.attribute("clipBegin").is_none() && n.attribute("clipEnd").is_none()),
-            "clipping a still image is unsupported"
-        );
-        let clip = clip_time("clipBegin")?.unwrap_or(0);
-        let clip_end = clip_time("clipEnd")?;
-        ensure!(
-            clip_end.is_none_or(|v| v > clip),
-            "clipEnd must follow clipBegin"
-        );
+        let clip = crate::timing::Clip::parse(n)?;
         let region = context.layout.resolve(n)?;
         let sound = if name == "img" {
             ensure!(
@@ -725,13 +711,12 @@ fn item(
             );
             None
         } else {
-            crate::layout::Sound::parse(n, region, clip)?
+            crate::layout::Sound::parse(n, region, clip.start_ms())?
         };
         Kind::Media {
             sound,
             src,
             clip,
-            clip_end,
             region,
             effects: context.transitions.resolve(n),
             media_type: match name {

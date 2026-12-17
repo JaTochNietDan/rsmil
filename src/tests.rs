@@ -59,13 +59,14 @@ impl Decoder for Fake {
     fn start(
         &self,
         src: &Url,
-        seek: Tick,
-        _: Option<Tick>,
+        clip: timing::Clip,
         _: playlist::MediaType,
         _: Option<std::sync::Arc<crate::layout::Sound>>,
         _: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
-        self.starts.borrow_mut().push((src.to_string(), seek));
+        self.starts
+            .borrow_mut()
+            .push((src.to_string(), clip.start_ms()));
         if self.simulate_failure.replace(false) {
             bail!("test decoder unavailable");
         }
@@ -1497,4 +1498,39 @@ fn sound_alignment_rejects_unknown_channels_and_interpolation() {
     ] {
         assert!(parse(body).is_err(), "{body}");
     }
+}
+
+#[test]
+fn media_clip_aliases_and_precedence_are_applied_before_timing() {
+    let root = parse(
+        r#"<video src="one" clip-begin="smpte-25=0:00:00:12" clip-end="1s"/>
+        <audio src="two" clip-begin="bogus" clipBegin="npt=1.1s" clip-end="0s" clipEnd="2s"/>"#,
+    )
+    .unwrap();
+    let playlist::Kind::Seq(items) = root.kind else {
+        panic!()
+    };
+    for (item, (start, end)) in items
+        .iter()
+        .zip([(480_000_000, 1_000_000_000), (1_100_000_000, 2_000_000_000)])
+    {
+        let playlist::Kind::Media { clip, .. } = item.kind else {
+            panic!()
+        };
+        assert_eq!((clip.start_ns, clip.end_ns), (start, Some(end)));
+    }
+    assert!(parse(r#"<img src="i" clip-begin="0"/>"#).is_err());
+    assert!(parse(r#"<video src="v" clipBegin="smpte=0:00:01:00" clip-end="1s"/>"#).is_err());
+}
+
+#[test]
+fn expired_frame_clip_advances_sequence_at_source_boundary() {
+    let root=parse(r#"<video src="one" clipBegin="smpte-25=0:00:00:05" clipEnd="smpte-25=0:00:00:15"/><video src="two" dur="1s"/>"#).unwrap();
+    let decoder = Fake::default();
+    let mut active = Active::new(&root, 0, Tick::MAX);
+    assert_eq!(active.step(600, &decoder).unwrap(), Step::Wake(1400));
+    assert_eq!(
+        *decoder.starts.borrow(),
+        vec![("file:///demo/two".to_string(), 200)]
+    );
 }

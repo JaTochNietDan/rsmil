@@ -167,7 +167,7 @@ impl Display {
         layer
     }
 
-    pub fn attach(&self, playbin: &gst::Element, visual: Visual) -> Output {
+    pub fn attach(&self, playbin: &gst::Element, visual: Visual, image: bool) -> Output {
         let layer = self.add(visual, None);
         let target = Arc::downgrade(&layer);
         let ctx = self.ctx.clone();
@@ -189,7 +189,15 @@ impl Display {
             .enable_last_sample(false)
             .callbacks(
                 app::AppSinkCallbacks::builder()
-                    .new_preroll(move |s| still(s.pull_preroll().map_err(|_| gst::FlowError::Eos)?))
+                    .new_preroll(move |s| {
+                        // Video prerolls before the initial seek. Only still images
+                        // need to display a buffer while the pipeline is paused.
+                        if image {
+                            still(s.pull_preroll().map_err(|_| gst::FlowError::Eos)?)
+                        } else {
+                            Ok(gst::FlowSuccess::Ok)
+                        }
+                    })
                     .new_sample(move |s| publish(s.pull_sample().map_err(|_| gst::FlowError::Eos)?))
                     .build(),
             )

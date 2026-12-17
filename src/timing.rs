@@ -1,5 +1,7 @@
+mod clip;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+pub use clip::Clip;
 
 /// Milliseconds in the document timeline. Calendar times are converted once at startup.
 pub type Tick = i64;
@@ -36,6 +38,10 @@ fn decimal(s: &str, scale: Tick) -> Result<Tick> {
 }
 
 pub fn clock(s: &str) -> Result<Tick> {
+    clock_scaled(s, 1)
+}
+
+fn clock_scaled(s: &str, units: Tick) -> Result<Tick> {
     let s = s.trim();
     if s.contains(':') {
         let parts: Vec<_> = s.split(':').collect();
@@ -46,17 +52,17 @@ pub fn clock(s: &str) -> Result<Tick> {
         };
         let m = field(min, 59)?;
         field(sec.split('.').next().unwrap(), 59)?;
-        return decimal(hour, 3_600_000)?
-            .checked_add(Tick::from(m) * 60_000)
-            .and_then(|v| v.checked_add(decimal(sec, 1000).ok()?))
+        return decimal(hour, 3_600_000 * units)?
+            .checked_add(Tick::from(m) * 60_000 * units)
+            .and_then(|v| v.checked_add(decimal(sec, 1000 * units).ok()?))
             .context("invalid or oversized clock");
     }
     for (unit, scale) in [("min", 60_000), ("ms", 1), ("h", 3_600_000), ("s", 1000)] {
         if let Some(n) = s.strip_suffix(unit) {
-            return decimal(n, scale);
+            return decimal(n, scale * units);
         }
     }
-    decimal(s, 1000)
+    decimal(s, 1000 * units)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
