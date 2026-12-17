@@ -77,6 +77,7 @@ pub struct Running<'a> {
     selected: Option<usize>,
     iteration_start: Tick,
     selected_until: Tick,
+    delay: Tick,
     child: Option<Box<Active<'a>>>,
 }
 impl<'a> Running<'a> {
@@ -112,34 +113,47 @@ impl<'a> Running<'a> {
         decoder: &dyn Decoder,
         pending: &mut crate::player::Traversals,
     ) -> Result<Step> {
+        let delay = pending.document_now.saturating_sub(now);
+        let to_local = |at| deadline(at - schedule.epoch).saturating_sub(delay);
         let instant = schedule
             .epoch
-            .checked_add_signed(TimeDelta::milliseconds(now))
+            .checked_add_signed(TimeDelta::milliseconds(pending.document_now))
             .context("schedule instant overflow")?;
-        let mut boundary = limit;
+        let mut boundary = Tick::MAX;
         let mut selected = None;
         let mut origin = now;
         for (index, class) in schedule.classes.iter().enumerate() {
             if let Some(window) = &class.window {
                 let (start, end) = window.interval(instant)?;
                 if instant < start {
-                    boundary = boundary.min(deadline(start - schedule.epoch));
+                    boundary = boundary.min(to_local(start));
                     continue;
                 }
-                boundary = boundary.min(deadline(end - schedule.epoch));
+                boundary = boundary.min(to_local(end));
                 if class.sequence.dur.is_some() {
-                    origin = deadline(start - schedule.epoch);
+                    origin = to_local(start);
                 }
             }
             selected = Some(index);
             break;
         }
-        if selected != self.selected || now >= self.selected_until {
-            self.interrupt(self.selected_until.min(now), now, Some(0), pending);
+        let previous_end = self.selected_until.saturating_sub(delay);
+        if selected != self.selected || now >= previous_end {
+            self.interrupt(previous_end.min(now), now, Some(0), pending);
             self.child = None;
             self.selected = selected;
+        } else if self.delay != delay
+            && selected.is_some_and(|i| {
+                schedule.classes[i].window.is_some() && schedule.classes[i].sequence.dur.is_some()
+            })
+        {
+            // Realign the current fixed loop without replaying missed
+            // windows. An unscheduled fallback retains its paused decoder.
+            self.child = None;
         }
-        self.selected_until = boundary;
+        self.delay = delay;
+        self.selected_until = boundary.saturating_add(delay);
+        boundary = boundary.min(limit);
         if let Some(index) = selected {
             let child = self.child.get_or_insert_with(|| {
                 self.iteration_start = origin;

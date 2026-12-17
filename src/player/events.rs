@@ -31,6 +31,17 @@ struct Instances {
     ends: BTreeSet<Tick>,
     open_end: bool,
     references: Vec<Reference>,
+    calendar: Option<Box<Calendar>>,
+}
+
+// Only calendar deadlines move on the local timeline after a pause.
+// Keep relative instances independent, even when they initially coincide.
+#[derive(Default)]
+struct Calendar {
+    begins: BTreeSet<Tick>,
+    ends: BTreeSet<Tick>,
+    // A future start may already have a child for syncbase prediction.
+    reserved: Option<(Tick, bool, bool)>,
 }
 
 struct Reference {
@@ -38,15 +49,82 @@ struct Reference {
     source: usize,
     point: Point,
     offset: Tick,
-    published: Option<Tick>,
+    published: Option<Projection>,
+}
+
+struct Projection {
+    anchor: Tick,
+    at: Tick,
+    shared: bool,
 }
 
 impl Instances {
     fn insert(&mut self, end: bool, at: Tick) {
-        if end {
-            self.ends.insert(at);
+        let queue = if end {
+            &mut self.ends
+        } else {
+            &mut self.begins
+        };
+        if !queue.insert(at) {
+            for link in &mut self.references {
+                if link.end == end
+                    && let Some(p) = &mut link.published
+                    && p.at == at
+                {
+                    p.shared = true;
+                }
+            }
+        }
+    }
+
+    fn next_begin(&self) -> Option<Tick> {
+        self.begins
+            .first()
+            .into_iter()
+            .chain(self.calendar.as_ref().and_then(|c| c.begins.first()))
+            .copied()
+            .min()
+    }
+
+    fn pop_begin(&mut self, at: Tick, reserve: bool) {
+        let relative = self.begins.remove(&at);
+        if let Some(c) = &mut self.calendar {
+            let absolute = c.begins.remove(&at);
+            c.reserved = reserve.then_some((at, relative, absolute));
+        }
+    }
+
+    fn restore(&mut self, at: Tick) {
+        if let Some(c) = &mut self.calendar
+            && let Some((reserved, relative, absolute)) = c.reserved.take()
+            && reserved == at
+        {
+            if relative {
+                self.begins.insert(at);
+            }
+            if absolute {
+                c.begins.insert(at);
+            }
         } else {
             self.begins.insert(at);
+        }
+    }
+
+    fn clear_begins(&mut self) {
+        self.begins.clear();
+        if let Some(c) = &mut self.calendar {
+            c.begins.clear();
+        }
+    }
+
+    fn discard_ends_before(&mut self, start: Tick) {
+        while self.ends.first().is_some_and(|&t| t < start) {
+            self.ends.pop_first();
+        }
+        if let Some(c) = &mut self.calendar {
+            while c.ends.first().is_some_and(|&t| t < start) {
+                c.ends.pop_first();
+            }
         }
     }
 
@@ -55,23 +133,41 @@ impl Instances {
             let Some(source) = &children[link.source] else {
                 continue;
             };
-            if link.published == Some(source.anchor) {
+            if link
+                .published
+                .as_ref()
+                .is_some_and(|p| p.anchor == source.anchor)
+            {
                 continue;
             }
             if let Some(at) = source.boundary(matches!(link.point, Point::End), link.offset < 0) {
-                link.published = Some(source.anchor);
+                let at = at.saturating_add(link.offset);
                 let times = if link.end {
                     &mut self.ends
                 } else {
                     &mut self.begins
                 };
-                times.insert(at.saturating_add(link.offset));
+                link.published = Some(Projection {
+                    anchor: source.anchor,
+                    at,
+                    shared: !times.insert(at),
+                });
             }
         }
     }
 
     fn deadline(&self, start: Tick) -> Option<Tick> {
-        self.ends.range(start..).next().copied()
+        self.ends
+            .range(start..)
+            .next()
+            .into_iter()
+            .chain(
+                self.calendar
+                    .as_ref()
+                    .and_then(|c| c.ends.range(start..).next()),
+            )
+            .copied()
+            .min()
     }
 }
 
@@ -82,6 +178,7 @@ pub(super) struct Events {
     dirty: bool,
     next: Option<Tick>,
     limit: Tick,
+    delay: Tick,
 }
 
 impl Events {
@@ -131,6 +228,14 @@ impl Events {
                         instances.open_end |= end;
                     }
                     Time::Indefinite => instances.open_end |= end,
+                    Time::Document { at, .. } => {
+                        let calendar = instances.calendar.get_or_insert_with(Default::default);
+                        if end {
+                            calendar.ends.insert(at);
+                        } else {
+                            calendar.begins.insert(at);
+                        }
+                    }
                     _ => instances.insert(end, time.resolve(base)),
                 }
             }
@@ -143,6 +248,7 @@ impl Events {
             dirty: true,
             next: None,
             limit,
+            delay: 0,
         }
     }
 
@@ -174,21 +280,99 @@ impl Events {
         result
     }
 
+    pub fn realign_exclusive(&mut self, delay: Tick, waiting: impl Iterator<Item = (usize, Tick)>) {
+        if delay == self.delay {
+            return;
+        }
+        let shift = delay.saturating_sub(self.delay);
+        // A deadline that passed during an outer pause may now precede
+        // the interval it ends. Preserve it at the earliest valid instant
+        // so end() won't discard it as belonging to a previous interval.
+        for (index, start) in waiting {
+            let times = &mut self.times[index];
+            if let Some(c) = &times.calendar
+                && let Some(end) = c.ends.range(start..).next()
+                && end.saturating_sub(shift) < start
+            {
+                times.ends.insert(start);
+            }
+        }
+        self.realign(delay, None);
+    }
+
+    pub fn realign(&mut self, delay: Tick, mut children: Option<&mut [Option<Active>]>) -> bool {
+        if delay == self.delay {
+            return false;
+        }
+        let shift = delay.saturating_sub(self.delay);
+        self.delay = delay;
+        for (index, times) in self.times.iter_mut().enumerate() {
+            if times.calendar.is_none() && times.references.is_empty() {
+                continue;
+            }
+            let slot = children.as_deref_mut().map(|slots| &mut slots[index]);
+            if let Some(slot) = slot
+                && let Some(child) = slot
+            {
+                if matches!(child.state, State::New) && child.iteration == 0 {
+                    times.restore(child.anchor);
+                    *slot = None;
+                } else if !matches!(child.state, State::Done(_))
+                    && let Some(calendar) = &times.calendar
+                    && let Some(end) = calendar.ends.range(child.anchor..).next()
+                {
+                    child.set_end(end.saturating_sub(shift));
+                }
+            }
+            // Withdraw pending projections, then bind again in dependency
+            // order. Already consumed references must never fire twice.
+            // Invalidate shared projections first, while the common
+            // instance is still present. Only its owner may remove it.
+            for shared in [true, false] {
+                for link in &mut times.references {
+                    let Some(p) = &link.published else { continue };
+                    if p.shared != shared {
+                        continue;
+                    }
+                    let queue = if link.end {
+                        &mut times.ends
+                    } else {
+                        &mut times.begins
+                    };
+                    if queue.contains(&p.at) {
+                        if !shared {
+                            queue.remove(&p.at);
+                        }
+                        link.published = None;
+                    }
+                }
+            }
+            let Some(calendar) = &mut times.calendar else {
+                continue;
+            };
+            for list in [&mut calendar.begins, &mut calendar.ends] {
+                *list = list.iter().map(|t| t.saturating_sub(shift)).collect();
+            }
+        }
+        self.dirty = true;
+        true
+    }
+
     pub fn request(&self) -> Option<(Tick, usize)> {
         self.times
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| Some((*t.begins.first()?, i)))
+            .filter_map(|(i, t)| Some((t.next_begin()?, i)))
             .min()
     }
     pub fn due(&mut self, now: Tick) -> Vec<(Tick, usize)> {
         self.dirty = false;
         let mut result = Vec::new();
         for (i, times) in self.times.iter_mut().enumerate() {
-            while let Some(&at) = times.begins.first()
+            while let Some(at) = times.next_begin()
                 && at <= now
             {
-                times.begins.pop_first();
+                times.pop_begin(at, false);
                 result.push((at, i));
             }
         }
@@ -200,9 +384,7 @@ impl Events {
     }
     pub fn end(&mut self, index: usize, start: Tick) -> Option<Tick> {
         let times = &mut self.times[index];
-        while times.ends.first().is_some_and(|t| *t < start) {
-            times.ends.pop_first();
-        }
+        times.discard_ends_before(start);
         times.deadline(start)
     }
     pub fn reset(&mut self, index: usize) {
@@ -214,6 +396,10 @@ impl Events {
 
     pub fn interactive(&self) -> bool {
         !self.inputs.is_empty()
+            || self
+                .times
+                .iter()
+                .any(|t| t.calendar.as_ref().is_some_and(|c| !c.begins.is_empty()))
     }
 
     pub fn awaits(&self, links: &super::Traversals) -> bool {
@@ -331,29 +517,35 @@ impl Events {
                 // An event may precede a previously scheduled first start.
                 if matches!(child.state, State::New)
                     && child.anchor > now
-                    && times.begins.first().is_some_and(|t| *t < child.anchor)
+                    && times.next_begin().is_some_and(|t| t < child.anchor)
                 {
-                    times.begins.insert(child.anchor);
+                    times.restore(child.anchor);
                     *slot = None;
                 }
             }
-            while let Some(&at) = times.begins.first() {
+            while let Some(at) = times.next_begin() {
                 // A clock-only end list cannot create intervals after its
                 // last end. Do not keep the parent alive for invalid starts.
-                if at >= self.limit
-                    || (item.end.is_some() && !times.open_end && times.deadline(at).is_none())
-                {
-                    times.begins.clear();
+                // A future calendar cue can move inside the container
+                // after a pause. Keep it pending without arming a wake.
+                if at >= self.limit {
+                    break;
+                }
+                if item.end.is_some() && !times.open_end && times.deadline(at).is_none() {
+                    if times.calendar.is_some() {
+                        break;
+                    }
+                    times.clear_begins();
                     break;
                 }
                 if let Some(current) = slot.as_mut() {
                     if at <= current.anchor {
-                        times.begins.pop_first();
+                        times.pop_begin(at, false);
                         continue;
                     }
                     if item.restart == Restart::Never {
                         if current.anchor <= now {
-                            times.begins.clear();
+                            times.clear_begins();
                         }
                         break;
                     }
@@ -374,7 +566,7 @@ impl Events {
                             .boundary(true, false)
                             .unwrap_or(current.active_end.max(current.earliest_end));
                     if item.restart == Restart::WhenNotActive && active {
-                        times.begins.pop_first();
+                        times.pop_begin(at, false);
                         continue;
                     }
                     // An immediate restart still owes listeners the previous
@@ -395,11 +587,14 @@ impl Events {
                     }
                     if current.boundary(true, false) == Some(at) {
                         times.ends.remove(&at);
+                        if let Some(calendar) = &mut times.calendar {
+                            calendar.ends.remove(&at);
+                        }
                     }
                 }
-                times.begins.pop_first();
-                while times.ends.first().is_some_and(|t| *t < at) {
-                    times.ends.pop_first();
+                times.pop_begin(at, at > now);
+                if at <= now {
+                    times.discard_ends_before(at);
                 }
                 let end = times.deadline(at);
                 if end.is_none() && item.end.is_some() && !times.open_end {
@@ -416,9 +611,7 @@ impl Events {
             }
             // Past end events cannot terminate a future start. The current
             // interval already owns its resolved cutoff.
-            while times.ends.first().is_some_and(|&end| end < now) {
-                times.ends.pop_first();
-            }
+            times.discard_ends_before(now);
         }
         changed
     }

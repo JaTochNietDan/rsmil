@@ -692,9 +692,12 @@ fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
         !i.extra_times.is_empty()
             || matches!(
                 i.begin,
-                Time::Sync { .. } | Time::Indefinite | Time::Input(..)
+                Time::Sync { .. } | Time::Indefinite | Time::Input(..) | Time::Document { .. }
             )
-            || matches!(i.end, Some(Time::Sync { .. } | Time::Input(..)))
+            || matches!(
+                i.end,
+                Some(Time::Sync { .. } | Time::Input(..) | Time::Document { .. })
+            )
     }) {
         return Ok(Vec::new());
     }

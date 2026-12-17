@@ -350,6 +350,12 @@ impl<'a> Running<'a> {
         sync: EndSync,
     ) -> Result<Step> {
         let mut wake = self.limit;
+        let playing = self.current.iter().map(|p| (p.index, p.child.anchor));
+        let waiting = self.queue.iter().map(|entry| (entry.index, entry.since));
+        self.events.realign_exclusive(
+            pending.document_now.saturating_sub(now),
+            playing.chain(waiting),
+        );
         // An interval ending at the requested start no longer arbitrates
         // against that request, including after a late join.
         'requests: for (at, index) in self.events.due(now) {

@@ -2525,6 +2525,169 @@ fn manual_wallclock_link_uses_document_date_across_midnight() {
 }
 
 #[test]
+fn paused_parallel_wallclock_media_expire_seek_and_preserve_coincident_relative_start() {
+    let item = parse(
+        r#"<excl><priorityClass peers="pause">
+      <par begin="0" dur="8s">
+        <video src="expired" begin="wallclock(2025-03-02T13:00:01Z)" dur="1s"/>
+        <video src="current" begin="wallclock(2025-03-02T13:00:03Z)" dur="1500ms" clipBegin="2s"/>
+        <img src="later" begin="wallclock(2025-03-02T13:00:04Z);4s" dur="100ms"/>
+      </par>
+      <brush begin="500ms" dur="3s"/>
+    </priorityClass></excl>"#,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (at, next) in [
+        (0, 500),
+        (500, 3500),
+        (3500, 4000),
+        (4000, 4100),
+        (4100, 4500),
+        (4500, 7000),
+        (7000, 7100),
+        (7100, 11000),
+    ] {
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{at}");
+    }
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/current".into(), 2500),
+            ("file:///demo/later".into(), 0),
+            ("file:///demo/later".into(), 0)
+        ]
+    );
+}
+
+#[test]
+fn paused_sequential_and_parallel_ends_use_document_time() {
+    for tag in ["seq", "par"] {
+        let item = parse(&format!(
+            r#"<excl><priorityClass peers="pause">
+            <{tag} begin="0"><video src="movie" end="wallclock(2025-03-02T13:00:04Z)"/></{tag}>
+            <brush begin="500ms" dur="3s"/>
+        </priorityClass></excl>"#
+        ))
+        .unwrap();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        let d = Fake::default();
+        settle(&mut a, &d, 0);
+        settle(&mut a, &d, 500);
+        assert_eq!(settle(&mut a, &d, 3500), Step::Wake(4000), "{tag}");
+        assert_eq!(settle(&mut a, &d, 4000), Step::Done(4000), "{tag}");
+        assert_eq!(d.starts.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn paused_sibling_predictions_follow_the_calendar_after_resume() {
+    let item = parse(
+        r#"<excl><priorityClass peers="pause">
+        <par begin="0" dur="8s">
+            <video id="ad" src="ad" begin="wallclock(2025-03-02T13:00:05Z)" dur="1s"/>
+            <img src="before" begin="ad.begin-500ms;4500ms" dur="100ms"/>
+            <img src="after" begin="ad.end+200ms" dur="100ms"/>
+        </par><brush begin="500ms" dur="3s"/>
+    </priorityClass></excl>"#,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (at, next) in [
+        (0, 500),
+        (500, 3500),
+        (3500, 4500),
+        (4500, 4600),
+        (4600, 5000),
+        (5000, 6000),
+        (6000, 6200),
+        (6200, 6300),
+        (6300, 7500),
+        (7500, 7600),
+        (7600, 11000),
+    ] {
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{at}");
+    }
+    assert_eq!(d.starts.borrow().len(), 4);
+}
+
+#[test]
+fn nested_exclusive_drops_video_that_expired_during_alert() {
+    let item = parse(
+        r#"<excl><priorityClass peers="pause">
+        <excl begin="0" dur="6s">
+            <video begin="0" end="wallclock(2025-03-02T13:00:02Z)" src="inside"/>
+            <img begin="wallclock(2025-03-02T13:00:04Z)" src="next" dur="500ms"/>
+        </excl>
+        <brush begin="500ms" dur="3s"/>
+    </priorityClass></excl>"#,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    settle(&mut a, &d, 0);
+    assert_eq!(Rc::strong_count(&d.eof), 2);
+    settle(&mut a, &d, 500);
+    assert_eq!(settle(&mut a, &d, 3500), Step::Wake(4000));
+    assert_eq!(Rc::strong_count(&d.eof), 1);
+}
+
+#[test]
+fn suspended_container_retains_wallclock_cues_beyond_its_original_end() {
+    let item=parse(r#"<excl><priorityClass peers="pause">
+        <par begin="0" dur="2s"><img src="inside" begin="wallclock(2025-03-02T13:00:04Z)" dur="500ms"/></par>
+        <brush begin="500ms" dur="3s"/>
+    </priorityClass></excl>"#).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (at, next) in [
+        (0, 500),
+        (500, 3500),
+        (3500, 4000),
+        (4000, 4500),
+        (4500, 5000),
+    ] {
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{at}");
+    }
+    assert_eq!(*d.starts.borrow(), [("file:///demo/inside".into(), 0)]);
+}
+
+#[test]
+fn nested_daily_schedule_rejoins_current_window_after_alert() {
+    use chrono::{Local, TimeZone};
+    let epoch = Local
+        .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+        .single()
+        .unwrap()
+        .to_utc();
+    let xml = r#"<smil><body><excl><priorityClass peers="pause">
+        <excl begin="0" dur="10s">
+            <priorityClass><seq begin="wallclock(R/2026-01-01T12:00:02/P1D)" end="wallclock(R/2026-01-01T12:00:06/P1D)" repeatCount="indefinite">
+                <video src="menu" dur="4s"/>
+            </seq></priorityClass>
+            <priorityClass><seq repeatCount="indefinite"><video src="ad" dur="8s"/></seq></priorityClass>
+        </excl>
+        <brush begin="500ms" dur="3s"/>
+    </priorityClass></excl></body></smil>"#;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (at, next) in [(0, 500), (500, 3500), (3500, 6000), (6000, 13000)] {
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{at}");
+    }
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///ad".into(), 0),
+            ("file:///menu".into(), 1500),
+            ("file:///ad".into(), 0)
+        ]
+    );
+}
+
+#[test]
 fn paused_hotspots_skip_expired_offers_and_keep_future_wallclock_deadlines() {
     let item = parse(
         r##"<par dur="8s"><excl><priorityClass peers="pause">

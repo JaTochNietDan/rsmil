@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::{cmp::Reverse, collections::BinaryHeap};
 use url::Url;
 pub(crate) struct Traversals {
-    document_now: Tick,
+    pub(crate) document_now: Tick,
     link_offset: Tick,
     signals: std::collections::HashMap<Input, Tick>,
     model: Option<Box<crate::state::Model>>,
@@ -143,6 +143,7 @@ pub struct Active<'a> {
     anchor: Tick,
     period: Option<Tick>,
     active_end: Tick,
+    calendar_end: Tick,
     waiting_end: bool,
     forecast: Option<Tick>,
     earliest_end: Tick,
@@ -188,15 +189,32 @@ enum State<'a> {
 
 impl<'a> Active<'a> {
     pub fn new(item: &'a Item, base: Tick, parent_limit: Tick) -> Self {
+        Self::new_at(item, base, parent_limit, 0)
+    }
+
+    fn new_at(item: &'a Item, base: Tick, parent_limit: Tick, delay: Tick) -> Self {
         let start = item.begin.resolve(base);
-        let end = item
-            .times()
-            .filter(|(end, _)| *end)
-            .map(|(_, t)| t.resolve(base))
-            .filter(|t| *t >= start)
-            .min()
-            .unwrap_or(if item.end.is_some() { start } else { Tick::MAX });
-        Self::interval(item, start, end, parent_limit)
+        let mut calendar_end = Tick::MAX;
+        let mut end = None;
+        for (_, time) in item.times().filter(|(is_end, _)| *is_end) {
+            let at = match time {
+                crate::timing::Time::Document { at, .. } => {
+                    let local = at.saturating_sub(delay);
+                    if local >= start {
+                        calendar_end = calendar_end.min(at);
+                    }
+                    local
+                }
+                _ => time.resolve(base),
+            };
+            if at >= start {
+                end = Some(end.unwrap_or(Tick::MAX).min(at));
+            }
+        }
+        let end = end.unwrap_or(if item.end.is_some() { start } else { Tick::MAX });
+        let mut child = Self::interval(item, start, end, parent_limit);
+        child.calendar_end = calendar_end;
+        child
     }
 
     pub(crate) fn scheduled_end(item: &'a Item, base: Tick, limit: Tick) -> Option<Tick> {
@@ -244,6 +262,7 @@ impl<'a> Active<'a> {
             predicted: 0,
             rejected: false,
             active_end,
+            calendar_end: Tick::MAX,
             waiting_end: false,
             forecast: None,
             earliest_end,
@@ -958,6 +977,7 @@ impl<'a> Active<'a> {
                         let mut children: Vec<_> = items.iter().map(|_| None).collect();
                         let mut events =
                             Box::new(events::Events::new(items, self.start, child_limit));
+                        events.realign(pending.document_now.saturating_sub(now), None);
                         events.bind(&mut children, items, order, now, true, pending);
                         State::Par {
                             children,
@@ -1028,8 +1048,16 @@ impl<'a> Active<'a> {
                     if let Some(start) = *link_start {
                         pending.link_offset = now.saturating_sub(start);
                     }
-                    let active =
-                        child.get_or_insert_with(|| Box::new(Self::new(item, *cursor, self.limit)));
+                    let delay = pending.document_now.saturating_sub(now);
+                    let active = child.get_or_insert_with(|| {
+                        Box::new(Self::new_at(item, *cursor, self.limit, delay))
+                    });
+                    if !entering && active.calendar_end != Tick::MAX {
+                        let end = active.calendar_end.saturating_sub(delay);
+                        if end < active.active_end {
+                            active.set_end(end);
+                        }
+                    }
                     if entering
                         && item.fill == Fill::Freeze
                         && let Some(next) = next
@@ -1133,6 +1161,11 @@ impl<'a> Active<'a> {
                     self.item.end_sync
                 };
                 let mut cutoff: Option<Tick> = None;
+                if let Some(events) = events
+                    && events.realign(pending.document_now.saturating_sub(now), Some(children))
+                {
+                    events.bind(children, items, order, now, true, pending);
+                }
                 let mut boundaries_changed = false;
                 for (index, slot) in children.iter_mut().enumerate() {
                     let Some(child) = slot else {
