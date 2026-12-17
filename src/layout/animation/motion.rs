@@ -152,14 +152,10 @@ struct Route {
     track: Track<f32>,
     points: Vec<Point>,
     paced: bool,
-    relative: bool,
-    to_only: bool,
 }
 
 impl Route {
     fn parse(n: Node, size: Vec2) -> Result<Self> {
-        let mut relative = false;
-        let mut to_only = false;
         let points = if let Some(v) = n.attribute("path") {
             path(v)?
         } else if let Some(values) = n.attribute("values") {
@@ -176,17 +172,22 @@ impl Route {
             let start = n.attribute("from").map(|v| pair(v, size)).transpose()?;
             let from = start.unwrap_or_default();
             let to = if let Some(to) = n.attribute("to") {
-                to_only = start.is_none();
                 pair(to, size)?
             } else {
-                relative = start.is_none();
                 from + pair(
                     n.attribute("by")
                         .context("motion requires path, values, to or by")?,
                     size,
                 )?
             };
-            vec![Point::line(from), Point::line(to)]
+            if start.is_none()
+                && n.has_attribute("to")
+                && n.attribute("calcMode") == Some("discrete")
+            {
+                vec![Point::line(to)]
+            } else {
+                vec![Point::line(from), Point::line(to)]
+            }
         };
         let paced = n.attribute("calcMode").unwrap_or("paced") == "paced";
         let times = paced.then(|| {
@@ -216,8 +217,6 @@ impl Route {
             track,
             points,
             paced,
-            relative,
-            to_only,
         })
     }
 
@@ -227,16 +226,19 @@ impl Route {
             return (base, wake);
         }
         let i = phase as usize;
-        let from = if self.to_only && i == 0 {
+        let from = if self.track.to_only && i == 0 {
             base
         } else {
             self.points[i].pos
         };
-        let pos = self
+        let mut pos = self
             .points
             .get(i + 1)
             .map_or(from, |p| p.position(from, phase.fract(), self.paced));
-        (if self.relative { base + pos } else { pos }, wake)
+        if self.track.cumulative {
+            pos += self.points.last().unwrap().pos * self.track.iteration(time);
+        }
+        (if self.track.additive { base + pos } else { pos }, wake)
     }
 }
 
@@ -279,26 +281,13 @@ impl Motion {
 
     pub(in crate::layout) fn apply(&self, time: Tick, region: &mut Region) -> Option<Tick> {
         let mut bounds = region.bounds.unwrap();
-        let mut pos = bounds.min - self.frame.min;
-        let end = self.routes.partition_point(|r| r.track.begin <= time);
-        let mut wake = self.routes.get(end).map(|r| r.track.begin - time);
-        // A replacement hides older motion. A by-only or to-only route still
-        // needs the underlying position, including other active animations.
-        let started = &self.routes[..end];
-        let first = started
-            .iter()
-            .rposition(|r| {
-                let t = &r.track;
-                !r.relative
-                    && !r.to_only
-                    && (t.freeze || ((time - t.begin) as f64 / t.dur as f64) < t.count)
-            })
-            .unwrap_or(0);
-        for route in &started[first..] {
-            let (next, delay) = route.sample(time, pos);
-            pos = next;
-            wake = wake.into_iter().chain(delay).min();
-        }
+        let (pos, wake) = Track::compose(
+            &self.routes,
+            time,
+            bounds.min - self.frame.min,
+            |route| &route.track,
+            Route::sample,
+        );
         bounds = Rect::from_min_size(self.frame.min + pos, bounds.size());
         region.bounds = Some(bounds);
         region.clip = Some(self.clip.intersect(bounds));
@@ -371,5 +360,18 @@ mod tests {
         assert_eq!(r.sample(1250, base), (Vec2::ZERO, Some(250)));
         assert_eq!(r.sample(1500, base), (vec2(50., 40.), Some(500)));
         assert_eq!(r.sample(2000, base), (base, None));
+    }
+
+    #[test]
+    fn motion_accumulates_final_coordinates_and_adds_to_base_once() {
+        let r =
+            route("path='M20 0 h10' additive='sum' accumulate='sum' repeatCount='4' fill='freeze'");
+        for (ms, x) in [(0, 30.), (500, 35.), (1000, 60.), (2500, 95.), (4000, 130.)] {
+            assert_eq!(r.sample(ms, vec2(10., 5.)).0, vec2(x, 5.));
+        }
+        let r = route("by='(0,20)' additive='replace' accumulate='sum' repeatCount='indefinite'");
+        assert_eq!(r.sample(2500, vec2(20., 5.)).0, vec2(20., 55.));
+        let r = route("to='(30,20)' calcMode='discrete' additive='sum'");
+        assert_eq!(r.sample(0, vec2(5., 5.)).0, vec2(30., 20.));
     }
 }

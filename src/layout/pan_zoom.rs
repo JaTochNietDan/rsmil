@@ -25,6 +25,10 @@ impl Area {
     ]);
 
     pub(super) fn parse(value: &str) -> Result<Self> {
+        Self::coordinates(value, false)
+    }
+
+    fn coordinates(value: &str, delta: bool) -> Result<Self> {
         let mut parts = value.split(',').map(str::trim);
         let mut area = Self::FULL;
         for (i, field) in area.0.iter_mut().enumerate() {
@@ -38,7 +42,7 @@ impl Area {
                 .parse::<f32>()
                 .context("invalid panZoom length")?;
             ensure!(
-                n.is_finite() && n.abs() <= 1_000_000. && (i < 2 || n >= 0.),
+                n.is_finite() && n.abs() <= 1_000_000. && (delta || i < 2 || n >= 0.),
                 "invalid panZoom length {s}"
             );
             *field = if percent.is_some() {
@@ -74,7 +78,7 @@ impl PanZoom {
         let mut motion = n
             .children()
             .filter(|c| c.is_element() && c.attribute("attributeName") == Some("panZoom"))
-            .map(|c| Track::parse(c, Area::parse))
+            .map(|c| Track::parse_delta(c, Area::parse, |v| Area::coordinates(v, true)))
             .collect::<Result<Vec<_>>>()?;
         if motion.is_empty() && area.is_none() {
             return Ok(None);
@@ -233,5 +237,19 @@ mod tests {
         for times in ["0;1", "0;0.5;0.4", "0;NaN;1", "0;1;2"] {
             assert!(parse(&format!(r#"<img><animate attributeName="panZoom" dur="1s" values="0,0,1,1;0,0,2,2;0,0,3,3" keyTimes="{times}"/></img>"#)).is_err());
         }
+    }
+
+    #[test]
+    fn by_can_shrink_a_crop_with_mixed_relative_units() {
+        let crop=parse(r#"<img><animate attributeName="panZoom" by="10%,5,-20%,-10" dur="2s" accumulate="sum" repeatCount="2" fill="freeze"/></img>"#).unwrap();
+        let size = vec2(200., 100.);
+        let sample = |t| {
+            Track::stack(&crop.motion, t, crop.base.resolve(size), |v| {
+                v.resolve(size)
+            })
+            .0
+        };
+        assert_eq!(sample(1000), [10., 2.5, 180., 95.]);
+        assert_eq!(sample(4000), [40., 10., 120., 80.]);
     }
 }

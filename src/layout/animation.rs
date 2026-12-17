@@ -48,17 +48,21 @@ impl Spline {
 }
 
 pub(super) struct Track<T> {
-    begin: Tick,
+    pub(super) begin: Tick,
     dur: Tick,
     count: f64,
     freeze: bool,
     discrete: bool,
+    additive: bool,
+    cumulative: bool,
+    to_only: bool,
+    from_by: bool,
     splines: Vec<Spline>,
     frames: Vec<(f64, Option<T>)>,
 }
 
 enum Source<T> {
-    Attribute,
+    Attribute(Option<T>),
     Filter(T, T),
     Motion {
         frames: Vec<Option<T>>,
@@ -68,7 +72,20 @@ enum Source<T> {
 
 impl<T: Copy> Track<T> {
     pub fn parse(n: Node, parse: impl Fn(&str) -> Result<T>) -> Result<Self> {
-        Self::parse_inner(n, parse, Source::Attribute)
+        Self::parse_inner(n, parse, Source::Attribute(None))
+    }
+
+    pub(super) fn parse_delta(
+        n: Node,
+        parse: impl Fn(&str) -> Result<T>,
+        delta: impl Fn(&str) -> Result<T>,
+    ) -> Result<Self> {
+        let offset = if !n.has_attribute("values") && !n.has_attribute("to") {
+            n.attribute("by").map(|s| delta(s.trim())).transpose()?
+        } else {
+            None
+        };
+        Self::parse_inner(n, parse, Source::Attribute(offset))
     }
 
     fn parse_inner(n: Node, parse: impl Fn(&str) -> Result<T>, source: Source<T>) -> Result<Self> {
@@ -84,7 +101,7 @@ impl<T: Copy> Track<T> {
         );
         if set {
             ensure!(
-                !["values", "from", "keyTimes", "calcMode", "keySplines"]
+                !["values", "from", "by", "keyTimes", "calcMode", "keySplines"]
                     .iter()
                     .any(|key| n.has_attribute(*key)),
                 "set only supports to"
@@ -99,6 +116,8 @@ impl<T: Copy> Track<T> {
                     "to",
                     "by",
                     "path",
+                    "additive",
+                    "accumulate",
                     "begin",
                     "dur",
                     "repeatCount",
@@ -135,6 +154,9 @@ impl<T: Copy> Track<T> {
             } else {
                 &[
                     "attributeName",
+                    "by",
+                    "additive",
+                    "accumulate",
                     "values",
                     "from",
                     "to",
@@ -200,6 +222,25 @@ impl<T: Copy> Track<T> {
             "freeze" | "hold" => true,
             v => bail!("unsupported animation fill {v}"),
         };
+        let pair = !filter && !set && !n.has_attribute("path") && !n.has_attribute("values");
+        let by = pair && !n.has_attribute("to") && n.has_attribute("by");
+        let to_only = pair && !n.has_attribute("from") && n.has_attribute("to");
+        let numeric = !set && !filter && n.attribute("attributeName") != Some("soundAlign");
+        ensure!(!by || numeric, "by requires a numeric target");
+        let additive = numeric
+            && !to_only
+            && match n.attribute("additive").unwrap_or("replace") {
+                "sum" => true,
+                "replace" => by && !n.has_attribute("from"),
+                _ => bail!("invalid additive mode"),
+            };
+        let cumulative = numeric
+            && !to_only
+            && match n.attribute("accumulate").unwrap_or("none") {
+                "sum" => true,
+                "none" => false,
+                _ => bail!("invalid accumulate mode"),
+            };
         let mut paced_times = None;
         let values = if let Source::Motion { frames, times } = source {
             paced_times = times;
@@ -214,12 +255,17 @@ impl<T: Copy> Track<T> {
         } else if let Source::Filter(from, to) = source {
             vec![Some(from), Some(to)]
         } else {
-            let to = parse(
-                n.attribute("to")
-                    .context("animation requires values or to")?
-                    .trim(),
-            )?;
-            if set {
+            let to = if let Source::Attribute(Some(value)) = source {
+                value
+            } else {
+                parse(
+                    n.attribute("to")
+                        .or_else(|| n.attribute("by"))
+                        .context("animation requires values, to or by")?
+                        .trim(),
+                )?
+            };
+            if set || (to_only && discrete) {
                 vec![Some(to)]
             } else {
                 vec![
@@ -281,6 +327,10 @@ impl<T: Copy> Track<T> {
             count,
             freeze,
             discrete,
+            additive,
+            cumulative,
+            to_only: to_only && !discrete,
+            from_by: by && !motion,
             frames: times.into_iter().zip(values).collect(),
         })
     }
@@ -289,32 +339,121 @@ impl<T: Copy> Track<T> {
         tracks.sort_by_key(|t| t.begin);
     }
 
-    // Evaluate the SMIL sandwich from the most recent replacement upward.
-    // A fully masked animation must not keep a static overlay repainting.
-    pub fn stack<const N: usize>(
-        tracks: &[Self],
+    fn iteration(&self, time: Tick) -> f32 {
+        if !self.cumulative {
+            return 0.;
+        }
+        let completed = (time - self.begin) / self.dur;
+        // The frozen endpoint of an integer repeat belongs to its final iteration.
+        (completed as f64).min(self.count.ceil() - 1.) as f32
+    }
+
+    // First find the last replacement. Frozen to-animations capture their
+    // underlying stack at the freeze instant, including on a late join.
+    pub(super) fn compose<R, V>(
+        tracks: &[R],
         time: Tick,
-        mut base: [f32; N],
-        resolve: impl Fn(T) -> [f32; N],
-    ) -> ([f32; N], Option<Tick>) {
-        let end = tracks.partition_point(|t| t.begin <= time);
-        let mut wake = tracks.get(end).map(|t| t.begin - time);
-        let started = &tracks[..end];
-        let first = started
-            .iter()
-            .rposition(|t| {
-                t.frames[0].1.is_some()
-                    && (t.freeze || ((time - t.begin) as f64 / t.dur as f64) < t.count)
-            })
-            .unwrap_or(0);
-        for track in &started[first..] {
-            let (value, next) = track.sample(time, base, &resolve);
+        mut base: V,
+        track: impl Fn(&R) -> &Self,
+        sample: impl Fn(&R, Tick, V) -> (V, Option<Tick>),
+    ) -> (V, Option<Tick>) {
+        let end = tracks.partition_point(|r| track(r).begin <= time);
+        let mut wake = tracks.get(end).map(|r| track(r).begin - time);
+        let mut at = time;
+        let mut snapshots = Vec::new();
+        let mut first = 0;
+        for i in (0..end).rev() {
+            let t = track(&tracks[i]);
+            let done = (at - t.begin) as f64 / t.dur as f64 >= t.count;
+            if done && !t.freeze {
+                continue;
+            }
+            if t.to_only && done && t.count.fract() != 0. {
+                snapshots.push((i, at));
+                at = t
+                    .begin
+                    .saturating_add((t.dur as f64 * t.count).round() as Tick);
+            } else if !t.additive && (!t.to_only || done) {
+                first = i;
+                break;
+            }
+        }
+        for (i, r) in tracks[first..end].iter().enumerate() {
+            if snapshots
+                .last()
+                .is_some_and(|&(index, _)| index == first + i)
+            {
+                at = snapshots.pop().unwrap().1;
+            }
+            let t = track(r);
+            if !t.freeze && (at - t.begin) as f64 / t.dur as f64 >= t.count {
+                continue;
+            }
+            let (value, next) = sample(r, at, base);
             base = value;
-            if let Some(ms) = next {
-                wake = Some(wake.map_or(ms, |old| old.min(ms)));
+            if snapshots.is_empty() {
+                wake = wake.into_iter().chain(next).min();
             }
         }
         (base, wake)
+    }
+
+    pub fn stack<const N: usize>(
+        tracks: &[Self],
+        time: Tick,
+        base: [f32; N],
+        resolve: impl Fn(T) -> [f32; N],
+    ) -> ([f32; N], Option<Tick>) {
+        Self::compose(
+            tracks,
+            time,
+            base,
+            |t| t,
+            |t, at, underlying| t.evaluate(at, underlying, &resolve),
+        )
+    }
+
+    pub(super) fn evaluate<const N: usize>(
+        &self,
+        at: Tick,
+        underlying: [f32; N],
+        resolve: impl Fn(T) -> [f32; N],
+    ) -> ([f32; N], Option<Tick>) {
+        let (mut value, wake) = self.sample(at, underlying, &resolve);
+        if self.cumulative {
+            let endpoint = self.frame(self.frames.len() - 1, underlying, &resolve);
+            let repeats = self.iteration(at);
+            for (v, last) in value.iter_mut().zip(endpoint) {
+                *v += last * repeats;
+            }
+        }
+        if self.additive {
+            for (v, lower) in value.iter_mut().zip(underlying) {
+                *v += lower;
+            }
+        }
+        (value, wake)
+    }
+
+    fn frame<const N: usize>(
+        &self,
+        i: usize,
+        base: [f32; N],
+        resolve: impl Fn(T) -> [f32; N],
+    ) -> [f32; N] {
+        let mut value = self.frames[i]
+            .1
+            .map_or(if self.from_by { [0.; N] } else { base }, &resolve);
+        // Keep relative lengths unresolved until source dimensions are known.
+        if self.from_by
+            && i == 1
+            && let Some(from) = self.frames[0].1
+        {
+            for (v, start) in value.iter_mut().zip(resolve(from)) {
+                *v += start;
+            }
+        }
+        value
     }
 
     fn sample<const N: usize>(
@@ -323,7 +462,7 @@ impl<T: Copy> Track<T> {
         base: [f32; N],
         resolve: impl Fn(T) -> [f32; N],
     ) -> ([f32; N], Option<Tick>) {
-        let value = |v: Option<T>| v.map_or(base, &resolve);
+        let value = |i| self.frame(i, base, &resolve);
         if time < self.begin {
             return (base, Some(self.begin - time));
         }
@@ -334,7 +473,9 @@ impl<T: Copy> Track<T> {
             return (base, None);
         }
         if self.frames.len() == 1 {
-            let wake = if done
+            let wake = if self.cumulative && !done && cycles.floor() + 1. < self.count {
+                Some(self.dur - elapsed % self.dur)
+            } else if done
                 || self.freeze
                 || self.count.is_infinite()
                 || (self.dur == Tick::MAX && self.count >= 1.)
@@ -343,7 +484,7 @@ impl<T: Copy> Track<T> {
             } else {
                 Some(((self.count - cycles) * self.dur as f64).ceil().max(1.) as Tick)
             };
-            return (value(self.frames[0].1), wake);
+            return (value(0), wake);
         }
         let phase = if done {
             if self.count.fract() == 0. {
@@ -355,8 +496,8 @@ impl<T: Copy> Track<T> {
             (elapsed % self.dur) as f64 / self.dur as f64
         };
         let next = self.frames.partition_point(|(t, _)| *t <= phase);
-        let (start, a) = self.frames[next - 1];
-        let mut result = value(a);
+        let start = self.frames[next - 1].0;
+        let mut result = value(next - 1);
         let mut wake = None;
         if !done {
             let until = self.frames.get(next).map_or(1., |p| p.0) - phase;
@@ -367,14 +508,14 @@ impl<T: Copy> Track<T> {
             );
         }
         if !self.discrete
-            && let Some((end, b)) = self.frames.get(next)
+            && let Some((end, _)) = self.frames.get(next)
         {
             let progress = ((phase - start) / (end - start)) as f32;
             let progress = self
                 .splines
                 .get(next - 1)
                 .map_or(progress, |curve| curve.ease(progress));
-            let target = value(*b);
+            let target = value(next);
             let changing = result != target;
             for (x, y) in result.iter_mut().zip(target) {
                 *x += (y - *x) * progress;
@@ -473,9 +614,14 @@ impl Styles {
                 {
                     continue;
                 }
-                "mediaOpacity" if media != Some(MediaType::Audio) => styles
-                    .opacity
-                    .push(Track::parse(child, super::parse_opacity)?),
+                "mediaOpacity" if media != Some(MediaType::Audio) => styles.opacity.push(
+                    Track::parse_delta(child, super::parse_opacity, |v| {
+                        match v.strip_prefix('-') {
+                            Some(x) => Ok(-super::parse_opacity(x)?),
+                            None => super::parse_opacity(v),
+                        }
+                    })?,
+                ),
                 "color" if n.has_tag_name("brush") => {
                     styles.color.push(Track::parse(child, color)?)
                 }
@@ -525,7 +671,7 @@ impl Styles {
     pub fn sample(&self, time: Tick, opacity: &mut Option<f32>) -> (Option<Color32>, Option<Tick>) {
         let ([level], mut wake) =
             Track::stack(&self.opacity, time, [opacity.unwrap_or(1.)], |v| [v]);
-        *opacity = Some(level);
+        *opacity = Some(level.clamp(0., 1.));
         let brush = if self.color.is_empty() {
             None
         } else {
@@ -670,5 +816,84 @@ mod tests {
         assert_eq!(clips.len(), 2);
         assert_eq!(clips[0].width(), 75.);
         assert_eq!(clips[1].right(), 175.);
+    }
+
+    #[test]
+    fn sum_combines_live_tracks_and_clamps_after_composition() {
+        let s = styles(
+            r#"<brush color="red">
+            <animate attributeName="mediaOpacity" from="0.5" to="1" dur="2s"/>
+            <animate attributeName="mediaOpacity" values="0.5" additive="sum" dur="2s"/>
+            <animate attributeName="mediaOpacity" by="-75%" dur="2s" additive="replace"/>
+            <animateColor attributeName="color" from="black" by="lime" dur="2s" additive="sum"/>
+        </brush>"#,
+        );
+        let mut opacity = Some(0.2);
+        let (c, w) = s.sample(1000, &mut opacity);
+        assert_eq!(opacity, Some(0.875));
+        assert_eq!(c, Some(Color32::from_rgb(255, 128, 0)));
+        assert_eq!(w, Some(0));
+        let mut opacity = Some(0.2);
+        s.sample(2000, &mut opacity);
+        assert_eq!(opacity, Some(0.2));
+    }
+
+    #[test]
+    fn frozen_to_snapshots_underlying_timeline_even_on_late_join() {
+        let s = styles(
+            r#"<img>
+            <animate attributeName="mediaOpacity" from="0" to="1" dur="4s"/>
+            <animate attributeName="mediaOpacity" to="1" dur="2s" repeatCount="0.5" fill="freeze" additive="sum" accumulate="sum"/>
+            <animate attributeName="mediaOpacity" by="0.25" begin="2s" dur="1s"/>
+        </img>"#,
+        );
+        for (t, v, w) in [
+            (3500, 0.625, None),
+            (1000, 0.625, Some(1000)),
+            (2500, 0.75, Some(0)),
+        ] {
+            let mut opacity = None;
+            let (_, wake) = s.sample(t, &mut opacity);
+            assert_eq!((opacity, wake), (Some(v), w));
+        }
+    }
+
+    #[test]
+    fn cumulative_relative_envelope_and_discrete_to() {
+        let s = styles(
+            r#"<img>
+            <animate attributeName="mediaOpacity" from="0.125" by="0.125" dur="1s" repeatCount="2.5" fill="freeze" accumulate="sum"/>
+            <animate attributeName="mediaOpacity" to="0.25" calcMode="discrete" begin="3s" dur="1s"/>
+        </img>"#,
+        );
+        for (t, v) in [
+            (0, 0.125),
+            (1000, 0.375),
+            (1500, 0.4375),
+            (2500, 0.6875),
+            (3000, 0.25),
+            (4000, 0.6875),
+        ] {
+            let mut opacity = None;
+            s.sample(t, &mut opacity);
+            assert_eq!(opacity, Some(v));
+        }
+    }
+
+    #[test]
+    fn constant_cumulative_values_wake_only_on_iteration_boundaries() {
+        let s = styles(
+            r#"<img><animate attributeName="mediaOpacity" values="0.25" accumulate="sum" dur="1s" repeatCount="3" fill="freeze"/></img>"#,
+        );
+        for (t, v, w) in [
+            (500, 0.25, Some(500)),
+            (1000, 0.5, Some(1000)),
+            (2000, 0.75, None),
+            (3000, 0.75, None),
+        ] {
+            let mut opacity = None;
+            let (_, wake) = s.sample(t, &mut opacity);
+            assert_eq!((opacity, wake), (Some(v), w));
+        }
     }
 }

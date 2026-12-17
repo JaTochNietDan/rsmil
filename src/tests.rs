@@ -1877,3 +1877,34 @@ fn motion_budget_is_shared_across_media() {
     let excessive = parse(&route.repeat(9)).err().unwrap();
     assert!(format!("{excessive:#}").contains("motion point budget"));
 }
+
+#[test]
+fn sound_offsets_keep_their_units_across_overlapping_envelopes() {
+    let root=parse(r#"<audio src="a">
+        <animate attributeName="soundLevel" from="-20dB" to="0dB" dur="2s"/>
+        <animate attributeName="soundLevel" by="25%" begin="2s" dur="1s" repeatCount="2" accumulate="sum" fill="freeze"/>
+        <animate attributeName="soundLevel" by="-20dB" begin="4s" dur="1s" fill="freeze"/>
+    </audio>"#).unwrap();
+    let playlist::Kind::Seq(items) = root.kind else {
+        panic!()
+    };
+    let playlist::Kind::Media {
+        sound: Some(level), ..
+    } = &items[0].kind
+    else {
+        panic!()
+    };
+    for (t, expected) in [
+        (1000, 0.31622777),
+        (2500, 1.125),
+        (3500, 1.375),
+        (4000, 1.5),
+        (5000, 0.15),
+    ] {
+        assert!(
+            (level.gain(t) - expected).abs() < 0.00001,
+            "{t} {}",
+            level.gain(t)
+        );
+    }
+}

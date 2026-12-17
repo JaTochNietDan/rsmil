@@ -86,13 +86,17 @@ impl Channel {
     }
 }
 
+struct Envelope {
+    track: Track<Level>,
+    decibels: bool,
+}
+
 pub struct Sound {
     channel: Channel,
     routing: Vec<Track<Channel>>,
     inherited: f64,
     base: Level,
-    tracks: Vec<Track<Level>>,
-    decibels: bool,
+    tracks: Vec<Envelope>,
     pub clip: Tick,
 }
 
@@ -118,7 +122,6 @@ impl Sound {
             .map(Level::parse)
             .transpose()?
             .unwrap_or(Level::Db(0.));
-        let decibels = std::cell::Cell::new(true);
         let mut tracks = Vec::new();
         for c in n
             .children()
@@ -128,13 +131,22 @@ impl Sound {
                 matches!(c.tag_name().name(), "animate" | "set"),
                 "invalid soundLevel animation"
             );
-            tracks.push(Track::parse(c, |v| {
+            let decibels = std::cell::Cell::new(true);
+            let track = Track::parse(c, |v| {
                 let level = Level::parse(v)?;
                 if matches!(level, Level::Percent(_)) {
                     decibels.set(false);
                 }
                 Ok(level)
-            })?);
+            })?;
+            // A relative change is expressed in the unit of the offset.
+            let unit = c
+                .attribute("by")
+                .filter(|_| !c.has_attribute("values") && !c.has_attribute("to"));
+            tracks.push(Envelope {
+                track,
+                decibels: unit.map_or(decibels.get(), |s| s.trim().ends_with("dB")),
+            });
         }
         if channel == Channel::Both
             && routing.is_empty()
@@ -143,14 +155,13 @@ impl Sound {
         {
             return Ok(None);
         }
-        Track::sort(&mut tracks);
+        tracks.sort_by_key(|e| e.track.begin);
         Ok(Some(Arc::new(Self {
             channel,
             routing,
             inherited,
             base,
             tracks,
-            decibels: decibels.get(),
             clip,
         })))
     }
@@ -178,28 +189,36 @@ impl Sound {
     }
 
     pub fn gain(&self, time: Tick) -> f64 {
-        let db = if self.tracks.is_empty() {
-            self.base.db()
-        } else {
-            // Interpolate dB envelopes in dB and percentage envelopes in amplitude.
-            // Use a finite floor for silence during logarithmic interpolation.
-            let resolve = |level: Level| {
-                [if self.decibels {
-                    level.db().clamp(-200., 200.) as f32
+        // Keep the stack in dB between envelopes. Each track interpolates
+        // in its own units, independent of earlier or future tracks.
+        let (db, _) = Track::compose(
+            &self.tracks,
+            time,
+            self.base.db(),
+            |e| &e.track,
+            |e, at, base| {
+                let unit = |db: f64| {
+                    if e.decibels {
+                        db.clamp(-200., 200.) as f32
+                    } else {
+                        10_f64.powf(db.min(200.) / 20.) as f32
+                    }
+                };
+                let ([value], wake) = e
+                    .track
+                    .evaluate(at, [unit(base)], |level| [unit(level.db())]);
+                let db = if e.decibels {
+                    if value <= -200. {
+                        f64::NEG_INFINITY
+                    } else {
+                        f64::from(value)
+                    }
                 } else {
-                    10_f64.powf(level.db().min(200.) / 20.) as f32
-                }]
-            };
-            let ([value], _) = Track::stack(&self.tracks, time, resolve(self.base), resolve);
-            if self.decibels {
-                if value <= -200. {
-                    return 0.;
-                }
-                f64::from(value)
-            } else {
-                20. * f64::from(value).log10()
-            }
-        };
+                    20. * f64::from(value).log10()
+                };
+                (db, wake)
+            },
+        );
         // The standard GStreamer volume property accepts linear factors 0..10.
         10_f64.powf(((self.inherited + db) / 20.).min(1.))
     }
