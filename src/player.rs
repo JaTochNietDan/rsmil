@@ -3,6 +3,9 @@ use crate::timing::Tick;
 use anyhow::{Context, Result};
 use url::Url;
 pub trait Decoder {
+    fn continuous(&self) -> bool {
+        false
+    }
     fn lookahead(&self, _url: &Url) {}
     fn prefetch(&self, url: &Url) -> Result<Box<dyn Playback>>;
     fn text(
@@ -54,6 +57,7 @@ pub struct Active<'a> {
 
 enum State<'a> {
     New,
+    Retry(Tick),
     Holding,
     Frozen {
         _player: Box<dyn Playback>,
@@ -125,8 +129,22 @@ impl<'a> Active<'a> {
         let step = match self.advance(now, decoder) {
             Err(err) if matches!(self.item.kind, Kind::Media { .. } | Kind::Prefetch(_)) => {
                 decoder.failed(err);
-                self.state = State::Holding;
-                Ok(self.complete(now))
+                // Preserve scheduled boundaries. An indefinite failed source has
+                // no next boundary, so reopen it in signage mode instead of
+                // leaving a permanent blank screen.
+                if self.item.dur == Some(Tick::MAX) && decoder.continuous() {
+                    let retry = now.saturating_add(5000).min(self.limit);
+                    self.state = State::Retry(retry);
+                    Ok(Step::Wake(retry))
+                } else if self.limit != Tick::MAX
+                    && (self.item.dur.is_some() || self.item.end.is_some())
+                {
+                    self.state = State::Holding;
+                    Ok(Step::Wake(self.limit))
+                } else {
+                    self.state = State::Holding;
+                    Ok(self.finish(now))
+                }
             }
             result => result,
         }?;
@@ -188,6 +206,15 @@ impl<'a> Active<'a> {
         if now < self.start {
             return Ok(Step::Wake(self.start.min(self.limit)));
         }
+        let retrying = if let State::Retry(at) = self.state {
+            if now < at {
+                return Ok(Step::Wake(at));
+            }
+            self.state = State::New;
+            true
+        } else {
+            false
+        };
         if matches!(self.state, State::New) {
             self.state = match &self.item.kind {
                 Kind::Text {
@@ -226,7 +253,11 @@ impl<'a> Active<'a> {
                         }
                         return Ok(self.complete(self.start));
                     }
-                    let late = now.saturating_sub(self.start);
+                    let late = if retrying {
+                        0
+                    } else {
+                        now.saturating_sub(self.start)
+                    };
                     // Avoid turning normal wake-up jitter into a range request on streaming sources.
                     let seek = if *clip == 0 && late < 40 {
                         0
@@ -380,7 +411,7 @@ impl<'a> Active<'a> {
                 last
             }
             State::Holding | State::Frozen { .. } => return Ok(Step::Wake(self.limit)),
-            State::Done(_) | State::New => unreachable!(),
+            State::Done(_) | State::New | State::Retry(_) => unreachable!(),
         };
         Ok(self.complete(natural_end))
     }

@@ -259,7 +259,7 @@ struct Presentation {
     plan: Vec<Paint>,
     blank_since: Option<Instant>,
     fullscreen: bool,
-    finished: std::sync::mpsc::Receiver<Result<()>>,
+    finished: std::sync::mpsc::Receiver<()>,
 }
 
 impl Presentation {
@@ -437,10 +437,7 @@ impl eframe::App for Presentation {
         if self.fullscreen {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
-        if let Ok(result) = self.finished.try_recv() {
-            if let Err(err) = result {
-                eprintln!("{err:#}");
-            }
+        if self.finished.try_recv().is_ok() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         egui::CentralPanel::default()
@@ -466,6 +463,7 @@ pub fn run(
         viewport,
         ..Default::default()
     };
+    let (report, result) = std::sync::mpsc::channel();
     eframe::run_native(
         "RSMIL Presentation",
         options,
@@ -483,7 +481,8 @@ pub fn run(
             let ctx = display.ctx.clone();
             let (send, finished) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = send.send(play(output));
+                let _ = report.send(play(output));
+                let _ = send.send(());
                 ctx.request_repaint();
             });
             Ok(Box::new(Presentation {
@@ -499,5 +498,7 @@ pub fn run(
             }))
         }),
     )
-    .map_err(|err| anyhow::anyhow!("opening presentation: {err}"))
+    .map_err(|err| anyhow::anyhow!("opening presentation: {err}"))?;
+    // A user closing the window can precede worker completion.
+    result.try_recv().unwrap_or(Ok(()))
 }

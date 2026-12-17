@@ -23,7 +23,13 @@ For unattended playback, pass a file or URL directly to the player.
 mise exec -- cargo run --release --locked -- --fullscreen path/to/playlist.smil
 ```
 
-The player honors the document's timing and repeats. When a finite presentation finishes, the graphical player starts it again as a signage policy. Use `--once` for a single windowed run. Headless playback ends after a finite document unless playlist polling is active. When an initial playlist load fails, continuous mode keeps the screen open and retries every five seconds.
+The player honors the document's timing and repeats. When a finite presentation finishes, the graphical player starts it again as a signage policy. Use `--once` for a single windowed run. Headless playback ends after a finite document unless playlist polling is active.
+### Recovery during unattended playback
+
+- The presentation stays open while the player retries startup and schedule errors every five seconds. If an update fails validation, the last valid playlist keeps running.
+- A decoder waiting for its first ready signal has 30 seconds. Buffering after startup times out after 30 seconds without an increase in the reported percentage. These limits apply to the decoder. Separate network timeouts apply while downloading to the cache.
+- A failed clip with a finite duration keeps its scheduled slot. A failed source with `dur="indefinite"` retries every five seconds in continuous mode. An item with only a natural duration gives way to the next item.
+- The launcher reports media and refresh failures without displaying diagnostics on the presentation. For automated checks, `--once` and headless runs report failures through a nonzero exit status.
 
 ## SMIL 3.0 compatibility
 

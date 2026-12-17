@@ -6,6 +6,9 @@ use timing::{Tick, Time};
 
 #[derive(Default)]
 struct Fake {
+    simulate_failure: Cell<bool>,
+    failures: Cell<usize>,
+    signage: bool,
     starts: RefCell<Vec<(String, Tick)>>,
     eof: Rc<Cell<bool>>,
 }
@@ -19,6 +22,9 @@ impl Playback for Handle {
     }
 }
 impl Decoder for Fake {
+    fn continuous(&self) -> bool {
+        self.signage
+    }
     fn prefetch(&self, _: &Url) -> Result<Box<dyn Playback>> {
         Ok(Box::new(Handle(self.eof.clone())))
     }
@@ -31,7 +37,10 @@ impl Decoder for Fake {
         Box::new(Handle(self.eof.clone()))
     }
     fn failed(&self, err: anyhow::Error) {
-        panic!("{err:#}");
+        if !self.signage {
+            panic!("{err:#}");
+        }
+        self.failures.set(self.failures.get() + 1);
     }
     fn start(
         &self,
@@ -42,6 +51,9 @@ impl Decoder for Fake {
         _: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
         self.starts.borrow_mut().push((src.to_string(), seek));
+        if self.simulate_failure.replace(false) {
+            bail!("test decoder unavailable");
+        }
         Ok(Box::new(Handle(self.eof.clone())))
     }
 }
@@ -530,4 +542,84 @@ fn text_markers_determine_implicit_duration_and_parent_holds_last_fragment() {
     assert_eq!(active.step(1000, &decoder).unwrap(), Step::Wake(2000));
     assert_eq!(Rc::strong_count(&decoder.eof), 3);
     assert_eq!(active.step(2000, &decoder).unwrap(), Step::Done(2000));
+}
+
+#[test]
+fn failed_indefinite_media_reopens_without_restarting_siblings_or_seeking_past_live_content() {
+    let item=parse(r#"<par dur="12s"><video src="live" clipBegin="1s" dur="indefinite"/><img src="logo" dur="12s"/></par>"#).unwrap();
+    let d = Fake {
+        signage: true,
+        simulate_failure: Cell::new(true),
+        ..Default::default()
+    };
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(5000));
+    assert_eq!(a.step(4999, &d).unwrap(), Step::Wake(5000));
+    assert_eq!(d.starts.borrow().len(), 2);
+    assert_eq!(a.step(5000, &d).unwrap(), Step::Wake(12000));
+    assert_eq!(
+        d.starts.borrow()[2],
+        ("file:///demo/live".to_string(), 1000)
+    );
+    assert_eq!(d.failures.get(), 1);
+    assert_eq!(a.step(12000, &d).unwrap(), Step::Done(12000));
+}
+
+#[test]
+fn failed_timed_media_preserves_slot_and_natural_failure_skips_repeats() {
+    for (attrs, boundary) in [(r#"dur="2s""#, 2000), (r#"repeatCount="indefinite""#, 0)] {
+        let item = parse(&format!(
+            r#"<video src="bad" {attrs}/><img src="ok" dur="1s"/>"#
+        ))
+        .unwrap();
+        let d = Fake {
+            signage: true,
+            simulate_failure: Cell::new(true),
+            ..Default::default()
+        };
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        if boundary > 0 {
+            assert_eq!(a.step(0, &d).unwrap(), Step::Wake(boundary));
+        }
+        assert_eq!(a.step(boundary, &d).unwrap(), Step::Wake(boundary + 1000));
+        assert_eq!(d.starts.borrow()[1], ("file:///demo/ok".into(), 0));
+    }
+}
+
+#[test]
+fn supervision_recovers_from_worker_errors_and_propagates_once_errors() {
+    let (_tx, rx) = mpsc::sync_channel(1);
+    let stop = AtomicBool::new(false);
+    let mut calls = 0;
+    supervise(true, &stop, &rx, Duration::ZERO, |retry| {
+        calls += 1;
+        assert_eq!(retry, calls != 1);
+        match calls {
+            1 => bail!("startup failure"),
+            2 => panic!("test worker fault"),
+            _ => Ok(()),
+        }
+    })
+    .unwrap();
+    assert_eq!(calls, 3);
+    let error = supervise(false, &stop, &rx, Duration::ZERO, |_| {
+        bail!("invalid playlist")
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "invalid playlist");
+}
+
+#[test]
+fn stop_during_failed_startup_prevents_retry() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let stop = AtomicBool::new(false);
+    let mut calls = 0;
+    supervise(true, &stop, &rx, Duration::from_secs(5), |_| {
+        calls += 1;
+        stop.store(true, Ordering::Relaxed);
+        tx.try_send(()).unwrap();
+        bail!("unavailable")
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
 }

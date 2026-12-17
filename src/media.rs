@@ -6,7 +6,12 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use gst::prelude::*;
 use gstreamer as gst;
-use std::{cell::Cell, rc::Rc, sync::mpsc, time::Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 use url::Url;
 
 #[derive(Clone)]
@@ -15,6 +20,8 @@ pub struct Engine {
     display: Option<crate::display::Display>,
     wake: mpsc::SyncSender<()>,
     pub failures: Rc<Cell<usize>>,
+    pub deadline: Rc<Cell<Option<Instant>>>,
+    continuous: bool,
 }
 
 impl Engine {
@@ -22,6 +29,7 @@ impl Engine {
         display: Option<crate::display::Display>,
         wake: mpsc::SyncSender<()>,
         cache: Option<crate::cache::Cache>,
+        continuous: bool,
     ) -> Result<Self> {
         gst::init().context("initializing GStreamer")?;
         Ok(Self {
@@ -29,6 +37,8 @@ impl Engine {
             display,
             wake,
             failures: Rc::new(Cell::new(0)),
+            deadline: Default::default(),
+            continuous,
         })
     }
 }
@@ -39,6 +49,8 @@ struct Pipeline {
     src: Url,
     media_type: MediaType,
     preroll: Option<Instant>,
+    buffering: Option<(i32, Instant)>,
+    deadline: Rc<Cell<Option<Instant>>>,
     seek: Tick,
     stop: Option<Tick>,
     live: bool,
@@ -46,6 +58,10 @@ struct Pipeline {
 }
 
 impl Decoder for Engine {
+    fn continuous(&self) -> bool {
+        self.continuous
+    }
+
     fn text(
         &self,
         text: std::sync::Arc<crate::smil_text::Text>,
@@ -60,7 +76,7 @@ impl Decoder for Engine {
 
     fn failed(&self, err: anyhow::Error) {
         eprintln!("{err:#}");
-        self.failures.set(self.failures.get() + 1);
+        self.failures.set(self.failures.get().saturating_add(1));
     }
 
     fn lookahead(&self, url: &Url) {
@@ -218,6 +234,8 @@ impl Engine {
             src: src.clone(),
             media_type,
             preroll: Some(Instant::now()),
+            buffering: None,
+            deadline: self.deadline.clone(),
             seek,
             stop,
             live: false,
@@ -321,7 +339,13 @@ impl Playback for Pipeline {
                         && self.preroll.is_none()
                         && self.media_type != MediaType::Image =>
                 {
-                    self.element.set_state(if b.percent() == 100 {
+                    let percent = b.percent();
+                    if percent == 100 {
+                        self.buffering = None;
+                    } else if self.buffering.is_none_or(|(high, _)| percent > high) {
+                        self.buffering = Some((percent, Instant::now()));
+                    }
+                    self.element.set_state(if percent == 100 {
                         gst::State::Playing
                     } else {
                         gst::State::Paused
@@ -330,12 +354,42 @@ impl Playback for Pipeline {
                 _ => {}
             }
         }
+        if let Some(since) = self.preroll.or(self.buffering.map(|(_, since)| since)) {
+            watch_progress(&self.deadline, since, Instant::now())
+                .with_context(|| format!("waiting for {}", self.src))?;
+        }
         Ok(false)
     }
+}
+
+// Schedule one wake at the earliest pending timeout across all active pipelines.
+// Normal playback and static images never need a polling timer.
+fn watch_progress(deadline: &Cell<Option<Instant>>, since: Instant, now: Instant) -> Result<()> {
+    let expires = since + Duration::from_secs(30);
+    if now >= expires {
+        bail!("decoder made no progress for 30 seconds");
+    }
+    deadline.set(Some(deadline.get().map_or(expires, |old| old.min(expires))));
+    Ok(())
 }
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
         let _ = self.element.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn progress_timeout_uses_earliest_decoder_deadline_and_expires_without_bus_events() {
+        let now = Instant::now();
+        let deadline = Cell::new(None);
+        let earlier = now - Duration::from_secs(29);
+        watch_progress(&deadline, earlier, now).unwrap();
+        watch_progress(&deadline, now, now).unwrap();
+        assert_eq!(deadline.get(), Some(now + Duration::from_secs(1)));
+        assert!(watch_progress(&deadline, earlier, now + Duration::from_secs(1)).is_err());
     }
 }

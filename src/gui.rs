@@ -41,6 +41,8 @@ pub fn open() -> Result<()> {
 
 enum Event {
     Ready,
+    Stale,
+    MediaError,
     Retry(String),
     End(String),
 }
@@ -49,6 +51,7 @@ struct Session {
     child: Child,
     events: Receiver<Event>,
     diagnostics: Option<String>,
+    media_warning: Option<std::time::Instant>,
 }
 
 impl Session {
@@ -89,6 +92,10 @@ impl Session {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                 if line == "RSMIL_READY" {
                     let _ = sender.send(Event::Ready);
+                } else if line == "RSMIL_STALE" {
+                    let _ = sender.send(Event::Stale);
+                } else if line == "RSMIL_MEDIA_ERROR" {
+                    let _ = sender.send(Event::MediaError);
                 } else if let Some(message) = line.strip_prefix("RSMIL_RETRY ") {
                     let _ = sender.send(Event::Retry(message.to_owned()));
                 } else if !line.trim().is_empty() {
@@ -106,6 +113,7 @@ impl Session {
             child,
             events,
             diagnostics: None,
+            media_warning: None,
         })
     }
 }
@@ -177,6 +185,13 @@ impl Window {
                 Event::Ready => {
                     self.error = false;
                     self.status = "Playing · Esc to stop".into();
+                }
+                Event::Stale => {
+                    self.error = true;
+                    self.status = "Refresh failed · Continuing the previous playlist".into();
+                }
+                Event::MediaError => {
+                    session.media_warning = Some(std::time::Instant::now());
                 }
                 Event::Retry(message) => {
                     self.error = true;
@@ -389,13 +404,21 @@ impl eframe::App for Window {
                         }
                     });
                     ui.add_space(8.);
+                    let media_warning = !self.error
+                        && self
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.media_warning)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
                     ui.colored_label(
-                        if self.error {
+                        if self.error || media_warning {
                             Color32::LIGHT_RED
                         } else {
                             Color32::LIGHT_GRAY
                         },
-                        if self.status.is_empty() {
+                        if media_warning {
+                            "Media unavailable · Schedule still running"
+                        } else if self.status.is_empty() {
                             "Playlists loop until you press Esc or Stop."
                         } else {
                             &self.status

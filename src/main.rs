@@ -87,20 +87,16 @@ fn main() -> Result<()> {
         "{USAGE}"
     );
     let path = path.context(USAGE)?;
-    let cache = cache::Cache::open(cache_dir, cache_size)?;
     if check {
+        let cache = cache::Cache::open(cache_dir, cache_size)?;
         let document = source::load(path.as_os_str(), &cache, false)?;
         playlist::parse(&document.0, &document.1, Utc::now())?;
         println!("Valid rsmil playlist");
         return Ok(());
     }
+    let continuous = !headless && !once;
     let play = move |display: Option<display::Display>| -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let decoder = media::Engine::new(
-            display.clone(),
-            tx.clone(),
-            (!stream).then(|| cache.clone()),
-        )?;
         let stopped = Arc::new(AtomicBool::new(false));
         let interrupted = stopped.clone();
         let interrupt_wake = tx.clone();
@@ -108,120 +104,179 @@ fn main() -> Result<()> {
             interrupted.store(true, Ordering::Relaxed);
             let _ = interrupt_wake.try_send(());
         })?;
-        let continuous = !headless && !once;
-        let mut document = loop {
-            let loaded = source::load(path.as_os_str(), &cache, false).and_then(|doc| {
-                playlist::parse(&doc.0, &doc.1, Utc::now())?;
-                Ok(doc)
-            });
-            match loaded {
-                Ok(doc) => break doc,
-                Err(err) if continuous => {
-                    eprintln!("RSMIL_RETRY {err:#}");
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+        supervise(continuous, &stopped, &rx, Duration::from_secs(5), |retry| {
+            let cache = cache::Cache::open(cache_dir.clone(), cache_size)?;
+            let decoder = media::Engine::new(
+                display.clone(),
+                tx.clone(),
+                (!stream).then(|| cache.clone()),
+                continuous,
+            )?;
+            let mut document = source::load(path.as_os_str(), &cache, retry)?;
+            let (updates, updated) = mpsc::channel::<Result<(String, url::Url)>>();
+            let mut refresh_at = None;
+            let mut refreshing = false;
+            let controller = std::env::var_os("RSMIL_CONTROLLER").is_some();
+            let mut ready = false;
+            let mut refresh_failed = false;
+            'document: loop {
+                let failures_at_start = decoder.failures.get();
+                let origin = Instant::now();
+                let (playlist, scene) =
+                    playlist::parse_scene(&document.0, &document.1, Utc::now())?;
+                if let Some(view) = &display {
+                    view.install(scene);
+                }
+                if !ready && controller {
+                    eprintln!("RSMIL_READY");
+                    ready = true;
+                }
+                let interval = refresh_override
+                    .or(playlist.refresh_seconds)
+                    .filter(|s| *s > 0)
+                    .map(|s| Duration::from_secs(u64::from(s)));
+                if refresh_at.is_none() && !refreshing {
+                    refresh_at = interval.map(|d| origin + d);
+                }
+                let mut replay_delay = None;
+                let mut active = Active::new(&playlist, 0, i64::MAX);
+                loop {
                     if stopped.load(Ordering::Relaxed) {
-                        return Ok(());
+                        break 'document;
                     }
-                }
-                Err(err) => return Err(err),
-            }
-        };
-        if std::env::var_os("RSMIL_CONTROLLER").is_some() {
-            eprintln!("RSMIL_READY");
-        }
-        let (updates, updated) = mpsc::channel();
-        let mut refresh_at = None;
-        let mut refreshing = false;
-        'document: loop {
-            let origin = Instant::now();
-            let (playlist, scene) = playlist::parse_scene(&document.0, &document.1, Utc::now())?;
-            if let Some(view) = &display {
-                view.install(scene);
-            }
-            let interval = refresh_override
-                .or(playlist.refresh_seconds)
-                .filter(|s| *s > 0)
-                .map(|s| Duration::from_secs(u64::from(s)));
-            if refresh_at.is_none() && !refreshing {
-                refresh_at = interval.map(|d| origin + d);
-            }
-            let mut active = Active::new(&playlist, 0, i64::MAX);
-            loop {
-                if stopped.load(Ordering::Relaxed) {
-                    break 'document;
-                }
-                if let Ok(update) = updated.try_recv() {
-                    refreshing = false;
-                    match update {
-                        Ok(new_document) if new_document != document => {
-                            document = new_document;
-                            eprintln!("Loaded updated playlist");
-                            continue 'document;
+                    if let Ok(update) = updated.try_recv() {
+                        refreshing = false;
+                        if controller && refresh_failed && update.is_ok() {
+                            eprintln!("RSMIL_READY");
                         }
-                        Err(err) => {
-                            eprintln!(
-                                "Playlist refresh failed; continuing previous schedule: {err:#}"
-                            )
+                        refresh_failed = update.is_err();
+                        match update {
+                            Ok(new_document) if new_document != document => {
+                                document = new_document;
+                                eprintln!("Loaded updated playlist");
+                                continue 'document;
+                            }
+                            Err(err) => {
+                                if controller {
+                                    eprintln!("RSMIL_STALE");
+                                }
+                                eprintln!(
+                                    "Playlist refresh failed; continuing previous schedule: {err:#}"
+                                )
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                        refresh_at = interval.map(|d| Instant::now() + d);
                     }
-                    refresh_at = interval.map(|d| Instant::now() + d);
-                }
-                if refresh_at.is_some_and(|t| Instant::now() >= t) {
-                    refreshing = true;
-                    refresh_at = None;
-                    let (path, cache, updates, wake) =
-                        (path.clone(), cache.clone(), updates.clone(), tx.clone());
-                    std::thread::spawn(move || {
-                        let result = source::load(path.as_os_str(), &cache, true).and_then(|doc| {
-                            playlist::parse(&doc.0, &doc.1, Utc::now())?;
-                            Ok(doc)
+                    if refresh_at.is_some_and(|t| Instant::now() >= t) {
+                        refreshing = true;
+                        refresh_at = None;
+                        let (path, cache, updates, wake) =
+                            (path.clone(), cache.clone(), updates.clone(), tx.clone());
+                        std::thread::spawn(move || {
+                            let result =
+                                source::load(path.as_os_str(), &cache, true).and_then(|doc| {
+                                    playlist::parse(&doc.0, &doc.1, Utc::now())?;
+                                    Ok(doc)
+                                });
+                            let _ = updates.send(result);
+                            let _ = wake.try_send(());
                         });
-                        let _ = updates.send(result);
-                        let _ = wake.try_send(());
-                    });
-                }
-                let next = active.step(origin.elapsed().as_millis() as i64, &decoder)?;
-
-                let media_wait = match next {
-                    Step::Done(_) if continuous => {
-                        // Keep refresh deadlines independent of short document loops. Bound
-                        // retries for empty, expired and synchronously failing playlists.
-                        let elapsed = origin.elapsed();
-                        if elapsed >= Duration::from_millis(100) {
-                            continue 'document;
-                        }
-                        Some(Duration::from_millis(100) - elapsed)
                     }
-                    Step::Done(_) if once || interval.is_none() => break 'document,
-                    Step::Done(_) | Step::Wake(i64::MAX) => None,
-                    Step::Wake(t) => Some(
-                        Duration::from_millis(t.max(0) as u64).saturating_sub(origin.elapsed()),
-                    ),
-                };
-                let wait = media_wait
-                    .into_iter()
-                    .chain(refresh_at.map(|t| t.saturating_duration_since(Instant::now())))
-                    .min();
-                if let Some(wait) = wait {
-                    let _ = rx.recv_timeout(wait);
-                } else {
-                    let _ = rx.recv();
+                    decoder.deadline.set(None);
+                    let failures = decoder.failures.get();
+                    let next = active.step(origin.elapsed().as_millis() as i64, &decoder)?;
+
+                    if controller && failures != decoder.failures.get() {
+                        eprintln!("RSMIL_MEDIA_ERROR");
+                    }
+                    let media_wait = match next {
+                        Step::Done(_) if continuous => {
+                            // Keep refresh deadlines independent of short document loops. Bound
+                            // retries for empty, expired and synchronously failing playlists.
+                            let elapsed = origin.elapsed();
+                            let floor = *replay_delay.get_or_insert_with(|| {
+                                if elapsed < Duration::from_millis(100)
+                                    && decoder.failures.get() != failures_at_start
+                                {
+                                    Duration::from_secs(5)
+                                } else {
+                                    Duration::from_millis(100)
+                                }
+                            });
+                            if elapsed >= floor {
+                                continue 'document;
+                            }
+                            Some(floor - elapsed)
+                        }
+                        Step::Done(_) if once || interval.is_none() => break 'document,
+                        Step::Done(_) | Step::Wake(i64::MAX) => None,
+                        Step::Wake(t) => Some(
+                            Duration::from_millis(t.max(0) as u64).saturating_sub(origin.elapsed()),
+                        ),
+                    };
+                    let wait = media_wait
+                        .into_iter()
+                        .chain(
+                            decoder
+                                .deadline
+                                .get()
+                                .map(|t| t.saturating_duration_since(Instant::now())),
+                        )
+                        .chain(refresh_at.map(|t| t.saturating_duration_since(Instant::now())))
+                        .min();
+                    if let Some(wait) = wait {
+                        let _ = rx.recv_timeout(wait);
+                    } else {
+                        let _ = rx.recv();
+                    }
                 }
             }
-        }
-        ensure!(
-            decoder.failures.get() == 0,
-            "{} media item(s) failed",
-            decoder.failures.get()
-        );
-        Ok(())
+            ensure!(
+                continuous || decoder.failures.get() == 0,
+                "{} media item(s) failed",
+                decoder.failures.get()
+            );
+            Ok(())
+        })
     };
     if headless {
         play(None)
     } else {
         display::run(fullscreen, move |display| play(Some(display)))
     }
+}
+
+// The native presentation outlives each scheduler attempt. Old decoder wakes
+// must not shorten a retry delay, but a stop signal must interrupt it.
+fn supervise(
+    continuous: bool,
+    stopped: &AtomicBool,
+    wake: &mpsc::Receiver<()>,
+    delay: Duration,
+    mut attempt: impl FnMut(bool) -> Result<()>,
+) -> Result<()> {
+    let mut retry = false;
+    while !stopped.load(Ordering::Relaxed) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| attempt(retry)))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("playback worker panicked")));
+        let Err(err) = result else { return Ok(()) };
+        if !continuous {
+            return Err(err);
+        }
+        eprintln!("RSMIL_RETRY {err:#}");
+        retry = true;
+        let deadline = Instant::now() + delay;
+        while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+            if wake
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
