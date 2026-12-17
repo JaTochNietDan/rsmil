@@ -1424,6 +1424,7 @@ fn pan_zoom_uses_region_defaults_and_per_item_overrides() {
             active_duration: Tick::MAX,
             natural_active_end: false,
             minimum_duration: 0,
+            link_offset: 0,
             simple_offset: 0,
             frozen_time: Some(ms),
         };
@@ -1872,6 +1873,7 @@ fn moving_subregion_tracks_clipped_parent_at_each_scale() {
             active_duration: Tick::MAX,
             natural_active_end: false,
             minimum_duration: 0,
+            link_offset: 0,
             simple_offset: 0,
             frozen_time: Some(time),
         };
@@ -2266,6 +2268,77 @@ fn automatic_parallel_wrapper_begins_independently_of_child_delay() {
     assert_eq!(d.starts.borrow().len(), 1);
     assert_eq!(settle(&mut a, &d, 500), Step::Wake(1000));
     assert_eq!(settle(&mut a, &d, 1000), Step::Wake(2000));
+}
+
+#[test]
+fn timed_wrapper_uses_parent_time_across_media_repeats_and_freeze() {
+    let xml = r##"<smil><body><par dur="4s" repeatCount="2">
+        <a href="#offer" begin="1s" dur="2s" end="2.5s">
+          <seq begin="500ms"><img src="photo" dur="1s" repeatCount="3">
+            <area nohref="nohref" begin="500ms"/>
+          </img></seq>
+        </a>
+        <brush id="offer" begin="indefinite" dur="200ms"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, parent, active, next) in [
+        (500, 500, false, Some(500)),
+        (1500, 1500, true, Some(1000)),
+        (2500, 2500, false, None),
+        (4500, 500, false, Some(500)),
+    ] {
+        settle(&mut a, &d, now);
+        let mut visual = d.last_visual.get().unwrap();
+        assert_eq!(visual.link_offset, parent);
+        assert_eq!(visual.simple_offset, 0);
+        visual.frozen_time = Some(0);
+        visual.paused = Some((Pause::Show, visual.started));
+        let areas = &scene.areas[&visual.node];
+        assert_eq!(areas[0].sample(visual), (false, None));
+        assert_eq!(areas[1].sample(visual), (active, next));
+    }
+}
+
+#[test]
+fn timed_automatic_wrapper_rearms_with_par_and_skips_expired_joins() {
+    let item = parse(
+        r##"<par dur="2s" repeatCount="2">
+        <a href="#offer" actuate="onLoad" begin="400ms" dur="600ms">
+          <brush begin="1200ms" dur="600ms"/>
+        </a>
+        <img id="offer" src="offer" begin="indefinite" dur="200ms"/>
+    </par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(400));
+    assert_eq!(settle(&mut a, &d, 400), Step::Wake(600));
+    assert_eq!(settle(&mut a, &d, 2000), Step::Wake(2400));
+    assert_eq!(settle(&mut a, &d, 2400), Step::Wake(2600));
+    assert_eq!(d.starts.borrow().len(), 2);
+    let mut late = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut late, &d, 1000), Step::Wake(1200));
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn timed_wrapper_rejects_unsupported_clocks_and_parents() {
+    for body in [
+        r##"<a href="#x" begin="1s"><brush/></a>"##,
+        r##"<par><a href="#x" end="bad"><brush/></a></par>"##,
+        r##"<par><a href="#x" dur="bad"><brush/></a></par>"##,
+    ] {
+        assert!(
+            parse(&format!(
+                r#"{body}<par><brush id="x" begin="indefinite"/></par>"#
+            ))
+            .is_err()
+        );
+    }
 }
 
 #[test]

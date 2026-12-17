@@ -5,6 +5,7 @@ use crate::timing::{Input, Tick};
 use anyhow::{Context, Result};
 use url::Url;
 pub(crate) struct Traversals {
+    link_offset: Tick,
     signals: std::collections::HashMap<Input, Tick>,
     model: Option<Box<crate::state::Model>>,
 }
@@ -304,6 +305,7 @@ impl<'a> Active<'a> {
         // Move this run's model through one complete scheduling pass. Sibling
         // updates are visible in document order without shared mutable state.
         let mut pending = Traversals {
+            link_offset: 0,
             signals: Default::default(),
             model: self.model.take().or_else(|| self.item.initial.clone()),
         };
@@ -331,7 +333,10 @@ impl<'a> Active<'a> {
                 }
             });
         }
-        let step = match self.advance(now, decoder, pending) {
+        let outer_clock = pending.link_offset;
+        let result = self.advance(now, decoder, pending);
+        pending.link_offset = outer_clock;
+        let step = match result {
             Err(err)
                 if self.item.templates.is_some()
                     || matches!(self.item.kind, Kind::Media { .. } | Kind::Prefetch(_)) =>
@@ -431,12 +436,14 @@ impl<'a> Active<'a> {
         now: Tick,
         region: crate::layout::Region,
         effects: crate::transition::Effects,
+        link_offset: Tick,
     ) -> crate::transition::Visual {
         let natural_active_end =
             self.period.is_none() && self.item.end.is_none() && self.item.repetitions == Some(1.);
         crate::transition::Visual {
             natural_active_end,
             paused: None,
+            link_offset,
             simple_offset: now.saturating_sub(self.start),
             frozen_time: None,
             node: self.item.node,
@@ -529,6 +536,11 @@ impl<'a> Active<'a> {
             self.earliest_end = self.start;
             return Ok(self.finish(self.start));
         }
+        // A timed link belongs to the par iteration, even when the linked
+        // media start later, repeat independently or sit inside a sequence.
+        if self.item.link_clock {
+            pending.link_offset = now.saturating_sub(self.start);
+        }
         // Exclusive pause subtracts suspended time before reaching this point.
         // Late joins skip expired areas. Retrying a decoder never rewinds cues.
         while let Some(cue) = self.item.cues.get(self.next_cue) {
@@ -572,7 +584,7 @@ impl<'a> Active<'a> {
                 } => {
                     let player = decoder.inline(
                         content.clone(),
-                        self.visual(now, *region, *effects),
+                        self.visual(now, *region, *effects, pending.link_offset),
                         now.saturating_sub(self.start),
                     );
                     if self.period.is_none() && self.item.end.is_none() {
@@ -591,7 +603,7 @@ impl<'a> Active<'a> {
                     region,
                     effects,
                 } => {
-                    let visual = self.visual(now, *region, *effects);
+                    let visual = self.visual(now, *region, *effects, pending.link_offset);
                     if *media_type == MediaType::Image
                         && self.period.is_none()
                         && self.item.end.is_none()

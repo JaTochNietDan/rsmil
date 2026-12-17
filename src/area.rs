@@ -51,6 +51,7 @@ pub struct Area {
     pub automatic: bool,
     pub begin: Tick,
     pub end: Tick,
+    parent_clock: bool,
     shape: Shape,
     coords: Vec<Length>,
 }
@@ -130,6 +131,25 @@ fn automatic(n: Node) -> Result<bool> {
     }
 }
 
+pub fn timed(n: Node) -> bool {
+    ["begin", "dur", "end"]
+        .iter()
+        .any(|key| n.has_attribute(*key))
+}
+
+fn interval(n: Node, intervals: &Intervals) -> Result<(Tick, Tick)> {
+    let begin = offset(n.attribute("begin").unwrap_or("0"), intervals)?;
+    let mut end = offset(n.attribute("end").unwrap_or("indefinite"), intervals)?;
+    if let Some(v) = n.attribute("dur").filter(|s| *s != "indefinite") {
+        end = end.min(begin.saturating_add(clock(v)?));
+    }
+    Ok((begin, end))
+}
+
+pub fn wrapper_interval(n: Node) -> Result<(Tick, Tick)> {
+    interval(n, &Intervals::new())
+}
+
 pub fn validate_link(n: Node) -> Result<()> {
     crate::playlist::attributes(
         n,
@@ -140,6 +160,9 @@ pub fn validate_link(n: Node) -> Result<()> {
             "alt",
             "title",
             "actuate",
+            "begin",
+            "dur",
+            "end",
             "fill",
         ],
     )?;
@@ -151,6 +174,13 @@ pub fn validate_link(n: Node) -> Result<()> {
     destination(n)?;
     controls(n)?;
     automatic(n)?;
+    if timed(n) {
+        ensure!(
+            n.parent_element().is_some_and(|p| p.has_tag_name("par")),
+            "timed links require a direct par parent"
+        );
+        wrapper_interval(n)?;
+    }
     ensure!(
         n.attribute("fill").unwrap_or("auto") == "auto",
         "link fill must be auto"
@@ -171,14 +201,16 @@ impl Area {
             return Ok(None);
         }
         let (key, tab) = controls(n)?;
+        let (begin, end) = wrapper_interval(n)?;
         Ok(Some(Self {
             automatic: false,
             node: n.id(),
             nohref: false,
             key,
             tab,
-            begin: 0,
-            end: Tick::MAX,
+            begin,
+            end,
+            parent_clock: timed(n),
             shape: Shape::All,
             coords: Vec::new(),
         }))
@@ -210,11 +242,7 @@ impl Area {
                     "tabindex",
                 ],
             )?;
-            let begin = offset(n.attribute("begin").unwrap_or("0"), &intervals)?;
-            let mut end = offset(n.attribute("end").unwrap_or("indefinite"), &intervals)?;
-            if let Some(v) = n.attribute("dur").filter(|s| *s != "indefinite") {
-                end = end.min(begin.saturating_add(clock(v)?));
-            }
+            let (begin, end) = interval(n, &intervals)?;
             if let Some(id) = n
                 .attribute("id")
                 .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
@@ -255,6 +283,7 @@ impl Area {
                 node: n.id(),
                 begin,
                 end,
+                parent_clock: false,
                 shape,
                 coords,
                 nohref,
@@ -263,6 +292,15 @@ impl Area {
             });
         }
         Ok(areas)
+    }
+
+    pub fn sample(&self, visual: crate::transition::Visual) -> (bool, Option<Tick>) {
+        if self.parent_clock {
+            self.timing(visual.link_offset.saturating_add(visual.elapsed()))
+        } else {
+            let (active, wake) = self.timing(visual.simple_time());
+            (active, wake.filter(|_| visual.frozen_time.is_none()))
+        }
     }
 
     pub fn timing(&self, time: Tick) -> (bool, Option<Tick>) {

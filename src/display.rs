@@ -749,14 +749,13 @@ impl Presentation {
                 && !matches!(visual.paused, Some((Pause::Disable, _)))
                 && let Some(areas) = self.scene.areas.get(&visual.node)
             {
-                let time = visual.simple_time();
                 let (_, scale) = region.bounds(screen);
                 let surface = caption.as_ref().map_or(rect, |(bounds, _)| *bounds);
                 let sensitive = hits[first_hit..].iter().any(|hit| hit.captures);
                 let mut next = None;
                 // The router searches back to front. Earlier areas win overlaps.
                 for area in areas.iter().rev() {
-                    let (active, wake) = area.timing(time);
+                    let (active, wake) = area.sample(visual);
                     next = next.into_iter().chain(wake).min();
                     if !active {
                         continue;
@@ -775,9 +774,7 @@ impl Presentation {
                         captures: sensitive && inside,
                     });
                 }
-                if visual.frozen_time.is_none() {
-                    schedule(next);
-                }
+                schedule(next);
             }
         }
         if interactive {

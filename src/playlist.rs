@@ -134,6 +134,7 @@ pub struct Item {
     pub guard: Option<Box<crate::state::Expression>>,
     pub publish: Option<Box<sync::Publish>>,
     pub cues: Box<[Cue]>,
+    pub link_clock: bool,
     pub node: roxmltree::NodeId,
     pub restart: Restart,
     pub fill: Fill,
@@ -654,6 +655,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 initial: None,
                 publish: None,
                 cues: Box::default(),
+                link_clock: false,
                 node: seq.id(),
                 restart: Restart::Always,
                 fill: Fill::Remove,
@@ -832,6 +834,7 @@ fn interval(
         initial: None,
         publish: None,
         cues: Box::default(),
+        link_clock: false,
         node: n.id(),
         restart: restart(n)?,
         min,
@@ -1220,6 +1223,9 @@ fn populate<'a, 'i>(
         } else {
             HashMap::new()
         };
+        timing.link_clock = name == "par"
+            && n.children()
+                .any(|a| a.has_tag_name("a") && crate::area::timed(a));
         for (c, child) in selected.into_iter().zip(&mut children) {
             populate(
                 c,
@@ -1280,11 +1286,12 @@ fn populate<'a, 'i>(
         && (link.attribute("actuate") == Some("onLoad") || crate::area::dynamic(link))
         && let std::collections::hash_map::Entry::Vacant(entry) = context.cued.entry(link.id())
     {
+        let (begin, end) = crate::area::wrapper_interval(link)?;
         entry.insert(n.id());
         cues.push(Cue {
             node: link.id(),
-            begin: 0,
-            end: Tick::MAX,
+            begin,
+            end,
             wrapper: true,
         });
     }
