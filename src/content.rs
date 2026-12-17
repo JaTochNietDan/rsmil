@@ -156,6 +156,36 @@ impl Tests {
         }
     }
 
+    pub fn function(&self, name: &str, argument: Option<&str>) -> Option<oxml::xpath::Value> {
+        use oxml::xpath::Value::{Boolean, Number, String};
+        let [w, h] = self.screen.unwrap_or_default();
+        Some(match (name, argument) {
+            ("smil-audioDesc", None) => Boolean(self.matches("systemAudioDesc", "on")),
+            ("smil-captions", None) => Boolean(self.matches("systemCaptions", "on")),
+            ("smil-bitrate", None) => Number(self.bitrate.unwrap_or(0) as f64),
+            ("smil-screenDepth", None) => Number(24.),
+            ("smil-screenWidth", None) => Number(w as f64),
+            ("smil-screenHeight", None) => Number(h as f64),
+            ("smil-language" | "smil-systemLanguage", Some(tag)) => Number(
+                self.language_rank(tag)
+                    .map_or(0, |rank| self.languages.len() - rank) as f64,
+            ),
+            ("smil-customTest", Some(id)) => Boolean(self.custom.get(id) == Some(&true)),
+            ("smil-component", Some(uri)) => Boolean(self.matches("systemComponent", uri)),
+            ("smil-required", Some(uri)) => Boolean(self.matches("systemRequired", uri)),
+            ("smil-CPU", None) => {
+                String(env::var("RSMIL_CPU").unwrap_or_else(|_| env::consts::ARCH.into()))
+            }
+            ("smil-operatingSystem", None) => {
+                String(env::var("RSMIL_OS").unwrap_or_else(|_| env::consts::OS.into()))
+            }
+            ("smil-overdubOrSubtitle", None) => {
+                String(env::var("RSMIL_AUDIO_MODE").unwrap_or_else(|_| "overdub".into()))
+            }
+            _ => return None,
+        })
+    }
+
     pub fn accepts(&self, node: Node) -> bool {
         node.attributes()
             .filter(|a| a.namespace().is_none() && test_attribute(a.name()))
@@ -222,6 +252,25 @@ impl Tests {
         Ok(best)
     }
 
+    pub fn alternatives<'a, 'i>(&self, switch: Node<'a, 'i>) -> Result<Vec<Node<'a, 'i>>> {
+        let order = switch.attribute("allowReorder").unwrap_or("no").trim();
+        ensure!(matches!(order, "yes" | "no"), "invalid allowReorder");
+        let mut choices: Vec<_> = switch
+            .children()
+            .filter(crate::metadata::element)
+            .filter(|n| self.accepts(*n))
+            .collect();
+        if order == "yes" {
+            choices.sort_by_key(|n| {
+                n.attribute("systemLanguage")
+                    .or_else(|| n.attribute("system-language"))
+                    .and_then(|tags| self.language_rank(tags))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        Ok(choices)
+    }
+
     pub fn children<'a, 'input>(&self, parent: Node<'a, 'input>) -> Result<Vec<Node<'a, 'input>>> {
         let mut nodes = Vec::new();
         for mut node in parent.children().filter(crate::metadata::element) {
@@ -231,6 +280,10 @@ impl Tests {
             while node.tag_name().name() == "switch"
                 && node.tag_name().namespace() == parent.tag_name().namespace()
             {
+                if node.has_attribute("expr") || node.children().any(|c| c.has_attribute("expr")) {
+                    nodes.push(node);
+                    break;
+                }
                 let Some(choice) = self.choice(node, false)? else {
                     break;
                 };

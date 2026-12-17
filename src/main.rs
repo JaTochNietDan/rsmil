@@ -13,6 +13,7 @@ mod playlist;
 mod priority;
 mod smil_text;
 mod source;
+mod state;
 mod timing;
 mod transition;
 

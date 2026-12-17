@@ -127,6 +127,8 @@ pub struct Cue {
 }
 
 pub struct Item {
+    pub initial: Option<Box<crate::state::Model>>,
+    pub guard: Option<Box<crate::state::Expression>>,
     pub publish: Option<Box<sync::Publish>>,
     pub cues: Box<[Cue]>,
     pub node: roxmltree::NodeId,
@@ -160,6 +162,8 @@ pub enum Inline {
 }
 
 pub enum Kind {
+    Edit(Box<crate::state::Edit>),
+    Choice(Vec<Item>),
     Prefetch(Url),
     Seq(Vec<Item>),
     Par(Vec<Item>, Vec<usize>),
@@ -183,6 +187,12 @@ pub enum Kind {
 
 pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
     for a in node.attributes() {
+        if a.namespace().is_none()
+            && a.name() == "expr"
+            && (allowed.contains(&"dur") || node.has_tag_name("switch"))
+        {
+            continue;
+        }
         if a.namespace() == Some(resources::XML_BASE.0) && matches!(a.name(), "base" | "lang")
             || a.namespace().is_none()
                 && matches!(
@@ -311,6 +321,8 @@ pub fn parse_scene(
     let mut styles = crate::smil_text::Styles::default();
     let mut transitions = crate::transition::Classes::default();
     let mut tests = crate::content::Tests::device();
+    let mut schema = crate::state::Schema::default();
+    let mut initial = None;
     for n in root.children().filter(crate::metadata::element) {
         ensure!(
             n.tag_name().namespace() == root.tag_name().namespace(),
@@ -327,6 +339,11 @@ pub fn parse_scene(
                         meta.tag_name().namespace() == root.tag_name().namespace(),
                         "unexpected head namespace"
                     );
+                    if meta.has_tag_name("state") {
+                        ensure!(initial.is_none(), "duplicate state");
+                        initial = Some(Box::new(schema.read(meta)?));
+                        continue;
+                    }
                     if meta.tag_name().name() == "customAttributes" {
                         tests.declare(meta)?;
                         continue;
@@ -359,7 +376,10 @@ pub fn parse_scene(
     let body = body.context("missing body")?;
     let mut media_ids = HashMap::new();
     let mut timed = HashMap::new();
+    let mut needs_state = false;
     for n in crate::metadata::elements(body) {
+        needs_state |= n.has_attribute("expr")
+            || matches!(n.tag_name().name(), "setvalue" | "delvalue" | "newvalue");
         if let Some(id) = n
             .attribute("id")
             .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
@@ -375,7 +395,19 @@ pub fn parse_scene(
                     .and_modify(|v| *v = None)
                     .or_insert(Some(n.id()));
             }
-            if media || matches!(name, "par" | "seq" | "excl" | "prefetch" | "body") {
+            if media
+                || matches!(
+                    name,
+                    "par"
+                        | "seq"
+                        | "excl"
+                        | "prefetch"
+                        | "body"
+                        | "setvalue"
+                        | "newvalue"
+                        | "delvalue"
+                )
+            {
                 timed
                     .entry(id)
                     .and_modify(|v| *v = None)
@@ -388,6 +420,7 @@ pub fn parse_scene(
         media_ids,
         timed,
         cross: false,
+        schema,
         resources: resources::Resources::new(base),
         epoch,
         layout: layout.unwrap_or_default(),
@@ -397,6 +430,14 @@ pub fn parse_scene(
     };
     let mut root = item(body, &mut context, false, 0, None)?;
     root.refresh_seconds = refresh_seconds;
+    if needs_state && initial.is_none() {
+        initial = Some(Box::new(crate::state::Model::empty()));
+    }
+    if let Some(model) = initial.as_mut() {
+        model.device = Some(std::sync::Arc::new(context.tests));
+        model.watches = std::mem::take(&mut context.schema.watches);
+    }
+    root.initial = initial;
     context.layout.scene.info = info;
     let mut links = HashMap::new();
     let mut bound = std::collections::HashSet::new();
@@ -502,6 +543,7 @@ struct ParseContext<'a, 'doc, 'input> {
     automatic: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
     cross: bool,
+    schema: crate::state::Schema,
     timed: HashMap<&'doc str, Option<roxmltree::NodeId>>,
     media_ids: HashMap<&'doc str, Option<roxmltree::NodeId>>,
     resources: resources::Resources<'a>,
@@ -564,6 +606,8 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         classes.push(Class {
             window,
             sequence: Item {
+                guard: None,
+                initial: None,
                 publish: None,
                 cues: Box::default(),
                 node: seq.id(),
@@ -652,15 +696,19 @@ fn item(
         };
         let mut first = None;
         for s in crate::timing::values(value) {
-            let time = Time::scoped(
-                s,
-                epoch,
-                siblings,
-                n.id(),
-                &context.timed,
-                &context.media_ids,
-            )
-            .with_context(|| format!("<{name}> {key}={s:?}"))?;
+            let time = if let Some(change) = context.schema.change(s)? {
+                change
+            } else {
+                Time::scoped(
+                    s,
+                    epoch,
+                    siblings,
+                    n.id(),
+                    &context.timed,
+                    &context.media_ids,
+                )
+                .with_context(|| format!("<{name}> {key}={s:?}"))?
+            };
             context.cross |= matches!(time, Time::Input(crate::timing::Input::Boundary(..), _));
             ensure!(
                 key == "end" || siblings.is_some() || !matches!(time, Time::Input(..)),
@@ -728,7 +776,20 @@ fn item(
         "audio" | "video" | "img" | "ref" | "text" | "textstream"
     );
     let mut cues = Vec::new();
-    let kind = if name == "prefetch" {
+    let kind = if matches!(name, "setvalue" | "delvalue" | "newvalue") {
+        Kind::Edit(Box::new(context.schema.edit(n)?))
+    } else if name == "switch" {
+        attributes(n, &["allowReorder"])?;
+        let mut choices = Vec::new();
+        for branch in context.tests.alternatives(n)? {
+            ensure!(
+                branch.tag_name().namespace() == n.tag_name().namespace(),
+                "unexpected switch namespace"
+            );
+            choices.push(item(branch, context, false, depth + 1, None)?);
+        }
+        Kind::Choice(choices)
+    } else if name == "prefetch" {
         attributes(
             n,
             &[
@@ -1048,6 +1109,8 @@ fn item(
     }
     cues.sort_by_key(|c| c.begin);
     Ok(Item {
+        guard: context.schema.guard(n),
+        initial: None,
         publish: None,
         cues: cues.into_boxed_slice(),
         node: n.id(),
@@ -1097,7 +1160,11 @@ impl Item {
             self.extra_times = times.into_boxed_slice();
         }
         let concurrent = matches!(self.kind, Kind::Par(..) | Kind::Exclusive(..));
-        if let Kind::Par(items, _) | Kind::Exclusive(items, _) | Kind::Seq(items) = &mut self.kind {
+        if let Kind::Par(items, _)
+        | Kind::Exclusive(items, _)
+        | Kind::Choice(items)
+        | Kind::Seq(items) = &mut self.kind
+        {
             for child in items {
                 child.bind_links(doc, links, concurrent)?;
             }
@@ -1110,6 +1177,7 @@ impl Item {
                 && !matches!(
                     input,
                     crate::timing::Input::Traverse(_)
+                        | crate::timing::Input::StateChange(_)
                         | crate::timing::Input::Forecast(_)
                         | crate::timing::Input::Boundary(..)
                 )
@@ -1118,7 +1186,10 @@ impl Item {
             }
         }
         match &self.kind {
-            Kind::Seq(children) | Kind::Par(children, _) | Kind::Exclusive(children, _) => {
+            Kind::Choice(children)
+            | Kind::Seq(children)
+            | Kind::Par(children, _)
+            | Kind::Exclusive(children, _) => {
                 for child in children {
                     child.inputs(inputs);
                 }
@@ -1141,8 +1212,19 @@ impl Item {
         self.first_source().map(|(url, _)| url)
     }
     pub fn first_source(&self) -> Option<(&Url, bool)> {
+        if self.guard.is_some()
+            || self.times().any(|(end, time)| {
+                !end && matches!(time, Time::Input(crate::timing::Input::StateChange(_), _))
+            })
+        {
+            return None;
+        }
         match &self.kind {
-            Kind::Exclusive(..) | Kind::Priority(_) | Kind::Inline { .. } => None,
+            Kind::Choice(..)
+            | Kind::Edit(..)
+            | Kind::Exclusive(..)
+            | Kind::Priority(_)
+            | Kind::Inline { .. } => None,
             Kind::Media { src, text, .. } => Some((src, text.is_some())),
             Kind::Prefetch(src) => Some((src, crate::smil_text::text_path(src))),
             Kind::Seq(children) | Kind::Par(children, _) => {

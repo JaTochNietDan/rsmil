@@ -33,9 +33,10 @@ fn clock(item: &Item) -> Clock {
         .unwrap_or(Clock::Relative);
     match &item.kind {
         Kind::Priority(_) => Clock::Local,
-        Kind::Par(items, _) | Kind::Seq(items) | Kind::Exclusive(items, _) => {
-            items.iter().map(clock).fold(own, Clock::max)
-        }
+        Kind::Choice(items)
+        | Kind::Par(items, _)
+        | Kind::Seq(items)
+        | Kind::Exclusive(items, _) => items.iter().map(clock).fold(own, Clock::max),
         _ => own,
     }
 }

@@ -217,7 +217,11 @@ impl Events {
     }
 
     pub fn awaits(&self, links: &super::Traversals) -> bool {
-        !links.is_empty() && self.inputs.keys().any(|input| links.contains_key(input))
+        !links.signals.is_empty()
+            && self
+                .inputs
+                .keys()
+                .any(|input| links.signals.contains_key(input))
     }
 
     pub fn input(&mut self, signal: super::Signal, now: Tick) {
@@ -235,7 +239,7 @@ impl Events {
             }
             super::Signal::Automatic(links) => {
                 for (input, listeners) in &self.inputs {
-                    if let Some(delta) = links.get(input) {
+                    if let Some(delta) = links.signals.get(input) {
                         notify(listeners, now.saturating_add(*delta));
                     }
                 }

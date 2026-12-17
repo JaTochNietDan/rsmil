@@ -2635,3 +2635,205 @@ fn daily_fallback_republishes_clip_end_on_each_loop() {
         2
     );
 }
+
+#[test]
+fn timed_xpath_model_is_private_to_each_run_and_switch_chooses_again_on_repeat() {
+    let xml = r#"<smil xmlns="http://www.w3.org/ns/SMIL"><head>
+       <state><data xmlns=""><count>0</count><meta/><video src="file:///hidden"/></data></state>
+    </head><body><seq repeatCount="3">
+      <setvalue ref="count" value="count + 1"/>
+      <switch>
+        <img expr="count = 1" src="first" dur="1s"/>
+        <img expr="/data/count = 2" src="second" dur="1s"/>
+        <img src="last" dur="1s"/>
+      </switch>
+    </seq></body></smil>"#;
+    let item = playlist::parse(
+        xml,
+        &Url::parse("https://demo.local/menu.smil").unwrap(),
+        epoch(),
+    )
+    .unwrap();
+    assert!(item.first_resource().is_none());
+    let mut first = Active::new(&item, 0, Tick::MAX);
+    let mut second = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (run, at) in [(&mut first, 0), (&mut second, 0)] {
+        assert_eq!(run.step(at, &d).unwrap(), Step::Wake(at + 1000));
+    }
+    for at in [1000, 2000, 3000] {
+        for _ in 0..4 {
+            if first.step(at, &d).unwrap() != Step::Wake(at) {
+                break;
+            }
+        }
+    }
+    assert_eq!(first.step(3000, &d).unwrap(), Step::Done(3000));
+    assert_eq!(second.step(1000, &d).unwrap(), Step::Wake(1000));
+    assert_eq!(second.step(1000, &d).unwrap(), Step::Wake(2000));
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|(s, _)| s.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "first", "second", "last", "second"]
+    );
+}
+
+#[test]
+fn state_actions_edit_attributes_siblings_and_namespaced_data() {
+    let xml = r#"<smil xmlns:m="urn:menu"><head><state><data><m:menu open="no"><dish>Soup</dish></m:menu></data></state></head>
+    <body>
+      <newvalue ref="m:menu/dish" where="before" name="dish" value="'Salad'"/>
+      <newvalue ref="m:menu/dish[2]" where="after" name="dish" value="'Pizza'"/>
+      <setvalue ref="m:menu/@open" value="'yes'"/>
+      <delvalue ref="m:menu/dish[2]"/>
+      <newvalue ref="m:menu" name="special" value="concat(m:menu/dish[1], ' and ', m:menu/dish[2])"/>
+      <img expr="m:menu/@open = 'yes' and m:menu/special='Salad and Pizza'" src="menu" dur="1s"/>
+      <par expr="count(m:menu/dish) != 2"><img src="wrong" dur="4s"/></par>
+    </body></smil>"#;
+    let item =
+        playlist::parse(xml, &Url::parse("file:///demo/menu.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(1000));
+    assert_eq!(a.step(1000, &d).unwrap(), Step::Done(1000));
+    assert_eq!(
+        d.starts.borrow().as_slice(),
+        &[("file:///demo/menu".into(), 0)]
+    );
+}
+
+#[test]
+fn empty_state_and_failed_actions_preserve_the_timeline() {
+    let item = parse(
+        r#"<newvalue name="counter" ref="." value="1"/>
+    <setvalue ref="missing" value="42" dur="500ms"/>
+    <img expr="false()" dur="10s" src="bad"/>
+    <img expr="counter = 1" dur="1s" src="good"/>
+    <img expr="unknown()" dur="1s" src="fallback"/>"#,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(500));
+    assert_eq!(a.step(500, &d).unwrap(), Step::Wake(1500));
+    assert_eq!(a.step(1500, &d).unwrap(), Step::Wake(2500));
+    assert_eq!(a.step(2500, &d).unwrap(), Step::Done(2500));
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn state_change_selectors_observe_insert_replace_and_delete_once() {
+    let xml = r#"<smil><head><state xml:id="db"><data/></state></head><body>
+    <par dur="5s">
+      <img src="match" begin="db.stateChange(item[. = 'tea;milk'])+100ms" dur="200ms"/>
+      <img src="any" begin="db.stateChange(item)" dur="200ms"/>
+      <img src="other" begin="db.stateChange(unrelated)" dur="200ms"/>
+      <newvalue begin="1s" ref="." name="item" value="'tea;milk'"/>
+      <setvalue begin="2s" ref="item" value="'tea;milk'"/>
+      <setvalue begin="3s" ref="item" value="'coffee'"/>
+      <delvalue begin="4s" ref="item"/>
+    </par></body></smil>"#;
+    let item =
+        playlist::parse(xml, &Url::parse("file:///demo/menu.smil").unwrap(), epoch()).unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    assert!(inputs.is_empty());
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for at in (0..=5000).step_by(100) {
+        let mut settled = false;
+        for _ in 0..5 {
+            if a.step(at, &d).unwrap() != Step::Wake(at) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|(url, _)| url.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["any", "match", "any", "match", "any"]
+    );
+}
+
+#[test]
+fn invalid_or_oversized_state_does_not_install() {
+    let base = Url::parse("https://example.org/show.smil").unwrap();
+    for state in [
+        "<state/><state/>",
+        "<state><a/><b/></state>",
+        "<state language='javascript'/>",
+        "<state src='file:///etc/example'/>",
+        &format!("<state><a>{}</a></state>", "x".repeat(256 * 1024)),
+    ] {
+        assert!(
+            playlist::parse(
+                &format!("<smil><head>{state}</head><body/></smil>"),
+                &base,
+                epoch()
+            )
+            .is_err()
+        );
+    }
+    for child in [
+        r#"<setvalue ref="x"/>"#,
+        r#"<delvalue ref="("/>"#,
+        r#"<par><img src="x" begin="missing.stateChange(x)"/></par>"#,
+        r#"<newvalue where="bad" ref="." name="x" value="1"/>"#,
+    ] {
+        assert!(parse(child).is_err(), "{child}");
+    }
+}
+
+#[test]
+fn state_tests_use_device_and_custom_preferences_without_interpolating_strings() {
+    let xml = r#"<smil><head><state><data><key>store</key></data></state>
+        <customAttributes><customTest id="store" defaultState="true"/></customAttributes>
+        </head><body><switch>
+        <img expr="not(smil-customTest(string(key))) or smil-screenDepth() != 24" src="bad" dur="1s"/>
+        <img expr="smil-customTest(concat('st', 'ore')) and 'smil-CPU()' != smil-CPU()" src="good" dur="1s"/>
+        <img src="fallback" dur="1s"/>
+        </switch></body></smil>"#;
+    let item = playlist::parse(xml, &Url::parse("file:///menu.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    assert_eq!(
+        Active::new(&item, 0, Tick::MAX).step(0, &d).unwrap(),
+        Step::Wake(1000)
+    );
+    assert_eq!(
+        d.starts.borrow().as_slice(),
+        &[("file:///good".to_string(), 0)]
+    );
+    let item = parse(r#"<img expr="smil-screenDepth() &lt; 16" src="skip" dur="10s"/>"#).unwrap();
+    assert_eq!(
+        Active::new(&item, 0, Tick::MAX).step(0, &d).unwrap(),
+        Step::Done(0)
+    );
+    assert_eq!(
+        timing::values("accesskey(');accesskey(;)").collect::<Vec<_>>(),
+        ["accesskey(')", "accesskey(;)"]
+    );
+}
+
+#[test]
+fn guarded_media_is_excluded_from_sequence_lookahead() {
+    let item = parse(
+        r#"<seq><img src="hidden" expr="false()" dur="5s"/><img src="visible" dur="1s"/></seq>"#,
+    )
+    .unwrap();
+    assert_eq!(item.first_resource().unwrap().path(), "/demo/visible");
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(1000));
+    assert_eq!(
+        d.starts.borrow().as_slice(),
+        &[("file:///demo/visible".into(), 0)]
+    );
+}

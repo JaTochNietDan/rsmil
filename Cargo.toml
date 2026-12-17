@@ -23,6 +23,7 @@ roxmltree = "0.21"
 url = "2"
 sys-locale = "0.3.2"
 svgtypes = "0.16.2"
+oxml = "0.0.22"
 
 [profile.release]
 lto = "thin"

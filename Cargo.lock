@@ -2504,6 +2504,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxml"
+version = "0.0.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c61e49ad1fb6877933fe58c7d0dc9eef570fb644594566a875946acb7512806d"
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2871,6 +2877,7 @@ dependencies = [
  "http-cache-semantics",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "oxml",
  "raw-window-handle",
  "rfd",
  "roxmltree",

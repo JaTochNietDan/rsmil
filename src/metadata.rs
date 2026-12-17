@@ -30,7 +30,10 @@ fn nodes<'a, 'i>(root: Node<'a, 'i>) -> impl Iterator<Item = Node<'a, 'i>> {
             skip -= 1;
             return false;
         }
-        if annotation(*n) {
+        if annotation(*n)
+            || (n.has_tag_name("state")
+                && n.parent_element().is_some_and(|p| p.has_tag_name("head")))
+        {
             skip = n.descendants().len() - 1;
         }
         true

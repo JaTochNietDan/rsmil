@@ -88,13 +88,14 @@ pub enum Input {
     Traverse(roxmltree::NodeId),
     Boundary(roxmltree::NodeId, Point),
     Forecast(roxmltree::NodeId),
+    StateChange(usize),
     Enter(roxmltree::NodeId),
     Leave(roxmltree::NodeId),
     Focus(roxmltree::NodeId),
     Blur(roxmltree::NodeId),
 }
 
-fn offset(tail: &str) -> Result<Tick> {
+pub(crate) fn offset(tail: &str) -> Result<Tick> {
     let tail = tail.trim();
     if tail.is_empty() {
         return Ok(0);
@@ -128,12 +129,24 @@ pub fn values(value: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(value);
     std::iter::from_fn(move || {
         let s = rest.take()?.trim_start();
-        let skip = if s.starts_with("accesskey(;)") {
+        let skip = if s.starts_with("accesskey(;)")
+            || s.starts_with("accesskey(')")
+            || s.starts_with("accesskey(\")")
+        {
             "accesskey(;)".len()
         } else {
             0
         };
-        if let Some(offset) = s[skip..].find(';') {
+        // A stateChange XPath can contain quoted semicolons.
+        let mut quote = None;
+        if let Some(offset) = s[skip..].find(|c: char| {
+            if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none() && matches!(c, '\'' | '"') {
+                quote = Some(c);
+            }
+            c == ';' && quote.is_none()
+        }) {
             let i = skip + offset;
             rest = Some(&s[i + 1..]);
             Some(&s[..i])

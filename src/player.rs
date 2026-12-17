@@ -4,7 +4,19 @@ pub mod exclusive;
 use crate::timing::{Input, Tick};
 use anyhow::{Context, Result};
 use url::Url;
-pub(crate) type Traversals = std::collections::HashMap<Input, Tick>;
+pub(crate) struct Traversals {
+    signals: std::collections::HashMap<Input, Tick>,
+    model: Option<Box<crate::state::Model>>,
+}
+impl Traversals {
+    fn model(&mut self) -> &mut crate::state::Model {
+        self.model
+            .get_or_insert_with(|| Box::new(crate::state::Model::empty()))
+    }
+    fn accepts(&mut self, item: &Item) -> bool {
+        item.guard.as_ref().is_none_or(|x| self.model().accepts(x))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Signal<'a> {
@@ -63,6 +75,7 @@ pub enum Step {
 /// One interval, with offsets resolved into document time when its syncbase is known.
 pub struct Active<'a> {
     item: &'a Item,
+    model: Option<Box<crate::state::Model>>,
     anchor: Tick,
     active_end: Tick,
     waiting_end: bool,
@@ -143,6 +156,7 @@ impl<'a> Active<'a> {
         let limit = active_end.min(item.dur.map_or(Tick::MAX, |d| start.saturating_add(d)));
         Self {
             item,
+            model: None,
             anchor: start,
             iteration: 0,
             next_cue: 0,
@@ -223,7 +237,13 @@ impl<'a> Active<'a> {
         for (end, t) in self.item.times() {
             if end
                 && let crate::timing::Time::Input(trigger, offset) = t
-                && matches!(input,Signal::User(value) if trigger==value)
+                && match input {
+                    Signal::User(value) => trigger == value,
+                    Signal::Automatic(batch) => {
+                        matches!(trigger, Input::StateChange(_))
+                            && batch.signals.contains_key(&trigger)
+                    }
+                }
             {
                 self.set_end(now.saturating_add(offset));
             }
@@ -249,9 +269,15 @@ impl<'a> Active<'a> {
     pub fn step(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
         // Deliver only after the full tree has advanced. A target that precedes
         // its source in document order must see the same activation as one after it.
-        let mut pending = Traversals::new();
+        // Move this run's model through one complete scheduling pass. Sibling
+        // updates are visible in document order without shared mutable state.
+        let mut pending = Traversals {
+            signals: Default::default(),
+            model: self.model.take().or_else(|| self.item.initial.clone()),
+        };
         let step = self.step_inner(now, decoder, &mut pending)?;
-        if pending.is_empty() || matches!(step, Step::Done(_)) {
+        self.model = pending.model.take();
+        if pending.signals.is_empty() || matches!(step, Step::Done(_)) {
             return Ok(step);
         }
         self.dispatch(Signal::Automatic(&pending), now);
@@ -322,11 +348,13 @@ impl<'a> Active<'a> {
             && !self.predicted
             && let Some(at) = self.boundary(true, true)
         {
-            pending.insert(Input::Forecast(self.item.node), at.saturating_sub(now));
+            pending
+                .signals
+                .insert(Input::Forecast(self.item.node), at.saturating_sub(now));
             self.predicted = true;
         }
         let mut send = |point, at: Tick| {
-            pending.insert(
+            pending.signals.insert(
                 Input::Boundary(self.item.node, point),
                 at.saturating_sub(now),
             );
@@ -425,6 +453,10 @@ impl<'a> Active<'a> {
         if now < self.start {
             return Ok(Step::Wake(self.start.min(self.limit)));
         }
+        if matches!(self.state, State::New) && !pending.accepts(self.item) {
+            self.earliest_end = self.start;
+            return Ok(self.finish(self.start));
+        }
         // Exclusive pause subtracts suspended time before reaching this point.
         // Late joins skip expired areas. Retrying a decoder never rewinds cues.
         while let Some(cue) = self.item.cues.get(self.next_cue) {
@@ -434,7 +466,7 @@ impl<'a> Active<'a> {
             }
             self.next_cue += 1;
             if elapsed < cue.end && (!cue.wrapper || self.iteration == 0) {
-                pending.insert(Input::Traverse(cue.node), 0);
+                pending.signals.insert(Input::Traverse(cue.node), 0);
             }
         }
         let retrying = if let State::Retry(at) = self.state {
@@ -512,6 +544,29 @@ impl<'a> Active<'a> {
                             .with_context(|| format!("opening {src}"))?,
                     )
                 }
+                Kind::Edit(edit) => {
+                    // Invalid data references have no effect on timing.
+                    match pending.model().apply(edit) {
+                        Ok(mut mask) => {
+                            while mask != 0 {
+                                let index = mask.trailing_zeros() as usize;
+                                pending.signals.insert(Input::StateChange(index), 0);
+                                mask &= mask - 1;
+                            }
+                        }
+                        Err(error) => eprintln!("SMIL state: {error}"),
+                    }
+                    self.state = State::Holding;
+                    return Ok(self.complete(self.start));
+                }
+                Kind::Choice(items) => State::Seq {
+                    index: items
+                        .iter()
+                        .position(|i| pending.accepts(i))
+                        .unwrap_or(items.len()),
+                    cursor: self.start,
+                    child: None,
+                },
                 Kind::Seq(_) => State::Seq {
                     index: 0,
                     cursor: self.start,
@@ -579,16 +634,18 @@ impl<'a> Active<'a> {
                 cursor,
                 child,
             } => {
-                let Kind::Seq(items) = &self.item.kind else {
+                let choice = matches!(self.item.kind, Kind::Choice(_));
+                let (Kind::Seq(items) | Kind::Choice(items)) = &self.item.kind else {
                     unreachable!()
                 };
                 while let Some(item) = items.get(*index) {
+                    let next = if choice { None } else { items.get(*index + 1) };
                     let entering = child.is_none();
                     let active =
                         child.get_or_insert_with(|| Box::new(Self::new(item, *cursor, self.limit)));
                     if entering
                         && item.fill == Fill::Freeze
-                        && let Some(next) = items.get(*index + 1)
+                        && let Some(next) = next
                     {
                         active.visual_end = next
                             .begin
@@ -602,9 +659,7 @@ impl<'a> Active<'a> {
                     }
                     match active.step_inner(now, decoder, pending)? {
                         Step::Wake(t) => {
-                            if entering
-                                && let Some((url, text)) =
-                                    items.get(*index + 1).and_then(Item::first_source)
+                            if entering && let Some((url, text)) = next.and_then(Item::first_source)
                             {
                                 decoder.lookahead(url, text);
                             }
@@ -624,7 +679,7 @@ impl<'a> Active<'a> {
                             match item.fill {
                                 Fill::Transition => {
                                     self.gap.append(&mut active.held);
-                                    self.transition_end = items.get(*index + 1).and_then(|next| {
+                                    self.transition_end = next.and_then(|next| {
                                         let (Kind::Media { effects, .. }
                                         | Kind::Inline { effects, .. }) = &next.kind
                                         else {
@@ -645,6 +700,9 @@ impl<'a> Active<'a> {
                             *cursor = t;
                             *index += 1;
                             *child = None;
+                            if choice {
+                                break;
+                            }
                         }
                     }
                 }

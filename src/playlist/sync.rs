@@ -56,7 +56,8 @@ impl Index {
         }
         let mut begin = None;
         let mut end = None;
-        if let Some(base) = base
+        if item.guard.is_none()
+            && let Some(base) = base
             && let Time::Offset(delay) = item.begin
             && item.extra_times.is_empty()
         {
@@ -97,6 +98,11 @@ impl Index {
                 };
                 for child in items {
                     self.visit(child, items, child_scope, base, cutoff);
+                }
+            }
+            Kind::Choice(items) => {
+                for child in items {
+                    self.visit(child, items, child_scope, None, cutoff);
                 }
             }
             Kind::Priority(schedule) => {
@@ -186,7 +192,10 @@ impl Index {
 
 fn children(item: &mut Item, mut visit: impl FnMut(&mut Item)) {
     match &mut item.kind {
-        Kind::Seq(items) | Kind::Par(items, _) | Kind::Exclusive(items, _) => {
+        Kind::Choice(items)
+        | Kind::Seq(items)
+        | Kind::Par(items, _)
+        | Kind::Exclusive(items, _) => {
             for child in items {
                 visit(child);
             }
