@@ -184,6 +184,7 @@ struct Plane {
 }
 
 pub struct Scene {
+    pub info: crate::metadata::Info,
     pub link_labels: HashMap<roxmltree::NodeId, String>,
     pub areas: HashMap<roxmltree::NodeId, Vec<crate::area::Area>>,
     planes: Vec<Plane>,
@@ -196,6 +197,7 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             planes: vec![Plane::default()],
+            info: Default::default(),
             areas: HashMap::new(),
             link_labels: HashMap::new(),
             crops: HashMap::new(),
@@ -500,7 +502,7 @@ impl Layout {
         }
         for n in node
             .children()
-            .filter(Node::is_element)
+            .filter(crate::metadata::element)
             .filter(|n| Some(*n) != root && !is_point(n))
         {
             result.read_region(n, 0, 1)?;
@@ -526,7 +528,7 @@ impl Layout {
                 "duplicate region {key}"
             );
         }
-        for child in n.children().filter(Node::is_element) {
+        for child in n.children().filter(crate::metadata::element) {
             self.read_region(child, index, depth + 1)?;
         }
         Ok(())
@@ -658,7 +660,7 @@ impl Layout {
                 .with_context(|| format!("unknown region {name}"))?,
             None => 0,
         };
-        let moving = n.children().any(|c| {
+        let moving = n.children().filter(crate::metadata::element).any(|c| {
             c.has_tag_name("animateMotion")
                 || (index != 0
                     && c.attribute("attributeName")

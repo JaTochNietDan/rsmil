@@ -66,7 +66,7 @@ impl Points {
             "reserved or duplicate regPoint {id}"
         );
         ensure!(
-            !n.children().any(|c| c.is_element()),
+            !n.children().any(|c| crate::metadata::element(&c)),
             "regPoint must be empty"
         );
         let (x, dx) = coordinate(n, "left", "right")?;

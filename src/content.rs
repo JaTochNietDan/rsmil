@@ -68,7 +68,7 @@ impl Tests {
     }
 
     pub fn declare(&mut self, node: Node) -> Result<()> {
-        for test in node.children().filter(Node::is_element) {
+        for test in node.children().filter(crate::metadata::element) {
             ensure!(
                 test.tag_name().name() == "customTest"
                     && test.tag_name().namespace() == node.tag_name().namespace(),
@@ -155,7 +155,7 @@ impl Tests {
 
     pub fn children<'a, 'input>(&self, parent: Node<'a, 'input>) -> Result<Vec<Node<'a, 'input>>> {
         let mut nodes = Vec::new();
-        for mut node in parent.children().filter(Node::is_element) {
+        for mut node in parent.children().filter(crate::metadata::element) {
             if !self.accepts(node) {
                 continue;
             }
@@ -165,7 +165,7 @@ impl Tests {
                 crate::playlist::attributes(node, &["allowReorder"])?;
                 let Some(choice) = node
                     .children()
-                    .filter(Node::is_element)
+                    .filter(crate::metadata::element)
                     .find(|n| self.accepts(*n))
                 else {
                     break;

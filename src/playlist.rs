@@ -181,7 +181,20 @@ pub enum Kind {
 
 pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
     for a in node.attributes() {
-        if a.namespace() == Some(resources::XML_BASE.0) && a.name() == resources::XML_BASE.1 {
+        if a.namespace() == Some(resources::XML_BASE.0) && matches!(a.name(), "base" | "lang")
+            || a.namespace().is_none()
+                && matches!(
+                    a.name(),
+                    "title"
+                        | "alt"
+                        | "longdesc"
+                        | "label"
+                        | "class"
+                        | "author"
+                        | "abstract"
+                        | "copyright"
+                )
+        {
             continue;
         }
         if a.namespace().is_none()
@@ -290,13 +303,13 @@ pub fn parse_scene(
     // The declared profile is metadata. The individual elements and
     // attributes still pass through the normal feature checks.
     let mut body = None;
-    let mut refresh_seconds = None;
+    let (info, refresh_seconds) = crate::metadata::Info::read(root)?;
     let mut saw_head = false;
     let mut layout = None;
     let mut styles = crate::smil_text::Styles::default();
     let mut transitions = crate::transition::Classes::default();
     let mut tests = crate::content::Tests::device();
-    for n in root.children().filter(Node::is_element) {
+    for n in root.children().filter(crate::metadata::element) {
         ensure!(
             n.tag_name().namespace() == root.tag_name().namespace(),
             "unexpected namespace"
@@ -305,7 +318,7 @@ pub fn parse_scene(
             "head" if !saw_head && body.is_none() => {
                 saw_head = true;
                 attributes(n, &[])?;
-                for meta in n.children().filter(Node::is_element) {
+                for meta in n.children().filter(crate::metadata::element) {
                     ensure!(
                         meta.tag_name().namespace() == root.tag_name().namespace(),
                         "unexpected head namespace"
@@ -328,29 +341,7 @@ pub fn parse_scene(
                         styles.regions(meta);
                         continue;
                     }
-                    ensure!(
-                        meta.tag_name().name() == "meta"
-                            && !meta.children().any(|c| c.is_element()),
-                        "unsupported head element <{}>",
-                        meta.tag_name().name()
-                    );
-                    if !meta
-                        .attribute("http-equiv")
-                        .is_some_and(|s| s.eq_ignore_ascii_case("refresh"))
-                    {
-                        continue;
-                    }
-                    ensure!(
-                        refresh_seconds.is_none() && !meta.children().any(|c| c.is_element()),
-                        "invalid or duplicate Refresh meta"
-                    );
-                    refresh_seconds = Some(
-                        meta.attribute("content")
-                            .context("Refresh requires content in seconds")?
-                            .trim()
-                            .parse::<u32>()
-                            .context("invalid Refresh seconds")?,
-                    );
+                    bail!("unsupported head element <{}>", meta.tag_name().name());
                 }
             }
             "body" if body.is_none() => body = Some(n),
@@ -359,22 +350,21 @@ pub fn parse_scene(
     }
     let body = body.context("missing body")?;
     let mut media_ids = HashMap::new();
-    for n in body.descendants().filter(|n| {
-        n.is_element()
-            && matches!(
-                n.tag_name().name(),
-                "img"
-                    | "video"
-                    | "audio"
-                    | "ref"
-                    | "text"
-                    | "textstream"
-                    | "smilText"
-                    | "brush"
-                    | "area"
-                    | "anchor"
-                    | "a"
-            )
+    for n in crate::metadata::elements(body).filter(|n| {
+        matches!(
+            n.tag_name().name(),
+            "img"
+                | "video"
+                | "audio"
+                | "ref"
+                | "text"
+                | "textstream"
+                | "smilText"
+                | "brush"
+                | "area"
+                | "anchor"
+                | "a"
+        )
     }) {
         if let Some(id) = n
             .attribute("id")
@@ -398,6 +388,7 @@ pub fn parse_scene(
     };
     let mut root = item(body, &mut context, false, 0, None)?;
     root.refresh_seconds = refresh_seconds;
+    context.layout.scene.info = info;
     let mut links = HashMap::new();
     let mut bound = std::collections::HashSet::new();
     for area in context.layout.scene.areas.values().flatten() {
@@ -435,7 +426,7 @@ pub fn parse_scene(
     }
     if !links.is_empty() {
         let mut seen = std::collections::HashSet::new();
-        for n in body.descendants().filter(Node::is_element) {
+        for n in crate::metadata::elements(body) {
             if let Some(id) = n
                 .attribute("id")
                 .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
@@ -530,7 +521,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 "unsupported priority policy {key}"
             );
         }
-        let sequences: Vec<_> = class.children().filter(Node::is_element).collect();
+        let sequences: Vec<_> = class.children().filter(crate::metadata::element).collect();
         let [seq] = sequences.as_slice() else {
             bail!("expected one sequence per priority class")
         };
@@ -728,7 +719,7 @@ fn item(
             ],
         )?;
         ensure!(
-            !n.children().any(|c| c.is_element()),
+            !n.children().any(|c| crate::metadata::element(&c)),
             "unsupported prefetch child"
         );
         // Honor whole-resource hints; partial and bandwidth-limited hints can
@@ -888,7 +879,7 @@ fn item(
             // BasicMedia permits an absent src. Its intrinsic duration is zero,
             // but explicit timing and sibling references still participate.
             ensure!(
-                !n.children().any(|c| c.is_element()),
+                !n.children().any(|c| crate::metadata::element(&c)),
                 "unsupported child of source-free media"
             );
             Kind::Seq(Vec::new())
@@ -896,7 +887,7 @@ fn item(
     } else if name == "excl"
         && n.children()
             .filter(|c| c.has_tag_name("priorityClass"))
-            .flat_map(|c| c.children())
+            .flat_map(|c| c.children().filter(crate::metadata::element))
             .any(|c| {
                 c.attribute("begin")
                     .is_some_and(|v| v.starts_with("wallclock(R/"))

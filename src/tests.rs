@@ -2333,3 +2333,48 @@ fn replay_pacing_keeps_immediate_failures_recoverable() {
     assert_eq!(replay_wait(20, ms(100), false), Some(Duration::ZERO));
     assert_eq!(replay_wait(1200, ms(1200), true), Some(Duration::ZERO));
 }
+
+#[test]
+fn metadata_payloads_never_become_playable_content_or_link_targets() {
+    let xml = r##"<smil xmlns="http://www.w3.org/ns/SMIL" version="3.0" xml:lang="en" title="Lobby">
+    <metadata><body><img src="not-media"/></body></metadata>
+    <head><layout><metadata><region id="ticker"/></metadata>
+        <region id="ticker"><metadata><img/></metadata></region>
+    </layout></head>
+    <body class="sign"><par dur="3s">
+      <metadata><video id="offer" src="file:///never"/><img id="hot"/><meta name="title"/></metadata>
+      <switch><meta name="title" content="Switch"/>
+        <img id="hot" title="Menu" alt="Today's menu" label="menu-detail.smil" longdesc="description.txt" region="ticker" src="menu.png" dur="3s">
+          <metadata attributeName="soundLevel"><animate attributeName="left"/></metadata>
+          <area href="#offer"><metadata><area href="#bad"/></metadata></area>
+          <set attributeName="mediaOpacity" to="50%" dur="1s"><meta name="title" content="Fade"/></set>
+        </img>
+      </switch>
+      <img id="offer" begin="indefinite" src="offer.png" dur="1s"/>
+      <brush begin="hot.activateEvent" dur="1s"/>
+    </par></body></smil>"##;
+    let (root, scene) = playlist::parse_scene(
+        xml,
+        &Url::parse("https://example.org/main.smil").unwrap(),
+        epoch(),
+    )
+    .unwrap();
+    assert_eq!(scene.info.title, "Lobby");
+    assert_eq!(
+        root.first_resource().unwrap().as_str(),
+        "https://example.org/menu.png"
+    );
+    assert_eq!(scene.areas.len(), 1);
+    let d = Fake::default();
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(3000));
+    assert_eq!(d.starts.borrow().len(), 1);
+    a.input(
+        timing::Input::Activate(scene.areas.values().next().unwrap()[0].node),
+        400,
+    );
+    assert_eq!(settle(&mut a, &d, 400), Step::Wake(1400));
+    assert_eq!(d.starts.borrow()[1].0, "https://example.org/offer.png");
+    assert!(parse(r#"<par><metadata><img id="ghost"/></metadata><img src="x" begin="ghost.activateEvent"/></par>"#).is_err());
+    assert!(parse(r#"<x:metadata xmlns:x="urn:not-smil"/>"#).is_err());
+}

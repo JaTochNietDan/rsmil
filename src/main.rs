@@ -7,6 +7,7 @@ mod downloads;
 mod gui;
 mod layout;
 mod media;
+mod metadata;
 mod player;
 mod playlist;
 mod priority;
@@ -94,8 +95,12 @@ fn main() -> Result<()> {
     if check {
         let cache = cache::Cache::open(cache_dir, cache_size)?;
         let document = source::load(path.as_os_str(), &cache, false)?;
-        playlist::parse(&document.0, &document.1, Utc::now())?;
+        let (_, scene) = playlist::parse_scene(&document.0, &document.1, Utc::now())?;
         println!("Valid rsmil playlist");
+        let summary = scene.info.summary();
+        if !summary.is_empty() {
+            println!("{summary}");
+        }
         return Ok(());
     }
     let continuous = !headless && !once;
@@ -108,6 +113,7 @@ fn main() -> Result<()> {
             interrupted.store(true, Ordering::Relaxed);
             let _ = interrupt_wake.try_send(());
         })?;
+        let mut announced = metadata::Info::default();
         supervise(continuous, &stopped, &rx, Duration::from_secs(5), |retry| {
             let cache = cache::Cache::open(cache_dir.clone(), cache_size)?;
             let decoder = media::Engine::new(
@@ -141,6 +147,10 @@ fn main() -> Result<()> {
                 let inputs = display
                     .as_ref()
                     .map(|view| view.install(scene.clone(), &playlist, tx.clone()));
+                if controller && announced != scene.info {
+                    eprintln!("RSMIL_INFO {}", serde_json::to_string(&scene.info)?);
+                    announced = scene.info.clone();
+                }
                 if !ready && controller {
                     eprintln!("RSMIL_READY");
                     ready = true;

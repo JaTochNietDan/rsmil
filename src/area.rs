@@ -183,7 +183,7 @@ impl Area {
         for n in parent.children().filter(|&n| is_area(n)) {
             ensure!(
                 n.tag_name().namespace() == parent.tag_name().namespace()
-                    && !n.children().any(|c| c.is_element()),
+                    && !n.children().any(|c| crate::metadata::element(&c)),
                 "expected empty SMIL area"
             );
             crate::playlist::attributes(

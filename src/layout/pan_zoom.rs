@@ -77,7 +77,9 @@ impl PanZoom {
             .or(default);
         let mut motion = n
             .children()
-            .filter(|c| c.is_element() && c.attribute("attributeName") == Some("panZoom"))
+            .filter(|c| {
+                crate::metadata::element(c) && c.attribute("attributeName") == Some("panZoom")
+            })
             .map(|c| Track::parse_delta(c, Area::parse, |v| Area::coordinates(v, true)))
             .collect::<Result<Vec<_>>>()?;
         if motion.is_empty() && area.is_none() {

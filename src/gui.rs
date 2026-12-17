@@ -49,6 +49,7 @@ pub fn open() -> Result<()> {
 
 #[derive(Default, Clone)]
 struct PlaybackStatus {
+    info: crate::metadata::Info,
     visible: bool,
     loaded: bool,
     failure: Option<String>,
@@ -72,6 +73,13 @@ impl PlaybackStatus {
             "RSMIL_CACHE_BYPASS" => self.cache_warning = Some(std::time::Instant::now()),
             "RSMIL_MEDIA_ERROR" => self.media_warning = Some(std::time::Instant::now()),
             _ => {
+                if let Some(json) = line.strip_prefix("RSMIL_INFO ") {
+                    let Ok(info) = serde_json::from_str(json) else {
+                        return false;
+                    };
+                    self.info = info;
+                    return true;
+                }
                 let Some(message) = line.strip_prefix("RSMIL_RETRY ") else {
                     return false;
                 };
@@ -353,6 +361,18 @@ impl eframe::App for Window {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading(RichText::new("RSMIL Player").size(26.).strong());
+                    if let Some(status) = playback.as_ref() {
+                        let byline = status.info.byline();
+                        let line = if byline.is_empty() {
+                            &status.info.description
+                        } else {
+                            &byline
+                        };
+                        if !line.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(line).color(accent)).truncate())
+                                .on_hover_text(status.info.summary());
+                        }
+                    }
                     if !active
                         && let Some(path) =
                             ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
@@ -508,6 +528,25 @@ mod tests {
         s.receive("RSMIL_IDLE");
         assert!(s.message(now).0.contains("Waiting"));
         assert!(!s.receive("unrelated decoder diagnostic"));
+    }
+
+    #[test]
+    fn controller_metadata_changes_do_not_clear_playback_warnings() {
+        let mut s = PlaybackStatus::default();
+        for line in [
+            "RSMIL_READY",
+            "RSMIL_VISIBLE",
+            "RSMIL_STALE",
+            r#"RSMIL_INFO {"title":"Brunch","creator":"Kitchen","description":"Fresh"}"#,
+        ] {
+            assert!(s.receive(line));
+        }
+        assert_eq!(s.info.byline(), "Brunch · Kitchen");
+        assert!(!s.receive("RSMIL_INFO malformed"));
+        assert_eq!(s.info.title, "Brunch");
+        assert!(s.receive(r#"RSMIL_INFO {"title":"","creator":"","description":""}"#));
+        assert!(s.info.byline().is_empty());
+        assert!(s.message(Instant::now()).0.contains("Refresh failed"));
     }
 
     #[test]

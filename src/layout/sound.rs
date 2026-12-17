@@ -105,10 +105,9 @@ impl Sound {
         let inherited = region.sound_db;
         let channel = Channel::resolve(n, region.channel)?;
         let mut routing = Vec::new();
-        for c in n
-            .children()
-            .filter(|c| c.is_element() && c.attribute("attributeName") == Some("soundAlign"))
-        {
+        for c in n.children().filter(|c| {
+            crate::metadata::element(c) && c.attribute("attributeName") == Some("soundAlign")
+        }) {
             ensure!(
                 c.has_tag_name("set")
                     || (c.has_tag_name("animate") && c.attribute("calcMode") == Some("discrete")),
@@ -123,10 +122,9 @@ impl Sound {
             .transpose()?
             .unwrap_or(Level::Db(0.));
         let mut tracks = Vec::new();
-        for c in n
-            .children()
-            .filter(|c| c.is_element() && c.attribute("attributeName") == Some("soundLevel"))
-        {
+        for c in n.children().filter(|c| {
+            crate::metadata::element(c) && c.attribute("attributeName") == Some("soundLevel")
+        }) {
             ensure!(
                 matches!(c.tag_name().name(), "animate" | "set"),
                 "invalid soundLevel animation"

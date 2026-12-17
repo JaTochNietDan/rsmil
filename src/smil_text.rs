@@ -122,7 +122,7 @@ fn align(s: &str) -> Result<Align> {
 
 impl<'a, 'input> Styles<'a, 'input> {
     pub fn regions(&mut self, layout: Node<'a, 'input>) {
-        for n in layout.descendants().filter(|n| n.has_tag_name("region")) {
+        for n in crate::metadata::elements(layout).filter(|n| n.has_tag_name("region")) {
             for key in [
                 n.attribute("id"),
                 n.attribute(("http://www.w3.org/XML/1998/namespace", "id")),
@@ -137,7 +137,7 @@ impl<'a, 'input> Styles<'a, 'input> {
     }
 
     pub fn read(&mut self, root: Node<'a, 'input>) -> Result<()> {
-        for n in root.children().filter(Node::is_element) {
+        for n in root.children().filter(crate::metadata::element) {
             ensure!(
                 n.tag_name().name() == "textStyle"
                     && n.tag_name().namespace() == root.tag_name().namespace(),
@@ -431,7 +431,7 @@ impl Text {
                 self.push(value, style);
                 continue;
             }
-            if !child.is_element() {
+            if !crate::metadata::element(&child) {
                 continue;
             }
             ensure!(
@@ -737,6 +737,20 @@ mod tests {
         ] {
             assert!(external.decode(invalid, view).is_err());
         }
+    }
+
+    #[test]
+    fn metadata_does_not_add_text_cues_or_override_region_styles() {
+        let doc=Document::parse(r#"<root><layout><region id="strip" textColor="red"/><metadata><region id="strip" textColor="blue"/></metadata></layout>
+        <smilText region="strip">Tea<metadata><clear begin="9s"/>Hidden</metadata><br/><span><meta name="title" content="Hidden"/>Coffee</span></smilText></root>"#).unwrap();
+        let root = doc.root_element();
+        let mut styles = Styles::default();
+        styles.regions(root.first_element_child().unwrap());
+        let text = Text::parse(root.last_element_child().unwrap(), &styles).unwrap();
+        let (job, next) = text.job(0, 300., 1.);
+        assert_eq!(job.text, "Tea\nCoffee");
+        assert_eq!(job.sections[0].format.color, Color32::RED);
+        assert_eq!(next, None);
     }
 
     #[test]

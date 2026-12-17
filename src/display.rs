@@ -133,6 +133,7 @@ impl Display {
         playlist.inputs(&mut triggers);
         let router = (!triggers.is_empty()).then(|| Router::new(triggers, send, wake));
         let mut state = self.state.lock().unwrap();
+        let title = (state.scene.info.title != scene.info.title).then(|| scene.info.window_title());
         *state = State {
             run: state.run.wrapping_add(1),
             scene,
@@ -140,6 +141,10 @@ impl Display {
             router,
         };
         drop(state);
+        if let Some(title) = title {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
         self.ctx.request_repaint();
         receive
     }

@@ -95,7 +95,7 @@ impl<T: Copy> Track<T> {
         ensure!(
             (motion || filter || matches!(n.tag_name().name(), "animate" | "animateColor" | "set"))
                 && n.tag_name().namespace() == n.parent_element().unwrap().tag_name().namespace()
-                && !n.children().any(|c| c.is_element()
+                && !n.children().any(|c| crate::metadata::element(&c)
                     || c.is_text() && !c.text().unwrap_or_default().trim().is_empty()),
             "expected an empty animation element"
         );
@@ -591,7 +591,7 @@ fn sample_color(tracks: &[Track<Color32>], time: Tick, base: Color32) -> (Color3
 impl Styles {
     pub fn parse(n: Node, media: Option<MediaType>) -> Result<Option<Self>> {
         let mut styles = Self::default();
-        for child in n.children().filter(Node::is_element) {
+        for child in n.children().filter(crate::metadata::element) {
             let tag = child.tag_name().name();
             if tag == "animateMotion" || crate::area::is_area(child) {
                 continue;
