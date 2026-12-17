@@ -71,7 +71,7 @@ def add_plugins(prefix, names):
 
 copy_native(Path("target/release/rsmil"), bundle / "rsmil-bin")
 add_plugins(good, """app coreelements typefindfunctions playback autodetect
-    audioconvert audioresample volume audioparsers osxaudio osxvideo opengl
+    audioconvert audioresample volume audiofx audioparsers osxaudio osxvideo opengl
     videoconvertscale videofilter deinterlace matroska vpx jpeg png isomp4 wavparse opus vorbis ogg
     imagefreeze soup""")
 add_plugins(bad, "applemedia videoparsersbad")

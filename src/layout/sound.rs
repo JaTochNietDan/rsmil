@@ -54,7 +54,41 @@ pub(super) fn region_level(parent: f64, n: Node) -> Result<f64> {
             .map_or(0., Level::db))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Channel {
+    Left,
+    Right,
+    #[default]
+    Both,
+}
+
+impl Channel {
+    fn parse(s: &str) -> Result<Self> {
+        Ok(match s.trim() {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "both" => Self::Both,
+            _ => bail!("invalid soundAlign {s}"),
+        })
+    }
+    pub(super) fn resolve(n: Node, default: Self) -> Result<Self> {
+        Ok(n.attribute("soundAlign")
+            .map(Self::parse)
+            .transpose()?
+            .unwrap_or(default))
+    }
+    fn position(self) -> [f32; 1] {
+        [match self {
+            Self::Left => -1.,
+            Self::Both => 0.,
+            Self::Right => 1.,
+        }]
+    }
+}
+
 pub struct Sound {
+    channel: Channel,
+    routing: Vec<Track<Channel>>,
     inherited: f64,
     base: Level,
     tracks: Vec<Track<Level>>,
@@ -63,7 +97,22 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub fn parse(n: Node, inherited: f64, clip: Tick) -> Result<Option<Arc<Self>>> {
+    pub fn parse(n: Node, region: super::Region, clip: Tick) -> Result<Option<Arc<Self>>> {
+        let inherited = region.sound_db;
+        let channel = Channel::resolve(n, region.channel)?;
+        let mut routing = Vec::new();
+        for c in n
+            .children()
+            .filter(|c| c.is_element() && c.attribute("attributeName") == Some("soundAlign"))
+        {
+            ensure!(
+                c.has_tag_name("set")
+                    || (c.has_tag_name("animate") && c.attribute("calcMode") == Some("discrete")),
+                "soundAlign requires set or discrete animation"
+            );
+            routing.push(Track::parse(c, Channel::parse)?);
+        }
+        Track::sort(&mut routing);
         let base = n
             .attribute("soundLevel")
             .map(Level::parse)
@@ -87,17 +136,41 @@ impl Sound {
                 Ok(level)
             })?);
         }
-        if tracks.is_empty() && inherited + base.db() == 0. {
+        if channel == Channel::Both
+            && routing.is_empty()
+            && tracks.is_empty()
+            && inherited + base.db() == 0.
+        {
             return Ok(None);
         }
         Track::sort(&mut tracks);
         Ok(Some(Arc::new(Self {
+            channel,
+            routing,
             inherited,
             base,
             tracks,
             decibels: decibels.get(),
             clip,
         })))
+    }
+
+    pub fn routes_channels(&self) -> bool {
+        self.channel != Channel::Both || !self.routing.is_empty()
+    }
+
+    pub fn position(&self, time: Tick) -> f32 {
+        Track::stack(
+            &self.routing,
+            time,
+            self.channel.position(),
+            Channel::position,
+        )
+        .0[0]
+    }
+
+    pub fn routing_animated(&self) -> bool {
+        !self.routing.is_empty()
     }
 
     pub fn animated(&self) -> bool {

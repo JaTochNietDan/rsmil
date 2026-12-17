@@ -37,7 +37,8 @@ pub struct Region {
     bounds: Option<Rect>,
     pub z: i32,
     pub fit: Fit,
-    pub sound_db: f64,
+    sound_db: f64,
+    channel: sound::Channel,
     pub media_opacity: Option<f32>,
     pub index: usize,
     clip: Option<Rect>,
@@ -411,6 +412,11 @@ impl Layout {
             z: match n.attribute("z-index") {
                 Some("auto") | None => 0,
                 Some(v) => v.parse().context("invalid region z-index")?,
+            },
+            channel: if dynamic {
+                p.channel
+            } else {
+                sound::Channel::resolve(n, Default::default())?
             },
             sound_db: if dynamic {
                 p.sound_db

@@ -690,6 +690,7 @@ fn item(
                 "mediaAlign",
                 "panZoom",
                 "soundLevel",
+                "soundAlign",
                 "popName",
                 "popFileName",
                 "popTags",
@@ -719,12 +720,12 @@ fn item(
         let region = context.layout.resolve(n)?;
         let sound = if name == "img" {
             ensure!(
-                !n.has_attribute("soundLevel"),
-                "soundLevel requires audio or video"
+                !n.has_attribute("soundLevel") && !n.has_attribute("soundAlign"),
+                "soundLevel and soundAlign require audio or video"
             );
             None
         } else {
-            crate::layout::Sound::parse(n, region.sound_db, clip)?
+            crate::layout::Sound::parse(n, region, clip)?
         };
         Kind::Media {
             sound,

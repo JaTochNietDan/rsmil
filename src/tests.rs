@@ -1459,3 +1459,42 @@ fn sound_validation_rejects_invalid_units_and_unrelated_audio_children() {
     );
     assert!(parse(r#"<img src="a" soundLevel="100%"/>"#).is_err());
 }
+
+#[test]
+fn region_sound_alignment_is_inherited_and_overridden_by_media() {
+    let xml = r#"<smil><head><layout><region id="r" soundAlign="right"/></layout></head>
+    <body><audio src="a" region="r"/><video src="b" region="r" width="50%" soundAlign="left"/>
+    <audio src="c" region="r" soundAlign="both"/>
+    <audio src="d" region="r"><animate attributeName="soundAlign" values="both;left;right" calcMode="discrete" dur="3s"/></audio>
+    </body></smil>"#;
+    let root = playlist::parse(xml, &Url::parse("file:///audio.smil").unwrap(), epoch()).unwrap();
+    let playlist::Kind::Seq(items) = root.kind else {
+        panic!()
+    };
+    let sound = |i: usize| {
+        let playlist::Kind::Media { sound, .. } = &items[i].kind else {
+            panic!()
+        };
+        sound.as_ref()
+    };
+    assert_eq!(sound(0).unwrap().position(0), 1.);
+    assert_eq!(sound(1).unwrap().position(0), -1.);
+    assert!(sound(2).is_none());
+    let track = sound(3).unwrap();
+    assert_eq!(track.position(0), 0.);
+    assert_eq!(track.position(1000), -1.);
+    assert_eq!(track.position(2000), 1.);
+    assert_eq!(track.position(3000), 1.);
+}
+
+#[test]
+fn sound_alignment_rejects_unknown_channels_and_interpolation() {
+    for body in [
+        r#"<audio src="v" soundAlign="center"/>"#,
+        r#"<img src="v" soundAlign="left"/>"#,
+        r#"<video src="v"><set attributeName="soundAlign" to="surround"/></video>"#,
+        r#"<audio src="v"><animate attributeName="soundAlign" dur="1s" from="left" to="right"/></audio>"#,
+    ] {
+        assert!(parse(body).is_err(), "{body}");
+    }
+}

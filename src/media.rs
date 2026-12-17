@@ -477,45 +477,93 @@ fn configure_audio(
             "video+audio+text+soft-volume+buffering+deinterlace+soft-colorbalance+force-filters"
         };
         element.set_property_from_str("flags", flags);
-        element.set_property("audio-filter", volume_filter(sound, offset)?);
+        element.set_property("audio-filter", audio_filter(sound, offset)?);
     } else if media_type == MediaType::Audio {
         element.set_property_from_str("flags", "audio+soft-volume");
     }
     Ok(())
 }
 
-// Apply changes to decoded PCM in stream time, before the audio sink queues
-// samples. No polling timer or system mixer access is needed.
-fn volume_filter(
-    sound: std::sync::Arc<crate::layout::Sound>,
-    offset: Tick,
-) -> Result<gst::Element> {
-    let filter = gst::ElementFactory::make("volume")
-        .property("volume", sound.gain(offset))
+fn audio_filter(sound: std::sync::Arc<crate::layout::Sound>, offset: Tick) -> Result<gst::Element> {
+    let route = sound.routes_channels();
+    let gain = sound.gain(offset);
+    let volume = gst::ElementFactory::make("volume")
+        .property("volume", gain)
         .build()?;
     if sound.animated() {
-        let sink = filter.static_pad("sink").context("missing volume input")?;
-        let weak = filter.downgrade();
-        let last = std::sync::atomic::AtomicU64::new(sound.gain(offset).to_bits());
-        sink.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-            if let Some(pts) = info.buffer().and_then(|b| b.pts())
-                && let Some(segment) = pad.sticky_event::<gst::event::Segment>(0)
-                && let Some(segment) = segment.segment().downcast_ref::<gst::ClockTime>()
-                && let Some(time) = segment.to_stream_time(pts)
-                && let Some(volume) = weak.upgrade()
-            {
-                let t = (time.mseconds() as Tick).saturating_sub(sound.clip).max(0);
-                let gain = sound.gain(t);
-                if last.swap(gain.to_bits(), std::sync::atomic::Ordering::Relaxed) != gain.to_bits()
-                {
-                    volume.set_property("volume", gain);
-                }
-            }
-            gst::PadProbeReturn::Ok
-        })
-        .context("installing soundLevel envelope")?;
+        let envelope = sound.clone();
+        automate(
+            &volume,
+            sound.clip,
+            gain,
+            move |t| envelope.gain(t),
+            |filter, v| filter.set_property("volume", v),
+        )?;
     }
-    Ok(filter)
+    if !route {
+        return Ok(volume);
+    }
+    // Simple panning silences the opposite source channel instead of mixing
+    // its content into the selected one. Mono is expanded to stereo.
+    let convert = gst::ElementFactory::make("audioconvert").build()?;
+    let position = sound.position(offset);
+    let pan = gst::ElementFactory::make("audiopanorama")
+        .property_from_str("method", "simple")
+        .property("panorama", position)
+        .build()?;
+    if sound.routing_animated() {
+        automate(
+            &pan,
+            sound.clip,
+            position,
+            move |t| sound.position(t),
+            |filter, v| filter.set_property("panorama", v),
+        )?;
+    }
+    let bin = gst::Bin::new();
+    bin.add_many([&convert, &pan, &volume])?;
+    gst::Element::link_many([&convert, &pan, &volume])?;
+    for (element, name) in [(&convert, "sink"), (&volume, "src")] {
+        let pad = element
+            .static_pad(name)
+            .context("missing audio filter pad")?;
+        bin.add_pad(&gst::GhostPad::builder_with_target(&pad)?.name(name).build())?;
+    }
+    Ok(bin.upcast())
+}
+
+// Apply changes to decoded PCM in stream time, before the audio sink queues
+// samples. No polling timer or system mixer access is needed.
+fn automate<T: Into<f64> + Copy>(
+    filter: &gst::Element,
+    clip: Tick,
+    initial: T,
+    sample: impl Fn(Tick) -> T + Send + Sync + 'static,
+    apply: impl Fn(&gst::Element, T) + Send + Sync + 'static,
+) -> Result<()> {
+    let sink = filter
+        .static_pad("sink")
+        .context("missing audio filter input")?;
+    let weak = filter.downgrade();
+    let last = std::sync::atomic::AtomicU64::new(initial.into().to_bits());
+    sink.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        if let Some(pts) = info.buffer().and_then(|b| b.pts())
+            && let Some(segment) = pad.sticky_event::<gst::event::Segment>(0)
+            && let Some(segment) = segment.segment().downcast_ref::<gst::ClockTime>()
+            && let Some(time) = segment.to_stream_time(pts)
+            && let Some(filter) = weak.upgrade()
+        {
+            let t = (time.mseconds() as Tick).saturating_sub(clip).max(0);
+            let value = sample(t);
+            let bits = value.into().to_bits();
+            if last.swap(bits, std::sync::atomic::Ordering::Relaxed) != bits {
+                apply(&filter, value);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    })
+    .context("installing audio envelope")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -531,37 +579,40 @@ mod tests {
         assert_eq!(deadline.get(), Some(now + Duration::from_secs(1)));
         assert!(watch_progress(&deadline, earlier, now + Duration::from_secs(1)).is_err());
     }
-    #[test]
-    fn playbin_filters_pcm_at_clip_relative_timestamps() -> Result<()> {
+    // One second of constant PCM. Only an appsink receives the samples.
+    fn decoded_pcm<const N: usize>(
+        input: &[i16],
+        xml: &str,
+        clip: Tick,
+    ) -> Result<Vec<(u64, [i16; N])>> {
         gst::init()?;
-        // One second of constant mono PCM. Only an appsink receives the samples.
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("levels.wav");
+        let channels = input.len() as u16;
+        let bytes = 96000 * u32::from(channels);
         let mut wav = b"RIFF".to_vec();
-        wav.extend(96036u32.to_le_bytes());
+        wav.extend((bytes + 36).to_le_bytes());
         wav.extend(b"WAVEfmt ");
         wav.extend(16u32.to_le_bytes());
-        wav.extend([1, 0, 1, 0]);
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(channels.to_le_bytes());
         wav.extend(48000u32.to_le_bytes());
-        wav.extend(96000u32.to_le_bytes());
-        wav.extend([2, 0, 16, 0]);
+        wav.extend(bytes.to_le_bytes());
+        wav.extend((2 * channels).to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
         wav.extend(b"data");
-        wav.extend(96000u32.to_le_bytes());
-        wav.extend(8192i16.to_le_bytes().repeat(48000));
+        wav.extend(bytes.to_le_bytes());
+        let frame: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+        wav.extend(frame.repeat(48000));
         std::fs::write(&file, wav)?;
-        let doc = roxmltree::Document::parse(
-            r#"<audio soundLevel="50%">
-            <set attributeName="soundLevel" begin="200ms" dur="200ms" to="0%"/>
-            <set attributeName="soundLevel" begin="400ms" to="200%"/>
-        </audio>"#,
-        )?;
-        let sound = crate::layout::Sound::parse(doc.root_element(), 0., 200)?.unwrap();
+        let doc = roxmltree::Document::parse(xml)?;
+        let sound = crate::layout::Sound::parse(doc.root_element(), Default::default(), clip)?;
         let sink = gstreamer_app::AppSink::builder()
             .sync(false)
             .caps(
                 &gst::Caps::builder("audio/x-raw")
                     .field("format", "S16LE")
-                    .field("channels", 1i32)
+                    .field("channels", N as i32)
                     .build(),
             )
             .build();
@@ -569,7 +620,7 @@ mod tests {
             .property("uri", Url::from_file_path(file).unwrap().as_str())
             .property("audio-sink", &sink)
             .build()?;
-        configure_audio(&player, MediaType::Audio, Some(sound), 0)?;
+        configure_audio(&player, MediaType::Audio, sound, 0)?;
         let mut levels = Vec::new();
         player.set_state(gst::State::Playing)?;
         player.state(gst::ClockTime::from_seconds(3)).0?;
@@ -578,12 +629,25 @@ mod tests {
             let bytes = buffer.map_readable()?;
             levels.push((
                 buffer.pts().unwrap().mseconds(),
-                i16::from_le_bytes([bytes[0], bytes[1]]),
+                std::array::from_fn(|i| i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])),
             ));
         }
         player.set_state(gst::State::Null)?;
         assert!(levels.len() >= 5, "{levels:?}");
-        for &(time, level) in &levels {
+        Ok(levels)
+    }
+
+    #[test]
+    fn playbin_filters_pcm_at_clip_relative_timestamps() -> Result<()> {
+        let levels = decoded_pcm::<1>(
+            &[8192],
+            r#"<audio soundLevel="50%">
+            <set attributeName="soundLevel" begin="200ms" dur="200ms" to="0%"/>
+            <set attributeName="soundLevel" begin="400ms" to="200%"/>
+        </audio>"#,
+            200,
+        )?;
+        for &(time, [level]) in &levels {
             assert_eq!(
                 level,
                 match time {
@@ -594,7 +658,43 @@ mod tests {
                 "{levels:?}"
             );
         }
-        assert!(levels.iter().any(|v| v.1 == 0) && levels.iter().any(|v| v.1 == 16384));
+        assert!(levels.iter().any(|v| v.1 == [0]) && levels.iter().any(|v| v.1 == [16384]));
+        Ok(())
+    }
+
+    #[test]
+    fn mono_routes_to_either_stereo_channel() -> Result<()> {
+        for (direction, expected) in [("left", [8192, 0]), ("right", [0, 8192])] {
+            let levels =
+                decoded_pcm::<2>(&[8192], &format!(r#"<audio soundAlign="{direction}"/>"#), 0)?;
+            assert!(levels.iter().all(|v| v.1 == expected), "{levels:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stereo_routing_discards_opposite_channel_and_combines_with_gain() -> Result<()> {
+        let levels = decoded_pcm::<2>(
+            &[8192, -4096],
+            r#"<audio soundAlign="left" soundLevel="50%">
+        <set attributeName="soundAlign" begin="200ms" dur="200ms" to="right"/>
+        <set attributeName="soundLevel" begin="400ms" dur="200ms" to="0%"/>
+        <set attributeName="soundAlign" begin="600ms" to="both"/>
+        </audio>"#,
+            0,
+        )?;
+        for &(time, frame) in &levels {
+            assert_eq!(
+                frame,
+                match time {
+                    0..200 => [4096, 0],
+                    200..400 => [0, -2048],
+                    400..600 => [0, 0],
+                    _ => [4096, -2048],
+                },
+                "{levels:?}"
+            );
+        }
         Ok(())
     }
 }
