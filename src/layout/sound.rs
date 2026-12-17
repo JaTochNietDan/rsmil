@@ -115,6 +115,7 @@ impl Sound {
         region: super::Region,
         clip: Tick,
         effects: Effects,
+        children: &[super::Animation],
     ) -> Result<Option<Arc<Self>>> {
         let inherited = region.sound_db;
         let align = n.attribute("soundAlign");
@@ -125,9 +126,11 @@ impl Sound {
             Channel::resolve(n, region.channel)?
         };
         let mut routing = Vec::new();
-        for c in n.children().filter(|c| {
-            crate::metadata::element(c) && c.attribute("attributeName") == Some("soundAlign")
-        }) {
+        for c in children
+            .iter()
+            .copied()
+            .filter(|c| c.attribute("attributeName") == Some("soundAlign"))
+        {
             ensure!(
                 c.has_tag_name("set")
                     || (c.has_tag_name("animate") && c.attribute("calcMode") == Some("discrete")),
@@ -142,9 +145,11 @@ impl Sound {
             .transpose()?
             .unwrap_or(Level::Db(0.));
         let mut tracks = Vec::new();
-        for c in n.children().filter(|c| {
-            crate::metadata::element(c) && c.attribute("attributeName") == Some("soundLevel")
-        }) {
+        for c in children
+            .iter()
+            .copied()
+            .filter(|c| c.attribute("attributeName") == Some("soundLevel"))
+        {
             ensure!(
                 matches!(c.tag_name().name(), "animate" | "set"),
                 "invalid soundLevel animation"
@@ -166,7 +171,7 @@ impl Sound {
                 decibels: unit.map_or(decibels.get(), |s| s.trim().ends_with("dB")),
             });
         }
-        let inline = Filter::audio(n)?;
+        let inline = Filter::audio(children)?;
         let fades = (effects.has_audio() || !inline.is_empty())
             .then(|| Arc::new(Fades { effects, inline }));
         if fades.is_none()

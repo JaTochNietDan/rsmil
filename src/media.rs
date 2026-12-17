@@ -769,6 +769,7 @@ mod tests {
             Default::default(),
             clip,
             Default::default(),
+            &crate::layout::animation_children(doc.root_element(), vec![])?,
         )?;
         decoded_with_sound(input, sound)
     }

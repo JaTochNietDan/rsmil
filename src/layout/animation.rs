@@ -8,6 +8,42 @@ use eframe::egui::Color32;
 pub(super) use motion::Motion;
 use roxmltree::Node;
 
+/// The target's simple time zero on the animation's parent timeline.
+#[derive(Clone, Copy)]
+pub(crate) struct Animation<'a, 'i> {
+    pub node: Node<'a, 'i>,
+    pub origin: Tick,
+}
+
+impl<'a, 'i> std::ops::Deref for Animation<'a, 'i> {
+    type Target = Node<'a, 'i>;
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
+}
+
+pub(crate) fn children<'a, 'i>(
+    n: Node<'a, 'i>,
+    mut extra: Vec<Animation<'a, 'i>>,
+) -> Result<Vec<Animation<'a, 'i>>> {
+    let merge = !extra.is_empty();
+    for node in n.children().filter(crate::metadata::element) {
+        if let Some(id) = node.attribute("targetElement") {
+            ensure!(
+                n.attribute("id")
+                    .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+                    == Some(id),
+                "nested animation must target its parent"
+            );
+        }
+        extra.push(Animation { node, origin: 0 });
+    }
+    if merge {
+        extra.sort_unstable_by_key(|a| a.id().get());
+    }
+    Ok(extra)
+}
+
 #[derive(Clone)]
 struct Spline([f32; 4]);
 
@@ -73,12 +109,12 @@ enum Source<T> {
 }
 
 impl<T: Copy> Track<T> {
-    pub fn parse(n: Node, parse: impl Fn(&str) -> Result<T>) -> Result<Self> {
+    pub fn parse(n: Animation, parse: impl Fn(&str) -> Result<T>) -> Result<Self> {
         Self::parse_inner(n, parse, Source::Attribute(None))
     }
 
     pub(super) fn parse_delta(
-        n: Node,
+        n: Animation,
         parse: impl Fn(&str) -> Result<T>,
         delta: impl Fn(&str) -> Result<T>,
     ) -> Result<Self> {
@@ -90,7 +126,11 @@ impl<T: Copy> Track<T> {
         Self::parse_inner(n, parse, Source::Attribute(offset))
     }
 
-    fn parse_inner(n: Node, parse: impl Fn(&str) -> Result<T>, source: Source<T>) -> Result<Self> {
+    fn parse_inner(
+        n: Animation,
+        parse: impl Fn(&str) -> Result<T>,
+        source: Source<T>,
+    ) -> Result<Self> {
         let filter = matches!(source, Source::Filter(..));
         let motion = matches!(source, Source::Motion { .. });
         let set = n.has_tag_name("set");
@@ -110,9 +150,10 @@ impl<T: Copy> Track<T> {
             );
         }
         crate::playlist::attributes(
-            n,
+            n.node,
             if motion {
                 &[
+                    "targetElement",
                     "values",
                     "from",
                     "to",
@@ -132,6 +173,7 @@ impl<T: Copy> Track<T> {
                 ]
             } else if filter {
                 &[
+                    "targetElement",
                     "values",
                     "from",
                     "to",
@@ -155,6 +197,7 @@ impl<T: Copy> Track<T> {
                 ]
             } else {
                 &[
+                    "targetElement",
                     "attributeName",
                     "by",
                     "additive",
@@ -324,7 +367,7 @@ impl<T: Copy> Track<T> {
         };
         Ok(Self {
             splines,
-            begin,
+            begin: begin - n.origin,
             dur,
             count,
             freeze,
@@ -345,7 +388,7 @@ impl<T: Copy> Track<T> {
         if !self.cumulative {
             return 0.;
         }
-        let completed = (time - self.begin) / self.dur;
+        let completed = (time.saturating_sub(self.begin)) / self.dur;
         // The frozen endpoint of an integer repeat belongs to its final iteration.
         (completed as f64).min(self.count.ceil() - 1.) as f32
     }
@@ -366,7 +409,7 @@ impl<T: Copy> Track<T> {
         let mut first = 0;
         for i in (0..end).rev() {
             let t = track(&tracks[i]);
-            let done = (at - t.begin) as f64 / t.dur as f64 >= t.count;
+            let done = (at.saturating_sub(t.begin)) as f64 / t.dur as f64 >= t.count;
             if done && !t.freeze {
                 continue;
             }
@@ -388,7 +431,7 @@ impl<T: Copy> Track<T> {
                 at = snapshots.pop().unwrap().1;
             }
             let t = track(r);
-            if !t.freeze && (at - t.begin) as f64 / t.dur as f64 >= t.count {
+            if !t.freeze && (at.saturating_sub(t.begin)) as f64 / t.dur as f64 >= t.count {
                 continue;
             }
             let (value, next) = sample(r, at, base);
@@ -468,7 +511,7 @@ impl<T: Copy> Track<T> {
         if time < self.begin {
             return (base, Some(self.begin - time));
         }
-        let elapsed = time - self.begin;
+        let elapsed = time.saturating_sub(self.begin);
         let cycles = elapsed as f64 / self.dur as f64;
         let done = cycles >= self.count;
         if done && !self.freeze {
@@ -537,12 +580,12 @@ pub(super) struct Filter {
 }
 
 impl Filter {
-    pub(super) fn audio(n: Node) -> Result<Vec<Self>> {
-        let mut filters = n
-            .children()
+    pub(super) fn audio(children: &[Animation]) -> Result<Vec<Self>> {
+        let mut filters = children
+            .iter()
+            .copied()
             .filter(|c| {
-                crate::metadata::element(c)
-                    && c.has_tag_name("transitionFilter")
+                c.has_tag_name("transitionFilter")
                     && matches!(c.attribute("type"), Some("audioFade" | "audioVisualFade"))
             })
             .map(Self::parse)
@@ -559,7 +602,8 @@ impl Filter {
     fn value(&self, time: Tick) -> Option<(f32, Option<Tick>)> {
         let track = &self.progress;
         if time < track.begin
-            || (!track.freeze && (time - track.begin) as f64 / track.dur as f64 >= track.count)
+            || (!track.freeze
+                && (time.saturating_sub(track.begin)) as f64 / track.dur as f64 >= track.count)
         {
             return None;
         }
@@ -567,8 +611,9 @@ impl Filter {
         Some((p.clamp(0., 1.), next))
     }
 
-    fn parse(n: Node) -> Result<Self> {
-        let transition = Transition::parse(n)?.context("unsupported inline transition pattern")?;
+    fn parse(n: Animation) -> Result<Self> {
+        let transition =
+            Transition::parse(n.node)?.context("unsupported inline transition pattern")?;
         let out = match n.attribute("mode").unwrap_or("in") {
             "in" => false,
             "out" => true,
@@ -621,11 +666,15 @@ fn sample_color(tracks: &[Track<Color32>], time: Tick, base: Color32) -> (Color3
 }
 
 impl Styles {
-    pub fn parse(n: Node, media: Option<MediaType>) -> Result<Option<Self>> {
+    pub fn parse(
+        n: Node,
+        media: Option<MediaType>,
+        children: &[Animation],
+    ) -> Result<Option<Self>> {
         let mut styles = Self::default();
-        for child in n.children().filter(crate::metadata::element) {
+        for &child in children {
             let tag = child.tag_name().name();
-            if tag == "animateMotion" || crate::area::is_area(child) {
+            if tag == "animateMotion" || crate::area::is_area(child.node) {
                 continue;
             }
             if tag == "transitionFilter" {
@@ -752,7 +801,13 @@ mod tests {
     use super::*;
     fn styles(s: &str) -> Styles {
         let doc = roxmltree::Document::parse(s).unwrap();
-        Styles::parse(doc.root_element(), None).unwrap().unwrap()
+        Styles::parse(
+            doc.root_element(),
+            None,
+            &children(doc.root_element(), vec![]).unwrap(),
+        )
+        .unwrap()
+        .unwrap()
     }
 
     #[test]

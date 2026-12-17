@@ -3,6 +3,7 @@ mod alignment;
 mod sound;
 pub use sound::Sound;
 mod animation;
+pub(crate) use animation::{Animation, children as animation_children};
 mod pan_zoom;
 mod placement;
 use alignment::{Alignment, Points};
@@ -646,22 +647,16 @@ impl Layout {
         Ok(index)
     }
 
+    #[cfg(test)]
     pub fn resolve(&mut self, n: Node) -> Result<Region> {
-        self.resolve_item(n, None)
+        self.resolve_item(n, None, &animation_children(n, vec![])?)
     }
 
-    pub fn resolve_media(
-        &mut self,
-        n: Node,
-        media_type: crate::playlist::MediaType,
-    ) -> Result<Region> {
-        self.resolve_item(n, Some(media_type))
-    }
-
-    fn resolve_item(
+    pub fn resolve_item(
         &mut self,
         n: Node,
         media: Option<crate::playlist::MediaType>,
+        children: &[Animation],
     ) -> Result<Region> {
         let mut areas = crate::area::Area::parse(n)?;
         // Explicit areas (including nohref masks) precede the enclosing link.
@@ -685,7 +680,7 @@ impl Layout {
             .and_then(|name| self.regions.get(name))
             .copied()
             .unwrap_or(0);
-        let moving = n.children().filter(crate::metadata::element).any(|c| {
+        let moving = children.iter().any(|c| {
             c.has_tag_name("animateMotion")
                 || (index != 0
                     && c.attribute("attributeName")
@@ -716,7 +711,7 @@ impl Layout {
                 self.scene.motions.insert(
                     n.id(),
                     animation::Motion::parse(
-                        n,
+                        children,
                         frame,
                         parent.clip.unwrap_or(frame),
                         &mut self.motion_points,
@@ -731,11 +726,12 @@ impl Layout {
         if matches!(
             media,
             Some(crate::playlist::MediaType::Image | crate::playlist::MediaType::Video)
-        ) && let Some(crop) = pan_zoom::PanZoom::parse(n, self.scene.planes[index].crop)?
+        ) && let Some(crop) =
+            pan_zoom::PanZoom::parse(n, self.scene.planes[index].crop, children)?
         {
             self.scene.crops.insert(n.id(), crop);
         }
-        if let Some(styles) = animation::Styles::parse(n, media)? {
+        if let Some(styles) = animation::Styles::parse(n, media, children)? {
             self.scene.animations.insert(n.id(), styles);
         }
         region.media_opacity = opacity(n, "mediaOpacity")?.or(region.media_opacity);

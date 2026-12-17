@@ -425,6 +425,7 @@ pub fn parse_with_state(
                     .or_insert(Some(n.id()));
             }
             if media
+                || (animation(n) && n.parent_element().is_some_and(|p| p.has_tag_name("par")))
                 || matches!(
                     name,
                     "par"
@@ -458,7 +459,7 @@ pub fn parse_with_state(
         styles,
         tests,
     };
-    let mut root = item(body, &mut context, false, 0, None)?;
+    let mut root = item(body, &mut context, false, 0, None, vec![])?;
     root.refresh_seconds = refresh_seconds;
     if needs_state && initial.is_none() {
         initial = Some(Box::new(crate::state::Model::empty()));
@@ -641,7 +642,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 child.tag_name().namespace() == n.tag_name().namespace(),
                 "unexpected priority child namespace"
             );
-            children.push(item(child, context, true, depth + 3, None)?);
+            children.push(item(child, context, true, depth + 3, None, vec![])?);
         }
         ensure!(!children.is_empty(), "empty looping priority sequence");
         classes.push(Class {
@@ -720,12 +721,66 @@ fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
-fn item(
-    n: Node,
+fn animation(n: Node) -> bool {
+    matches!(
+        n.tag_name().name(),
+        "animate" | "set" | "animateColor" | "animateMotion" | "transitionFilter"
+    )
+}
+
+// Keep the animation in the par for endsync and timing references. Compile
+// its effect into the target's tracks so rendering and audio need no lookup.
+fn animation_targets<'a, 'i>(
+    selected: &[Node<'a, 'i>],
+    ids: &HashMap<&str, usize>,
+    media_ids: &HashMap<&str, Option<roxmltree::NodeId>>,
+) -> Result<HashMap<roxmltree::NodeId, Vec<crate::layout::Animation<'a, 'i>>>> {
+    let mut targets = HashMap::new();
+    for &node in selected.iter().filter(|n| animation(**n)) {
+        let id = node
+            .attribute("targetElement")
+            .context("parallel animation requires targetElement")?;
+        let Some(&index) = ids.get(id) else {
+            ensure!(
+                !media_ids.contains_key(id),
+                "animation target {id} must be in the same selected par"
+            );
+            // An unresolved IDREF contributes timing but has no visual effect.
+            continue;
+        };
+        let target = selected[index];
+        ensure!(
+            matches!(
+                target.tag_name().name(),
+                "brush" | "smilText" | "img" | "video" | "audio" | "ref" | "text" | "textstream"
+            ),
+            "animation target {id} must be media"
+        );
+        ensure!(
+            target
+                .attribute("repeatCount")
+                .is_none_or(|v| v.parse::<f64>() == Ok(1.))
+                && !target.has_attribute("repeatDur")
+                && !node.has_attribute("expr"),
+            "parallel animation requires a non-repeating target and unconditional animation"
+        );
+        let origin = clock(target.attribute("begin").unwrap_or("0"))
+            .context("parallel animation target needs an offset start")?;
+        targets
+            .entry(target.id())
+            .or_insert_with(Vec::new)
+            .push(crate::layout::Animation { node, origin });
+    }
+    Ok(targets)
+}
+
+fn item<'a, 'i>(
+    n: Node<'a, 'i>,
     context: &mut ParseContext,
     sequential: bool,
     depth: usize,
     siblings: Option<&HashMap<&str, usize>>,
+    extra: Vec<crate::layout::Animation<'a, 'i>>,
 ) -> Result<Item> {
     let epoch = context.epoch;
     let mut sync = EndSync::Last;
@@ -817,6 +872,11 @@ fn item(
         name,
         "audio" | "video" | "img" | "ref" | "text" | "textstream"
     );
+    let animations = if media || matches!(name, "brush" | "smilText") {
+        crate::layout::animation_children(n, extra)?
+    } else {
+        Vec::new()
+    };
     let mut templates =
         if (media && n.has_attribute("src")) || matches!(name, "brush" | "smilText" | "prefetch") {
             interpolation::Attributes::parse(n, context)?
@@ -825,7 +885,20 @@ fn item(
         };
     let dynamic_url = templates.as_ref().is_some_and(|t| t.source.is_some());
     let mut cues = Vec::new();
-    let kind = if matches!(name, "setvalue" | "delvalue" | "newvalue") {
+    let kind = if animation(n) {
+        ensure!(
+            n.parent_element().is_some_and(|p| p.has_tag_name("par")),
+            "explicit animation requires a par"
+        );
+        if dur.is_none() {
+            dur = Some(match name {
+                "set" => Tick::MAX,
+                "transitionFilter" => 1000,
+                _ => bail!("animation requires dur"),
+            });
+        }
+        Kind::Seq(Vec::new())
+    } else if matches!(name, "setvalue" | "delvalue" | "newvalue") {
         Kind::Edit(Box::new(context.schema.edit(n)?))
     } else if name == "switch" {
         attributes(n, &["allowReorder"])?;
@@ -835,7 +908,7 @@ fn item(
                 branch.tag_name().namespace() == n.tag_name().namespace(),
                 "unexpected switch namespace"
             );
-            choices.push(item(branch, context, false, depth + 1, None)?);
+            choices.push(item(branch, context, false, depth + 1, None, vec![])?);
         }
         Kind::Choice(choices)
     } else if name == "prefetch" {
@@ -915,11 +988,11 @@ fn item(
         .unwrap_or(eframe::egui::Color32::TRANSPARENT);
         Kind::Inline {
             content: Inline::Brush(color),
-            region: context.layout.resolve(n)?,
+            region: context.layout.resolve_item(n, None, &animations)?,
             effects: context.effects(n),
         }
     } else if name == "smilText" {
-        let region = context.layout.resolve(n)?;
+        let region = context.layout.resolve_item(n, None, &animations)?;
         let mut text = crate::smil_text::Text::parse(n, &context.styles)?;
         if dur.is_none()
             && end.is_none()
@@ -1017,7 +1090,9 @@ fn item(
             } else {
                 crate::timing::Clip::parse(n, media_type == MediaType::Image)?
             };
-            let region = context.layout.resolve_media(n, media_type)?;
+            let region = context
+                .layout
+                .resolve_item(n, Some(media_type), &animations)?;
             let text = if media_type == MediaType::Text {
                 Some(std::sync::Arc::new(crate::smil_text::External::new(
                     n,
@@ -1041,7 +1116,7 @@ fn item(
                 );
                 None
             } else {
-                crate::layout::Sound::parse(n, region, clip.start_ms(), effects)?
+                crate::layout::Sound::parse(n, region, clip.start_ms(), effects, &animations)?
             };
             Kind::Media {
                 text,
@@ -1122,6 +1197,11 @@ fn item(
                 }
             }
         }
+        let mut targeted = if name == "par" {
+            animation_targets(&selected, &ids, &context.media_ids)?
+        } else {
+            HashMap::new()
+        };
         for c in selected {
             ensure!(
                 c.tag_name().namespace() == n.tag_name().namespace()
@@ -1134,6 +1214,7 @@ fn item(
                 !concurrent,
                 depth + 1,
                 concurrent.then_some(&ids),
+                targeted.remove(&c.id()).unwrap_or_default(),
             )?;
             // In a par the wrapper begins with its parent, independently of
             // its children's begin offsets or unresolved start conditions.

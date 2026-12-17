@@ -1,5 +1,6 @@
 //! Media sub-region animation. Resolve lengths against the parent once, then
 //! recompute automatic edges from the animated constraints at presentation time.
+use super::Animation;
 use super::{Source, Track};
 use crate::{
     layout::{Region, pixels, placement::AXES},
@@ -7,7 +8,6 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Color32, Rect, Vec2, vec2};
-use roxmltree::Node;
 use std::sync::Arc;
 use svgtypes::{PathParser, PathSegment::*};
 
@@ -156,7 +156,7 @@ struct Route {
 }
 
 impl Route {
-    fn parse(n: Node, size: Vec2) -> Result<Self> {
+    fn parse(n: Animation, size: Vec2) -> Result<Self> {
         let points = if let Some(v) = n.attribute("path") {
             path(v)?
         } else if let Some(values) = n.attribute("values") {
@@ -322,7 +322,7 @@ impl Motion {
     }
 
     pub(in crate::layout) fn parse(
-        n: Node,
+        children: &[Animation],
         frame: Rect,
         clip: Rect,
         motion_points: &mut usize,
@@ -330,7 +330,7 @@ impl Motion {
         let mut axes: [Axis; 2] = Default::default();
         let mut colors = Vec::new();
         let mut depth = Vec::new();
-        for child in n.children().filter(Node::is_element) {
+        for &child in children {
             if child.has_tag_name("animateMotion") {
                 let route = Arc::new(Route::parse(child, frame.size())?);
                 *motion_points += route.points.len();
@@ -432,7 +432,10 @@ mod tests {
         let xml = format!("<img><animateMotion dur='1s' {attrs}/></img>");
         let doc = roxmltree::Document::parse(&xml).unwrap();
         Route::parse(
-            doc.root_element().first_element_child().unwrap(),
+            Animation {
+                node: doc.root_element().first_element_child().unwrap(),
+                origin: 0,
+            },
             vec2(400., 200.),
         )
         .unwrap()

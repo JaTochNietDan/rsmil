@@ -3526,3 +3526,106 @@ fn inline_audio_visual_fade_overrides_shorthand_and_releases_to_animated_volume(
     }
     assert!(parse(r#"<brush dur="1s"><transitionFilter type="audioFade"/></brush>"#).is_err());
 }
+
+#[test]
+fn targeted_tracks_use_parent_time_and_publish_their_own_end() {
+    let xml = r#"<smil><body><par>
+        <animateColor id="tint" targetElement="tile" attributeName="color"
+          from="red" to="blue" dur="2s" fill="freeze"/>
+        <brush xml:id="tile" begin="1s" dur="2s" color="white">
+           <set targetElement="tile" attributeName="mediaOpacity" to="50%" dur="1s"/>
+        </brush>
+        <set targetElement="tile" attributeName="mediaOpacity" begin="1s" dur="500ms" to="25%"/>
+        <img src="next" begin="tint.end" dur="1s"/>
+    </par></body></smil>"#;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    settle(&mut active, &d, 0);
+    assert!(d.last_inline.get().is_none());
+    settle(&mut active, &d, 1000);
+    use eframe::egui::Color32;
+    for (time, color, opacity) in [
+        (0, Color32::from_rgb(128, 0, 128), 0.25),
+        (500, Color32::from_rgb(64, 0, 191), 0.5),
+        (1100, Color32::BLUE, 1.),
+    ] {
+        let mut v = d.last_inline.get().unwrap();
+        v.frozen_time = Some(time);
+        assert_eq!(scene.animate(&mut v).0, Some(color));
+        assert_eq!(v.region.media_opacity.unwrap_or(1.), opacity);
+    }
+    settle(&mut active, &d, 1999);
+    assert!(d.starts.borrow().is_empty());
+    settle(&mut active, &d, 2000);
+    assert_eq!(d.starts.borrow().len(), 1);
+    assert!(matches!(settle(&mut active, &d, 3000), Step::Done(3000)));
+}
+
+#[test]
+fn targeted_filter_motion_and_volume_share_the_parallel_clock() {
+    let xml = r#"<smil><body><par>
+      <transitionFilter type="audioVisualFade" targetElement="ad" begin="500ms" dur="2s"/>
+      <video id="ad" src="clip" begin="1s" dur="3s"/>
+      <animateMotion targetElement="ad" path="M0 0 h200" dur="3s"/>
+      <set targetElement="ad" attributeName="soundLevel" to="50%" begin="1500ms" dur="1s"/>
+    </par></body></smil>"#;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&item, 0, Tick::MAX), &d, 1000);
+    let mut v = d.last_visual.get().unwrap();
+    v.frozen_time = Some(500);
+    scene.move_media(&mut v);
+    assert_eq!(
+        v.region
+            .bounds(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(960., 540.)
+            ))
+            .0
+            .left(),
+        100.
+    );
+    assert_eq!(scene.animate(&mut v).2.opacity, 0.5);
+    let sound = d.last_sound.borrow().clone().unwrap();
+    assert!((sound.level_at(500, 0, 3000) - 0.25).abs() < 1e-6);
+    assert!((sound.level_at(1500, 0, 3000) - 1.).abs() < 1e-6);
+}
+
+#[test]
+fn targeted_animation_end_is_visible_to_nested_groups() {
+    let item=parse(r#"<par>
+        <brush id="b" color="black" dur="500ms"/>
+        <set id="flash" targetElement="b" attributeName="color" to="red" dur="200ms" repeatCount="3"/>
+        <par><img src="follow" begin="flash.end" dur="1s"/></par>
+    </par>"#).unwrap();
+    let d = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    for t in [0, 200, 400, 500, 599] {
+        settle(&mut active, &d, t);
+        assert!(d.starts.borrow().is_empty());
+    }
+    settle(&mut active, &d, 600);
+    assert_eq!(d.starts.borrow().len(), 1);
+    assert!(matches!(settle(&mut active, &d, 1600), Step::Done(1600)));
+}
+
+#[test]
+fn targeted_animation_checks_clocks_and_does_not_retarget_missing_ids() {
+    let effect = r#"<set targetElement="b" attributeName="color" to="red" dur="1s"/>"#;
+    for target in [
+        r#"<brush id="b" repeatCount="2"/>"#,
+        r#"<par><brush id="b"/></par>"#,
+        r#"<brush id="b" begin="indefinite"/>"#,
+    ] {
+        assert!(parse(&format!("<par>{target}{effect}</par>")).is_err());
+    }
+    let item = parse(&format!("<par>{effect}<audio src='ad' dur='500ms'/></par>")).unwrap();
+    let d = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    settle(&mut active, &d, 0);
+    assert!(matches!(settle(&mut active, &d, 500), Step::Wake(1000)));
+    assert!(matches!(settle(&mut active, &d, 1000), Step::Done(1000)));
+}

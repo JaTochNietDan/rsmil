@@ -73,7 +73,11 @@ pub(super) struct PanZoom {
 }
 
 impl PanZoom {
-    pub(super) fn parse(n: Node, default: Option<Area>) -> Result<Option<Self>> {
+    pub(super) fn parse(
+        n: Node,
+        default: Option<Area>,
+        children: &[super::Animation],
+    ) -> Result<Option<Self>> {
         let area = n
             .attribute("panZoom")
             .map(|value| {
@@ -85,11 +89,10 @@ impl PanZoom {
             })
             .transpose()?
             .or(default);
-        let mut motion = n
-            .children()
-            .filter(|c| {
-                crate::metadata::element(c) && c.attribute("attributeName") == Some("panZoom")
-            })
+        let mut motion = children
+            .iter()
+            .copied()
+            .filter(|c| c.attribute("attributeName") == Some("panZoom"))
             .map(|c| Track::parse_delta(c, Area::parse, |v| Area::coordinates(v, true)))
             .collect::<Result<Vec<_>>>()?;
         if motion.is_empty() && area.is_none() {
@@ -167,7 +170,12 @@ mod tests {
 
     fn parse(xml: &str) -> Result<PanZoom> {
         let doc = roxmltree::Document::parse(xml)?;
-        PanZoom::parse(doc.root_element(), None)?.context("no panZoom")
+        PanZoom::parse(
+            doc.root_element(),
+            None,
+            &super::super::animation::children(doc.root_element(), vec![])?,
+        )?
+        .context("no panZoom")
     }
 
     #[test]
