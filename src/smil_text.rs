@@ -467,6 +467,26 @@ impl Text {
         (job, self.fragments.get(end).map(|f| f.at - elapsed))
     }
 
+    fn styled_job(
+        &self,
+        elapsed: Tick,
+        width: f32,
+        scale: f32,
+        region: crate::layout::Region,
+    ) -> (LayoutJob, Option<Tick>) {
+        let (mut job, wake) = self.job(elapsed, width, scale);
+        for section in &mut job.sections {
+            let style = &mut section.format;
+            style.color = style
+                .color
+                .gamma_multiply(region.media_opacity.unwrap_or(1.));
+            style.background = style
+                .background
+                .gamma_multiply(region.media_background_opacity.unwrap_or(1.));
+        }
+        (job, wake)
+    }
+
     pub fn prepare(
         &self,
         painter: &Painter,
@@ -474,8 +494,9 @@ impl Text {
         scale: f32,
         elapsed: Tick,
         running: bool,
+        region: crate::layout::Region,
     ) -> (Rect, egui::Shape) {
-        let (job, wake) = self.job(elapsed, bounds.width(), scale);
+        let (job, wake) = self.styled_job(elapsed, bounds.width(), scale, region);
         if running && let Some(ms) = wake {
             painter
                 .ctx()
@@ -645,7 +666,10 @@ mod tests {
             let output = ctx.run(Default::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 let bounds = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 50.));
-                painter.add(text.prepare(&painter, bounds, 1., ms, true).1);
+                painter.add(
+                    text.prepare(&painter, bounds, 1., ms, true, Default::default())
+                        .1,
+                );
             });
             output
                 .shapes
@@ -659,5 +683,19 @@ mod tests {
         assert_eq!(render(999).pos.y, 0.);
         let jumped = render(1000);
         assert_eq!(jumped.pos.y, -jumped.galley.rows[2].rect.top());
+    }
+
+    #[test]
+    fn caption_background_is_independent_of_glyph_opacity() {
+        let doc=Document::parse(r#"<smilText textBackgroundColor="blue" textColor="red" mediaOpacity="0%" mediaBackgroundOpacity="50%">Lunch<span textBackgroundColor="lime"> menu</span></smilText>"#).unwrap();
+        let n = doc.root_element();
+        let text = Text::parse(n, &Styles::default()).unwrap();
+        let region = crate::layout::Layout::default().resolve(n).unwrap();
+        let (job, _) = text.styled_job(0, 640., 1., region);
+        assert_eq!(job.sections.len(), 2);
+        for (section, color) in job.sections.iter().zip([Color32::BLUE, Color32::GREEN]) {
+            assert_eq!(section.format.background, color.gamma_multiply(0.5));
+            assert_eq!(section.format.color, Color32::TRANSPARENT);
+        }
     }
 }

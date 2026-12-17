@@ -1,4 +1,5 @@
 //! The presentation owns the native window. Decoders publish only their latest frame.
+mod composite;
 mod input;
 use crate::player::exclusive::Pause;
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     transition::Visual,
 };
 use anyhow::{Context, Result, ensure};
+use composite::Shader;
 use eframe::{
     egui,
     glow::{self, HasContext},
@@ -280,7 +282,13 @@ impl Texture {
         None
     }
 
-    fn upload(&mut self, gl: &glow::Context, sample: &gst::Sample) -> Result<()> {
+    fn upload(
+        &mut self,
+        gl: &glow::Context,
+        sample: &gst::Sample,
+        fallback: Option<crate::layout::Chroma>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
         let caps = sample
             .caps()
             .and_then(|c| c.structure(0))
@@ -292,28 +300,47 @@ impl Texture {
             .context("missing video buffer")?
             .map_readable()?;
         ensure!(
-            w > 0 && h > 0 && pixels.len() == w as usize * h as usize * 4,
+            w > 0
+                && h > 0
+                && (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    == Some(pixels.len()),
             "invalid packed RGBA frame"
         );
         // A tightly packed GStreamer RGBA buffer stays mapped throughout the upload.
         // Reuse GPU storage for all frames of the same size, including across clips.
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.native));
-            let data = glow::PixelUnpackData::Slice(Some(pixels.as_slice()));
+            let data =
+                || glow::PixelUnpackData::Slice(fallback.is_none().then_some(pixels.as_slice()));
             if self.size != [w, h] {
+                // egui_glow's built-in painter expects sRGB textures on drivers
+                // with sRGB support. The custom shader consumes raw color bytes.
+                let srgb = fallback.is_some()
+                    && ((gl.version().is_embedded && gl.version().major >= 3)
+                        || gl
+                            .supported_extensions()
+                            .iter()
+                            .any(|ext| ext.contains("sRGB")));
+                let format = if srgb {
+                    glow::SRGB8_ALPHA8
+                } else {
+                    glow::RGBA8
+                };
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
-                    glow::RGBA8 as i32,
+                    format as i32,
                     w,
                     h,
                     0,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    data,
+                    data(),
                 );
                 self.size = [w, h];
-            } else {
+            } else if fallback.is_none() {
                 gl.tex_sub_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -323,8 +350,28 @@ impl Texture {
                     h,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    data,
+                    data(),
                 );
+            }
+            if let Some(chroma) = fallback {
+                let row = w as usize * 4;
+                let strip = (262144 / row).max(1) * row;
+                for (i, chunk) in pixels.as_slice().chunks(strip).enumerate() {
+                    scratch.clear();
+                    scratch.extend_from_slice(chunk);
+                    composite::premultiply(scratch, chroma);
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        (i * strip / row) as i32,
+                        w,
+                        (chunk.len() / row) as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(scratch)),
+                    );
+                }
             }
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
@@ -335,6 +382,8 @@ impl Texture {
 struct Presentation {
     display: Display,
     textures: Vec<Texture>,
+    shader: Option<Shader>,
+    scratch: Vec<u8>,
     previous: Vec<(Content, Visual)>,
     scene: Arc<Scene>,
     activation: Vec<usize>,
@@ -421,7 +470,12 @@ impl Presentation {
             }
             let texture = &mut self.textures[slot];
             if let Some(sample) = sample {
-                texture.upload(frame.gl().unwrap(), &sample)?;
+                texture.upload(
+                    frame.gl().unwrap(),
+                    &sample,
+                    self.shader.is_none().then_some(visual.region.chroma),
+                    &mut self.scratch,
+                )?;
                 texture.owner = owner;
                 texture.idle_since = None;
             } else if !texture.owner.ptr_eq(&owner) {
@@ -547,23 +601,48 @@ impl Presentation {
                 painter.rect_filled(rect, 0., color);
             }
             let mut caption = None;
+            let media_alpha = region.media_opacity.unwrap_or(1.);
+            let mut opacity = draw.opacity * media_alpha;
             for visible in draw.visible_rects(clip) {
                 let mut painter = painter.with_clip_rect(visible);
-                painter.set_opacity(draw.opacity);
+
                 let bounds = match content {
                     Content::Texture(slot) => {
                         if let Some((image, uv)) = texture
                             && image.is_positive()
                         {
-                            painter.image(self.textures[*slot].id, image, uv, egui::Color32::WHITE);
+                            if let Some(shader) = self.shader {
+                                shader.paint(
+                                    &painter,
+                                    self.textures[*slot].native,
+                                    image,
+                                    uv,
+                                    region.chroma,
+                                    opacity,
+                                );
+                            } else {
+                                painter.set_opacity(opacity);
+                                painter.image(
+                                    self.textures[*slot].id,
+                                    image,
+                                    uv,
+                                    egui::Color32::WHITE,
+                                );
+                            }
                         }
                         rect
                     }
                     Content::Brush(color) => {
-                        painter.rect_filled(rect, 0., brush.unwrap_or(*color));
+                        let c = brush.unwrap_or(*color);
+                        opacity = draw.opacity
+                            * media_alpha
+                            * region.chroma.factor([c.r(), c.g(), c.b()]);
+                        painter.set_opacity(opacity);
+                        painter.rect_filled(rect, 0., c);
                         rect
                     }
                     Content::Text(text) => {
+                        painter.set_opacity(draw.opacity);
                         let (_, scale) = region.bounds(screen);
                         let (bounds, shape) = caption.get_or_insert_with(|| {
                             text.content.prepare(
@@ -572,6 +651,7 @@ impl Presentation {
                                 scale,
                                 text.elapsed(visual),
                                 text.frozen.get().is_none() && visual.paused.is_none(),
+                                region,
                             )
                         });
                         painter.add(shape.clone());
@@ -584,7 +664,7 @@ impl Presentation {
                         node: (!matches!(visual.paused, Some((Pause::Disable, _))))
                             .then_some(visual.node),
                         bounds,
-                        visible: if draw.opacity > 0. {
+                        visible: if opacity > 0. {
                             bounds.intersect(visible)
                         } else {
                             egui::Rect::NOTHING
@@ -630,6 +710,12 @@ impl Presentation {
 }
 
 impl eframe::App for Presentation {
+    fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        if let (Some(shader), Some(gl)) = (self.shader.take(), gl) {
+            shader.destroy(gl);
+        }
+    }
+
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 1.]
     }
@@ -692,6 +778,12 @@ pub fn run(
             Ok(Box::new(Presentation {
                 display,
                 textures: Vec::new(),
+                shader: cc.gl.as_ref().and_then(|gl| {
+                    Shader::new(gl)
+                        .inspect_err(|err| eprintln!("Using software compositing: {err}"))
+                        .ok()
+                }),
+                scratch: Vec::new(),
                 previous: Vec::new(),
                 scene: Default::default(),
                 activation: Vec::new(),

@@ -242,7 +242,6 @@ impl Visual {
     pub fn sample(self, inline: Option<Draw>) -> Draw {
         let elapsed = self.offset.saturating_add(self.elapsed());
         let mut draw = inline.unwrap_or_else(|| self.effects.at(elapsed, self.duration));
-        draw.opacity *= self.region.media_opacity.unwrap_or(1.);
         if let Some((mode, _)) = self.paused {
             draw.wake_ms = None;
             if mode == crate::player::exclusive::Pause::Disable {

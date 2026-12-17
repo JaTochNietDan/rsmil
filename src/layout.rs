@@ -32,6 +32,43 @@ fn fit(value: &str) -> Result<Fit> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct Chroma {
+    pub key: Option<[u8; 3]>,
+    pub tolerance: [u8; 3],
+    pub opacity: f32,
+}
+
+impl Chroma {
+    fn resolve(mut self, n: Node) -> Result<Self> {
+        let rgb = |s: &str| -> Result<[u8; 3]> {
+            let color = parse_color(s)?.context("chroma colors must be opaque")?;
+            ensure!(color.a() == 255, "chroma colors must be opaque");
+            Ok([color.r(), color.g(), color.b()])
+        };
+        if let Some(key) = n.attribute("chromaKey") {
+            self.key = Some(rgb(key)?);
+        }
+        if let Some(t) = n.attribute("chromaKeyTolerance") {
+            self.tolerance = rgb(t)?;
+        }
+        if let Some(alpha) = opacity(n, "chromaKeyOpacity")? {
+            self.opacity = alpha;
+        }
+        Ok(self)
+    }
+
+    pub fn factor(self, rgb: [u8; 3]) -> f32 {
+        if let Some(key) = self.key
+            && (0..3).all(|i| rgb[i].abs_diff(key[i]) <= self.tolerance[i])
+        {
+            self.opacity
+        } else {
+            1.
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Region {
     canvas: Option<Vec2>,
     bounds: Option<Rect>,
@@ -40,6 +77,8 @@ pub struct Region {
     sound_db: f64,
     channel: sound::Channel,
     pub media_opacity: Option<f32>,
+    pub media_background_opacity: Option<f32>,
+    pub chroma: Chroma,
     pub index: usize,
     clip: Option<Rect>,
     alignment: Option<Alignment>,
@@ -487,6 +526,16 @@ impl Layout {
             } else {
                 sound::region_level(p.sound_db, n)?
             },
+            chroma: if dynamic {
+                p.chroma
+            } else {
+                Chroma::default().resolve(n)?
+            },
+            media_background_opacity: if dynamic {
+                p.media_background_opacity
+            } else {
+                opacity(n, "mediaBackgroundOpacity")?
+            },
             media_opacity: if dynamic {
                 p.media_opacity
             } else {
@@ -609,6 +658,9 @@ impl Layout {
             self.scene.animations.insert(n.id(), styles);
         }
         region.media_opacity = opacity(n, "mediaOpacity")?.or(region.media_opacity);
+        region.media_background_opacity =
+            opacity(n, "mediaBackgroundOpacity")?.or(region.media_background_opacity);
+        region.chroma = region.chroma.resolve(n)?;
         region.alignment = self.points.resolve(n, region.alignment)?;
         Ok(region)
     }
@@ -963,5 +1015,26 @@ mod tests {
         assert_eq!(plan(-1), [Media(0), Media(1)]);
         assert_eq!(plan(2), [Media(1), Media(0)]);
         assert_eq!(plan(0), [Media(0), Media(1)]);
+    }
+
+    #[test]
+    fn media_override_individual_key_settings_without_changing_the_region() {
+        let mut layout=layout(r##"<region id="r" chromaKey="lime" chromaKeyOpacity="25%" chromaKeyTolerance="#050505" mediaBackgroundOpacity="35%"/>"##).unwrap();
+        let r = picture(
+            &mut layout,
+            r#"width="50%" chromaKey="red" mediaBackgroundOpacity="0.9""#,
+        );
+        assert_eq!(r.chroma.factor([250, 5, 0]), 0.25);
+        assert_eq!(r.chroma.factor([0, 255, 0]), 1.);
+        assert_eq!(r.media_background_opacity, Some(0.9));
+        let other = picture(&mut layout, "");
+        assert_eq!(other.chroma.factor([0, 255, 0]), 0.25);
+        assert_eq!(other.media_background_opacity, Some(0.35));
+        assert_eq!(
+            picture(&mut layout, r#"chromaKeyOpacity="100%""#)
+                .chroma
+                .factor([0, 255, 0]),
+            1.
+        );
     }
 }

@@ -1928,3 +1928,26 @@ fn animated_layout_validates_targets_and_units() {
         assert!(playlist::parse(&xml(bad), &base, epoch()).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn media_key_validation_and_defaults() {
+    for bad in [
+        "chromaKey='transparent'",
+        "chromaKeyTolerance='5%'",
+        "chromaKeyOpacity='1.1'",
+        "mediaBackgroundOpacity='-5%'",
+    ] {
+        assert!(parse(&format!("<video src='v' {bad}/>")).is_err(), "{bad}");
+    }
+    let item =
+        parse("<img src='a' chromaKey='rgb(0,255,0)'/><brush color='blue' chromaKey='blue'/>")
+            .unwrap();
+    let playlist::Kind::Seq(items) = item.kind else {
+        panic!()
+    };
+    let playlist::Kind::Media { region, .. } = items[0].kind else {
+        panic!()
+    };
+    assert_eq!(region.chroma.factor([0, 255, 0]), 0.);
+    assert_eq!(region.chroma.factor([0, 254, 0]), 1.);
+}
