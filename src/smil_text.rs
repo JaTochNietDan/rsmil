@@ -338,7 +338,7 @@ impl Text {
                 "unexpected text namespace"
             );
             match child.tag_name().name() {
-                "animate" | "set" if depth == 0 => continue,
+                "animate" | "set" | "transitionFilter" if depth == 0 => continue,
                 "br" => self.push(
                     "\n",
                     Style {

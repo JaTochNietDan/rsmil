@@ -1715,3 +1715,74 @@ fn overnight_window_joins_yesterday_and_releases_at_local_end() {
         assert!(playlist::parse(&xml.replace("2027-01-01T01:00", end), &base, epoch()).is_err());
     }
 }
+
+#[test]
+fn inline_filter_holds_previous_frame_until_its_last_repeat() {
+    let item=parse(r#"<img src="a" dur="1s" fill="transition"/>
+        <img src="b" dur="2s"><transitionFilter type="barWipe" dur="400ms" repeatCount="2"/></img>"#).unwrap();
+    let d = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    for (t, wake, count) in [
+        (0, 1000, 2),
+        (1000, 1800, 3),
+        (1799, 1800, 3),
+        (1800, 3000, 2),
+    ] {
+        assert_eq!(active.step(t, &d).unwrap(), Step::Wake(wake));
+        assert_eq!(Rc::strong_count(&d.eof), count);
+    }
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn inline_filter_validates_targets_modes_and_progress() {
+    for tag in [
+        "brush",
+        "smilText",
+        "img src='a'",
+        "video src='b'",
+        "ref src='a.jpg'",
+    ] {
+        let name = tag.split_whitespace().next().unwrap();
+        parse(&format!(
+            r#"<{tag} dur="3s"><transitionFilter type="irisWipe" mode="out" begin="2s"/></{name}>"#
+        ))
+        .unwrap();
+    }
+    for attr in [
+        "mode='reverse'",
+        "from='NaN'",
+        "to='1.1'",
+        "by='-0.2'",
+        "values='0;2'",
+        "dur='0s'",
+        "targetElement='other'",
+        "attributeName='color'",
+    ] {
+        assert!(
+            parse(&format!(
+                r#"<brush><transitionFilter type="fade" {attr}/></brush>"#
+            ))
+            .is_err(),
+            "{attr}"
+        );
+    }
+    assert!(parse(r#"<audio src="a"><transitionFilter type="fade"/></audio>"#).is_err());
+}
+
+#[test]
+fn entrance_cannot_retain_an_older_layer_past_the_incoming_item() {
+    let item = parse(
+        r#"<img src="a" dur="1s" fill="transition"/>
+        <img src="b" dur="1s"><transitionFilter type="barWipe" repeatCount="indefinite"/></img>
+        <img src="c" dur="3s"/>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    active.step(0, &d).unwrap();
+    active.step(1000, &d).unwrap();
+    assert_eq!(Rc::strong_count(&d.eof), 3);
+    assert_eq!(active.step(2000, &d).unwrap(), Step::Wake(5000));
+    assert_eq!(Rc::strong_count(&d.eof), 2);
+}

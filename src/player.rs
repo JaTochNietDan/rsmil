@@ -492,6 +492,11 @@ impl<'a> Active<'a> {
                             return Ok(Step::Wake(next));
                         }
                         Step::Done(t) => {
+                            // An entrance cannot outlive its target, even if the filter
+                            // repeats indefinitely or natural EOF arrives early.
+                            if self.transition_end.take().is_some() {
+                                self.gap.clear();
+                            }
                             match item.fill {
                                 Fill::Transition => {
                                     self.gap.append(&mut active.held);
@@ -504,7 +509,7 @@ impl<'a> Active<'a> {
                                         Some(
                                             next.begin
                                                 .resolve(t)
-                                                .saturating_add(effects.enter?.duration)
+                                                .saturating_add(effects.entrance_duration()?)
                                                 .min(self.limit),
                                         )
                                     });

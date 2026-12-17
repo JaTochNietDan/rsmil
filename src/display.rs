@@ -477,7 +477,7 @@ impl Presentation {
                 Paint::Media(index) => &self.previous[index],
             };
             let mut visual = *visual;
-            let (brush, wake) = self.scene.animate(&mut visual);
+            let (brush, wake, draw) = self.scene.animate(&mut visual);
             let schedule = |wake: Option<i64>| {
                 if visual.paused.is_none()
                     && visual.frozen_time.is_none()
@@ -507,7 +507,6 @@ impl Presentation {
                 continue;
             }
             let painter = ui.painter().with_clip_rect(clip);
-            let draw = visual.sample();
             if let Some(ms) = draw.wake_ms {
                 if ms == 0 {
                     ui.ctx().request_repaint();

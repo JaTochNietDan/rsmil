@@ -139,14 +139,29 @@ pub enum Paint {
 }
 
 impl Scene {
+    pub fn entrance(&self, n: Node) -> Option<crate::timing::Tick> {
+        self.animations.get(&n.id())?.entrance()
+    }
+
     pub fn animate(
         &self,
         visual: &mut crate::transition::Visual,
-    ) -> (Option<Color32>, Option<crate::timing::Tick>) {
+    ) -> (
+        Option<Color32>,
+        Option<crate::timing::Tick>,
+        crate::transition::Draw,
+    ) {
         if let Some(styles) = self.animations.get(&visual.node) {
-            styles.sample(visual.simple_time(), &mut visual.region.media_opacity)
+            let time = visual.simple_time();
+            let (brush, wake) = styles.sample(time, &mut visual.region.media_opacity);
+            let (filter, next) = styles.filter(time);
+            (
+                brush,
+                wake.into_iter().chain(next).min(),
+                visual.sample(filter),
+            )
         } else {
-            (None, None)
+            (None, None, visual.sample(None))
         }
     }
 

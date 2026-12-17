@@ -1,6 +1,7 @@
 //! Simple-time keyframes shared by source cropping, media opacity and solid colors.
 use crate::playlist::MediaType;
 use crate::timing::{Tick, clock};
+use crate::transition::{Draw, Transition};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::Color32;
 use roxmltree::Node;
@@ -56,9 +57,18 @@ pub(super) struct Track<T> {
 
 impl<T: Copy> Track<T> {
     pub fn parse(n: Node, parse: impl Fn(&str) -> Result<T>) -> Result<Self> {
+        Self::parse_inner(n, parse, None)
+    }
+
+    fn parse_inner(
+        n: Node,
+        parse: impl Fn(&str) -> Result<T>,
+        defaults: Option<(T, T)>,
+    ) -> Result<Self> {
+        let filter = defaults.is_some();
         let set = n.has_tag_name("set");
         ensure!(
-            matches!(n.tag_name().name(), "animate" | "animateColor" | "set")
+            (filter || matches!(n.tag_name().name(), "animate" | "animateColor" | "set"))
                 && n.tag_name().namespace() == n.parent_element().unwrap().tag_name().namespace()
                 && !n.children().any(|c| c.is_element()
                     || c.is_text() && !c.text().unwrap_or_default().trim().is_empty()),
@@ -74,21 +84,46 @@ impl<T: Copy> Track<T> {
         }
         crate::playlist::attributes(
             n,
-            &[
-                "attributeName",
-                "values",
-                "from",
-                "to",
-                "begin",
-                "dur",
-                "repeatCount",
-                "fill",
-                "calcMode",
-                "keyTimes",
-                "keySplines",
-                "end",
-                "repeatDur",
-            ],
+            if filter {
+                &[
+                    "values",
+                    "from",
+                    "to",
+                    "by",
+                    "begin",
+                    "dur",
+                    "repeatCount",
+                    "fill",
+                    "calcMode",
+                    "keyTimes",
+                    "keySplines",
+                    "end",
+                    "repeatDur",
+                    "type",
+                    "subtype",
+                    "mode",
+                    "direction",
+                    "fadeColor",
+                    "horzRepeat",
+                    "vertRepeat",
+                ]
+            } else {
+                &[
+                    "attributeName",
+                    "values",
+                    "from",
+                    "to",
+                    "begin",
+                    "dur",
+                    "repeatCount",
+                    "fill",
+                    "calcMode",
+                    "keyTimes",
+                    "keySplines",
+                    "end",
+                    "repeatDur",
+                ]
+            },
         )?;
         for attr in ["min", "max", "fillDefault", "restart", "restartDefault"] {
             ensure!(
@@ -100,6 +135,7 @@ impl<T: Copy> Track<T> {
         let dur = match n.attribute("dur") {
             None | Some("indefinite") if set => Tick::MAX,
             Some(v) => clock(v)?,
+            None if filter => 1000,
             None => bail!("animation requires dur"),
         };
         ensure!(dur > 0, "invalid animation duration");
@@ -127,6 +163,7 @@ impl<T: Copy> Track<T> {
         }
         let mode = n.attribute("calcMode").unwrap_or("linear");
         let discrete = match mode {
+            "paced" if filter => false,
             "linear" | "spline" => false,
             "discrete" => true,
             v => bail!("unsupported animation calcMode {v}"),
@@ -143,6 +180,8 @@ impl<T: Copy> Track<T> {
                 .split(';')
                 .map(|s| parse(s.trim()).map(Some))
                 .collect::<Result<Vec<_>>>()?
+        } else if let Some((from, to)) = defaults {
+            vec![Some(from), Some(to)]
         } else {
             let to = parse(
                 n.attribute("to")
@@ -302,10 +341,12 @@ impl<T: Copy> Track<T> {
                 .splines
                 .get(next - 1)
                 .map_or(progress, |curve| curve.ease(progress));
-            for (x, y) in result.iter_mut().zip(value(*b)) {
+            let target = value(*b);
+            let changing = result != target;
+            for (x, y) in result.iter_mut().zip(target) {
                 *x += (y - *x) * progress;
             }
-            if !done {
+            if !done && changing {
                 wake = Some(0);
             }
         }
@@ -313,8 +354,50 @@ impl<T: Copy> Track<T> {
     }
 }
 
+struct Filter {
+    transition: Transition,
+    out: bool,
+    progress: Track<f32>,
+}
+
+impl Filter {
+    fn parse(n: Node) -> Result<Self> {
+        let transition = Transition::parse(n)?.context("unsupported inline transition pattern")?;
+        let out = match n.attribute("mode").unwrap_or("in") {
+            "in" => false,
+            "out" => true,
+            _ => bail!("invalid transitionFilter mode"),
+        };
+        let progress = |v: &str| -> Result<f32> {
+            let p = v.trim().parse()?;
+            ensure!((0.0..=1.0).contains(&p), "invalid filter progress");
+            Ok(p)
+        };
+        let pair = if n.has_attribute("values") {
+            (0., 1.)
+        } else {
+            let from = progress(n.attribute("from").unwrap_or("0"))?;
+            let to = if let Some(to) = n.attribute("to") {
+                progress(to)?
+            } else if let Some(by) = n.attribute("by") {
+                from + progress(by)?
+            } else {
+                1.
+            };
+            (from, to)
+        };
+        let progress = Track::parse_inner(n, progress, Some(pair))?;
+        Ok(Self {
+            transition,
+            out,
+            progress,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Styles {
+    filters: Vec<Filter>,
     opacity: Vec<Track<f32>>,
     color: Vec<Track<Color32>>,
     base: Color32,
@@ -329,6 +412,14 @@ impl Styles {
         let mut styles = Self::default();
         for child in n.children().filter(Node::is_element) {
             let tag = child.tag_name().name();
+            if tag == "transitionFilter" {
+                ensure!(
+                    media != Some(MediaType::Audio),
+                    "visual filter requires visual media"
+                );
+                styles.filters.push(Filter::parse(child)?);
+                continue;
+            }
             if n.has_tag_name("smilText") && !matches!(tag, "animate" | "animateColor" | "set") {
                 continue;
             }
@@ -358,16 +449,41 @@ impl Styles {
                 ),
             }
         }
-        if styles.opacity.is_empty() && styles.color.is_empty() {
+        if styles.filters.is_empty() && styles.opacity.is_empty() && styles.color.is_empty() {
             return Ok(None);
         }
         if !styles.color.is_empty() {
             styles.base = color(n.attribute("color").unwrap_or("transparent"))?;
         }
         // Later starts take precedence. For simultaneous starts, keep document order.
+        styles.filters.sort_by_key(|f| f.progress.begin);
         Track::sort(&mut styles.opacity);
         Track::sort(&mut styles.color);
         Ok(Some(styles))
+    }
+
+    pub fn entrance(&self) -> Option<Tick> {
+        let filter = self.filters.iter().rev().find(|f| f.progress.begin == 0)?;
+        let track = &filter.progress;
+        (!filter.out).then(|| (track.dur as f64 * track.count).ceil() as Tick)
+    }
+
+    // Later starts win, with document order breaking ties. Schedule the next
+    // start even when the current filter is frozen or between discrete steps.
+    pub fn filter(&self, time: Tick) -> (Option<Draw>, Option<Tick>) {
+        let end = self.filters.partition_point(|f| f.progress.begin <= time);
+        let wake = self.filters.get(end).map(|f| f.progress.begin - time);
+        for f in self.filters[..end].iter().rev() {
+            let track = &f.progress;
+            if !track.freeze && (time - track.begin) as f64 / track.dur as f64 >= track.count {
+                continue;
+            }
+            let ([p], next) = track.sample(time, [0.], |p| [p]);
+            let mut draw = Draw::default();
+            f.transition.render(&mut draw, p.clamp(0., 1.), f.out);
+            return (Some(draw), wake.into_iter().chain(next).min());
+        }
+        (None, wake)
     }
 
     pub fn sample(&self, time: Tick, opacity: &mut Option<f32>) -> (Option<Color32>, Option<Tick>) {
@@ -465,5 +581,58 @@ mod tests {
             assert!((opacity.unwrap() - expected).abs() < 0.00001);
             assert_eq!(wake.is_none(), time >= 2500);
         }
+    }
+
+    #[test]
+    fn filter_defaults_repeats_and_freeze_follow_simple_time() {
+        let s = styles(
+            r#"<brush><transitionFilter type="fade" begin="1s" mode="out"
+            from="0.25" by="0.5" calcMode="paced" repeatCount="1.5" fill="freeze"/></brush>"#,
+        );
+        assert_eq!(s.entrance(), None);
+        assert_eq!(s.filter(0).1, Some(1000));
+        assert!(s.filter(999).0.is_none());
+        for (t, opacity, wake) in [
+            (1000, 0.75, Some(0)),
+            (1500, 0.5, Some(0)),
+            (2000, 0.75, Some(0)),
+            (2500, 0.5, None),
+            (9000, 0.5, None),
+        ] {
+            let (draw, next) = s.filter(t);
+            assert_eq!(draw.unwrap().opacity, opacity);
+            assert_eq!(next, wake);
+        }
+    }
+
+    #[test]
+    fn inline_filter_overrides_and_resumes_discrete_track() {
+        let s = styles(
+            r#"<img><transitionFilter type="fade" values="0;0.5;1" from="ignored" by="ignored" dur="3s" calcMode="discrete"/>
+        <transitionFilter type="fade" begin="500ms" dur="1s" from="1" to="0"/></img>"#,
+        );
+        assert_eq!(s.entrance(), Some(3000));
+        let (d, w) = s.filter(0);
+        assert_eq!(d.unwrap().opacity, 0.);
+        assert_eq!(w, Some(500));
+        assert_eq!(s.filter(750).0.unwrap().opacity, 0.75);
+        assert_eq!(s.filter(1500).0.unwrap().opacity, 0.5);
+        assert_eq!(s.filter(2000).0.unwrap().opacity, 1.);
+        assert!(s.filter(3000).0.is_none());
+    }
+
+    #[test]
+    fn inline_wipe_uses_animated_progress_and_repeated_geometry() {
+        use eframe::egui::{Rect, pos2};
+        let s = styles(
+            r#"<brush><transitionFilter type="barWipe" horzRepeat="2"
+        values="0;0.75;1" keyTimes="0;0.25;1"/></brush>"#,
+        );
+        let rect = Rect::from_min_max(pos2(0., 0.), pos2(200., 100.));
+        let draw = s.filter(250).0.unwrap();
+        let clips = draw.visible_rects(rect).collect::<Vec<_>>();
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].width(), 75.);
+        assert_eq!(clips[1].right(), 175.);
     }
 }

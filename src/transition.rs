@@ -32,12 +32,8 @@ pub struct Transition {
 #[derive(Default)]
 pub struct Classes(HashMap<String, Option<Transition>>);
 
-impl Classes {
-    pub fn declare(&mut self, n: Node) -> Result<()> {
-        let id = n
-            .attribute("id")
-            .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
-            .context("transition requires an id")?;
+impl Transition {
+    pub fn parse(n: Node) -> Result<Option<Self>> {
         let kind = n.attribute("type").context("transition requires a type")?;
         let subtype = n.attribute("subtype").unwrap_or("");
         let reverse = match n.attribute("direction").unwrap_or("forward") {
@@ -94,7 +90,7 @@ impl Classes {
                 .ok()
                 .filter(|&n| n > 0)
         };
-        let class = effect.and_then(|effect| {
+        Ok(effect.and_then(|effect| {
             let mut grid = [count("horzRepeat")?, count("vertRepeat")?];
             match effect {
                 Effect::Fade(_) => grid = [1, 1],
@@ -113,7 +109,17 @@ impl Classes {
                 from,
                 to,
             })
-        });
+        }))
+    }
+}
+
+impl Classes {
+    pub fn declare(&mut self, n: Node) -> Result<()> {
+        let id = n
+            .attribute("id")
+            .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+            .context("transition requires an id")?;
+        let class = Transition::parse(n)?;
         ensure!(
             self.0.insert(id.to_owned(), class).is_none(),
             "duplicate transition {id}"
@@ -128,6 +134,7 @@ impl Classes {
                 .find_map(|id| self.0.get(id.trim()).copied().flatten())
         };
         Effects {
+            inline_enter: None,
             enter: choose("transIn"),
             exit: choose("transOut"),
         }
@@ -136,6 +143,7 @@ impl Classes {
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Effects {
+    pub inline_enter: Option<Tick>,
     pub enter: Option<Transition>,
     pub exit: Option<Transition>,
 }
@@ -162,6 +170,20 @@ pub struct Draw {
     pub opacity: f32,
     pub color: Option<Color32>,
     pub wake_ms: Option<Tick>,
+}
+
+impl Default for Draw {
+    fn default() -> Self {
+        Self {
+            clip: Rect::from_min_max(eframe::egui::Pos2::ZERO, eframe::egui::pos2(1., 1.)),
+            grid: [1, 1],
+            four_box: None,
+            outside: false,
+            opacity: 1.,
+            color: None,
+            wake_ms: None,
+        }
+    }
 }
 
 impl Draw {
@@ -217,9 +239,9 @@ impl Visual {
             .as_millis() as Tick
     }
 
-    pub fn sample(self) -> Draw {
+    pub fn sample(self, inline: Option<Draw>) -> Draw {
         let elapsed = self.offset.saturating_add(self.elapsed());
-        let mut draw = self.effects.at(elapsed, self.duration);
+        let mut draw = inline.unwrap_or_else(|| self.effects.at(elapsed, self.duration));
         draw.opacity *= self.region.media_opacity.unwrap_or(1.);
         if let Some((mode, _)) = self.paused {
             draw.wake_ms = None;
@@ -232,16 +254,12 @@ impl Visual {
 }
 
 impl Effects {
+    pub fn entrance_duration(self) -> Option<Tick> {
+        self.inline_enter.or_else(|| self.enter.map(|t| t.duration))
+    }
+
     pub fn at(self, elapsed: Tick, duration: Tick) -> Draw {
-        let mut draw = Draw {
-            clip: Rect::from_min_max(eframe::egui::Pos2::ZERO, eframe::egui::pos2(1., 1.)),
-            grid: [1, 1],
-            four_box: None,
-            outside: false,
-            opacity: 1.,
-            color: None,
-            wake_ms: None,
-        };
+        let mut draw = Draw::default();
         let enter_end = self.enter.map_or(0, |t| t.duration);
         if let Some(enter) = self.enter
             && elapsed < enter.duration
@@ -278,6 +296,10 @@ impl Transition {
                 0
             });
         }
+        self.render(draw, p, out);
+    }
+
+    pub fn render(self, draw: &mut Draw, p: f32, out: bool) {
         draw.grid = self.grid;
         let bounds = draw.clip;
         // Reversing a geometric wipe exchanges inside and outside while the

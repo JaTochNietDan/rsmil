@@ -374,6 +374,14 @@ struct ParseContext<'a, 'doc, 'input> {
     tests: crate::content::Tests,
 }
 
+impl ParseContext<'_, '_, '_> {
+    fn effects(&self, n: Node) -> crate::transition::Effects {
+        let mut effects = self.transitions.resolve(n);
+        effects.inline_enter = self.layout.scene.entrance(n);
+        effects
+    }
+}
+
 fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Result<Kind> {
     use crate::priority::{Class, Schedule, Window};
     let mut classes = Vec::new();
@@ -633,7 +641,7 @@ fn item(
         Kind::Inline {
             content: Inline::Brush(color),
             region: context.layout.resolve(n)?,
-            effects: context.transitions.resolve(n),
+            effects: context.effects(n),
         }
     } else if name == "smilText" {
         let region = context.layout.resolve(n)?;
@@ -645,7 +653,7 @@ fn item(
         Kind::Inline {
             content: Inline::Text(std::sync::Arc::new(text)),
             region,
-            effects: context.transitions.resolve(n),
+            effects: context.effects(n),
         }
     } else if media {
         attributes(
@@ -710,7 +718,7 @@ fn item(
                 sound,
                 clip,
                 region,
-                effects: context.transitions.resolve(n),
+                effects: context.effects(n),
                 media_type,
             }
         } else {
