@@ -3368,3 +3368,94 @@ fn invalid_dynamic_layout_is_isolated_and_unbound_placement_ignored() {
     assert_eq!(d.starts.borrow().len(), 1);
     assert_eq!(d.starts.borrow()[0].0, "file:///safe");
 }
+
+fn ticker_playlist(attributes: &str, body: &str) -> playlist::Item {
+    let xml = format!(r#"<smil><head>
+    <layout><root-layout width="800" height="400"/><region id="panel"/></layout>
+    <state><data><span>25</span></data></state></head>
+    <body>{}</body></smil>"#,body.replace("$ticker",&format!(r#"<smilText id="crawl" region="panel" textConceal="both" textRate="100" {attributes}>News</smilText>"#)));
+    playlist::parse(&xml, &Url::parse("file:///sign.smil").unwrap(), epoch()).unwrap()
+}
+
+fn ticker_duration(attributes: &str) -> Tick {
+    let item = ticker_playlist(attributes, "$ticker");
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let Step::Wake(end) = settle(&mut a, &d, 0) else {
+        panic!()
+    };
+    assert_eq!(settle(&mut a, &d, end), Step::Done(end));
+    end
+}
+
+#[test]
+fn moving_caption_duration_matches_the_resolved_panel() {
+    for (mode, axis) in [("crawl", "width"), ("scroll", "height")] {
+        let static_size = ticker_duration(&format!(r#"textMode="{mode}" {axis}="25%""#));
+        assert_eq!(
+            ticker_duration(&format!(r#"textMode="{mode}" {axis}="{{span}}%""#)),
+            static_size
+        );
+        assert_eq!(
+            ticker_duration(&format!(r#"textMode="{mode}" {axis}="{{span}}%" dur="3s""#)),
+            3000
+        );
+        assert_eq!(
+            ticker_duration(&format!(
+                r#"textMode="{mode}" {axis}="{{span}}%" max="500ms""#
+            )),
+            500
+        );
+    }
+}
+
+#[test]
+fn measured_crawl_repeats_keep_their_extent_and_restarts_remeasure() {
+    let period = ticker_duration(r#"textMode="crawl" width="25%""#);
+    assert!((2000..4000).contains(&period));
+    let root = ticker_playlist(
+        r#"textMode="crawl" width="{span}%" begin="0;10s" repeatCount="1.5""#,
+        r#"<par>$ticker<setvalue begin="100ms" ref="span" value="50"/></par>"#,
+    );
+    let d = Fake::default();
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(100));
+    assert_eq!(settle(&mut a, &d, 100), Step::Wake(period));
+    let first_end = period * 3 / 2;
+    assert_eq!(settle(&mut a, &d, period), Step::Wake(first_end));
+    assert_eq!(d.last_inline.get().unwrap().region.logical_size().x, 200.);
+    assert_eq!(settle(&mut a, &d, first_end), Step::Wake(10000));
+    let longer = period + 2000;
+    assert_eq!(settle(&mut a, &d, 10000), Step::Wake(10000 + longer));
+    assert_eq!(d.last_inline.get().unwrap().region.logical_size().x, 400.);
+    let last = 10000 + longer * 3 / 2;
+    assert_eq!(settle(&mut a, &d, last), Step::Done(last));
+}
+
+#[test]
+fn measured_crawl_late_join_and_syncbase_use_actual_deadline() {
+    let period = ticker_duration(r#"textMode="crawl" width="25%""#);
+    let root = ticker_playlist(
+        r#"textMode="crawl" width="{span}%" repeatCount="3""#,
+        r#"<par><img src="early" begin="crawl.end-250ms" dur="1s"/>$ticker</par>"#,
+    );
+    let d = Fake::default();
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    let join = period * 2 + 123;
+    let early = period * 3 - 250;
+    assert_eq!(settle(&mut a, &d, join), Step::Wake(early));
+    let v = d.last_inline.get().unwrap();
+    assert_eq!(v.simple_offset, 123);
+    assert_eq!(v.duration, period * 3);
+    assert_eq!(settle(&mut a, &d, early), Step::Wake(period * 3));
+    assert_eq!(d.starts.borrow()[0], ("file:///early".into(), 0));
+    let seq = ticker_playlist(
+        r#"textMode="crawl" width="{span}%""#,
+        r#"$ticker<img src="next" dur="2s"/>"#,
+    );
+    let d = Fake::default();
+    let mut a = Active::new(&seq, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, period + 150), Step::Wake(period + 2000));
+    assert!(d.last_inline.get().is_none());
+    assert_eq!(d.starts.borrow()[0], ("file:///next".into(), 150));
+}

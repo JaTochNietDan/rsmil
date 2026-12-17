@@ -78,6 +78,7 @@ pub struct Active<'a> {
     resolved: Option<Box<Kind>>,
     model: Option<Box<crate::state::Model>>,
     anchor: Tick,
+    period: Option<Tick>,
     active_end: Tick,
     waiting_end: bool,
     forecast: Option<Tick>,
@@ -135,12 +136,6 @@ impl<'a> Active<'a> {
     }
 
     fn interval(item: &'a Item, start: Tick, end: Tick, parent_limit: Tick) -> Self {
-        let count_end = match (item.dur, item.repetitions) {
-            (Some(d), Some(count)) if d != Tick::MAX => {
-                start.saturating_add((d as f64 * count) as Tick)
-            }
-            _ => Tick::MAX,
-        };
         let repeat_end = item
             .repeat_dur
             .map_or(Tick::MAX, |d| start.saturating_add(d));
@@ -150,16 +145,13 @@ impl<'a> Active<'a> {
         } else {
             parent_limit.min(start.saturating_add(item.max))
         };
-        let active_end = latest_end
-            .min(end.max(earliest_end))
-            .min(count_end)
-            .min(repeat_end);
-        let limit = active_end.min(item.dur.map_or(Tick::MAX, |d| start.saturating_add(d)));
-        Self {
+        let active_end = latest_end.min(end.max(earliest_end)).min(repeat_end);
+        let mut active = Self {
             item,
             resolved: None,
             model: None,
             anchor: start,
+            period: None,
             iteration: 0,
             next_cue: 0,
             observed: None,
@@ -174,10 +166,30 @@ impl<'a> Active<'a> {
             },
             transition_end: None,
             start,
-            limit,
+            limit: active_end,
             state: State::New,
             held: Vec::new(),
             gap: Vec::new(),
+        };
+        if let Some(period) = item.dur {
+            active.bind_period(period);
+        }
+        active
+    }
+
+    // A measured simple duration has the same repeat, min/max and parent
+    // constraints as one known when the playlist was parsed.
+    fn bind_period(&mut self, period: Tick) {
+        self.period = Some(period);
+        if period != Tick::MAX
+            && let Some(count) = self.item.repetitions
+        {
+            let count_end = self.anchor.saturating_add((period as f64 * count) as Tick);
+            self.active_end = self.active_end.min(count_end);
+        }
+        self.limit = self.active_end.min(self.anchor.saturating_add(period));
+        if !matches!(self.item.fill, Fill::Freeze | Fill::Hold) {
+            self.visual_end = self.active_end.max(self.earliest_end);
         }
     }
 
@@ -193,7 +205,7 @@ impl<'a> Active<'a> {
         if self.waiting_end {
             return None;
         }
-        if self.item.dur.is_some() || self.item.end.is_some() {
+        if self.period.is_some() || self.item.end.is_some() {
             let end = self.active_end.max(self.earliest_end);
             return (end != Tick::MAX).then_some(end);
         }
@@ -319,12 +331,12 @@ impl<'a> Active<'a> {
                 // Preserve scheduled boundaries. An indefinite failed source has
                 // no next boundary, so reopen it in signage mode instead of
                 // leaving a permanent blank screen.
-                if self.item.dur == Some(Tick::MAX) && decoder.continuous() {
+                if self.period == Some(Tick::MAX) && decoder.continuous() {
                     let retry = now.saturating_add(5000).min(self.limit);
                     self.state = State::Retry(retry);
                     Ok(Step::Wake(retry))
                 } else if self.limit != Tick::MAX
-                    && (self.item.dur.is_some() || self.item.end.is_some())
+                    && (self.period.is_some() || self.item.end.is_some())
                 {
                     self.state = State::Holding;
                     Ok(Step::Wake(self.limit))
@@ -425,7 +437,7 @@ impl<'a> Active<'a> {
             } else {
                 self.visual_end.saturating_sub(self.anchor)
             },
-            natural_end: self.item.dur.is_none()
+            natural_end: self.period.is_none()
                 && self.item.end.is_none()
                 && self.item.repetitions == Some(1.)
                 && self.visual_end == self.active_end,
@@ -441,8 +453,36 @@ impl<'a> Active<'a> {
         if let State::Done(t) = self.state {
             return Ok(Step::Done(t));
         }
+        // Resolve before late-join arithmetic so progress, repeats and
+        // syncbase listeners all use the measured panel, even on frame one.
+        let mut guard_checked = false;
+        if self.resolved.is_none()
+            && self.start <= now
+            && now < self.limit
+            && let Some(attrs) = self.item.templates.as_ref().filter(|t| t.measure_text)
+        {
+            if !pending.accepts(self.item) {
+                self.earliest_end = self.start;
+                return Ok(self.finish(self.start));
+            }
+            guard_checked = true;
+            let kind = attrs.render(&self.item.kind, pending.model())?;
+            let Kind::Inline {
+                content: crate::playlist::Inline::Text(text),
+                region,
+                ..
+            } = kind.as_ref()
+            else {
+                unreachable!("only moving inline text needs activation-time measurement")
+            };
+            let period = text.motion_duration(region.logical_size());
+            if period > 0 {
+                self.bind_period(period);
+            }
+            self.resolved = Some(kind);
+        }
         if self.item.repetitions != Some(1.)
-            && let Some(period) = self.item.dur
+            && let Some(period) = self.period
             && period > 0
             && now >= self.limit
         {
@@ -467,7 +507,7 @@ impl<'a> Active<'a> {
         if now < self.start {
             return Ok(Step::Wake(self.start.min(self.limit)));
         }
-        if matches!(self.state, State::New) && !pending.accepts(self.item) {
+        if matches!(self.state, State::New) && !guard_checked && !pending.accepts(self.item) {
             self.earliest_end = self.start;
             return Ok(self.finish(self.start));
         }
@@ -517,7 +557,7 @@ impl<'a> Active<'a> {
                         self.visual(now, *region, *effects),
                         now.saturating_sub(self.start),
                     );
-                    if self.item.dur.is_none() && self.item.end.is_none() {
+                    if self.period.is_none() && self.item.end.is_none() {
                         self.state = State::Media(player);
                         return Ok(self.complete(self.start));
                     }
@@ -535,7 +575,7 @@ impl<'a> Active<'a> {
                 } => {
                     let visual = self.visual(now, *region, *effects);
                     if *media_type == MediaType::Image
-                        && self.item.dur.is_none()
+                        && self.period.is_none()
                         && self.item.end.is_none()
                     {
                         if self.item.fill != Fill::Remove {
@@ -636,11 +676,11 @@ impl<'a> Active<'a> {
         let natural_end = match &mut self.state {
             State::Media(player) => {
                 if !player.finished()? {
-                    if player.discrete() && self.item.dur.is_none() && self.item.end.is_none() {
+                    if player.discrete() && self.period.is_none() && self.item.end.is_none() {
                         return Ok(self.complete(self.start));
                     }
                     if self.forecast.is_none()
-                        && self.item.dur.is_none()
+                        && self.period.is_none()
                         && self.item.end.is_none()
                         && self.item.repetitions == Some(1.)
                         && let Some(remaining) = player.remaining()
@@ -653,7 +693,7 @@ impl<'a> Active<'a> {
                     }
                     return Ok(Step::Wake(self.limit));
                 }
-                if self.item.dur.is_some()
+                if self.period.is_some()
                     || (self.item.end.is_some() && self.item.repetitions == Some(1.))
                 {
                     if let State::Media(player) = std::mem::replace(&mut self.state, State::Holding)
@@ -744,7 +784,7 @@ impl<'a> Active<'a> {
                 *cursor
             }
             State::Exclusive(running) => {
-                let fixed = self.item.dur.is_some() || self.item.end.is_some();
+                let fixed = self.period.is_some() || self.item.end.is_some();
                 match running.step(
                     now,
                     decoder,
@@ -772,7 +812,7 @@ impl<'a> Active<'a> {
                 };
                 let mut wake: Option<Tick> = None;
                 let mut last = self.start;
-                let sync = if self.item.dur.is_some() || self.item.end.is_some() {
+                let sync = if self.period.is_some() || self.item.end.is_some() {
                     EndSync::Last
                 } else {
                     self.item.end_sync
@@ -790,7 +830,7 @@ impl<'a> Active<'a> {
                         continue;
                     };
                     let done = matches!(child.state, State::Done(_));
-                    let forecast = child.forecast;
+                    let timing = (child.forecast, child.period);
                     let step = child.step_inner(now, decoder, pending)?;
                     if let Some(events) = events {
                         events.observe(index, child, &step, now);
@@ -804,7 +844,7 @@ impl<'a> Active<'a> {
                             }
                         }
                     }
-                    boundaries_changed |= forecast != child.forecast
+                    boundaries_changed |= timing != (child.forecast, child.period)
                         || (!done && matches!(child.state, State::Done(_)));
                 }
                 if let Some(end) = cutoff {
@@ -821,7 +861,7 @@ impl<'a> Active<'a> {
                     wake = Some(wake.map_or(t, |v| v.min(t)));
                 }
                 if wake.is_none()
-                    && (self.item.dur.is_some() || self.item.end.is_some())
+                    && (self.period.is_some() || self.item.end.is_some())
                     && events.as_ref().is_some_and(|e| e.interactive())
                 {
                     return Ok(Step::Wake(self.limit));
@@ -875,7 +915,7 @@ impl<'a> Active<'a> {
     fn complete(&mut self, natural_end: Tick) -> Step {
         // A sequence or stream may only reveal its duration at EOF. Advance from
         // that boundary and allow the next iteration to have its own duration.
-        if self.item.dur.is_none() && self.item.repetitions != Some(1.) {
+        if self.period.is_none() && self.item.repetitions != Some(1.) {
             let elapsed = natural_end.saturating_sub(self.start);
             self.iteration += 1;
             let remaining = self.item.repetitions.unwrap_or(f64::INFINITY) - self.iteration as f64;
@@ -896,7 +936,7 @@ impl<'a> Active<'a> {
             return self.finish(natural_end);
         }
 
-        if self.item.dur.is_some() || self.item.end.is_some() {
+        if self.period.is_some() || self.item.end.is_some() {
             self.collect_frames();
             Step::Wake(self.limit)
         } else {

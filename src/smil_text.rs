@@ -411,10 +411,25 @@ impl Text {
         }
         // Without a finite simple duration, measure once in canvas coordinates.
         // The scheduler and renderer then share a deadline independent of resizes.
-        let rate = *self.style.rate.get_or_insert(40);
+        self.style.rate.get_or_insert(40);
+        self.duration = self.motion_duration(view);
+    }
+
+    // An interpolated panel has no final extent until activation. With an
+    // explicit pixel rate the renderer only needs elapsed time, so every
+    // activation can share the parsed text and its timed fragments.
+    pub fn defer_motion(&mut self) -> bool {
+        if !self.style.mode.moving() {
+            return false;
+        }
+        self.style.rate.get_or_insert(40);
+        true
+    }
+
+    pub fn motion_duration(&self, view: egui::Vec2) -> Tick {
+        let rate = self.style.rate.unwrap_or(40);
         if rate == 0 {
-            self.duration = Tick::MAX;
-            return;
+            return Tick::MAX;
         }
         thread_local! {static MEASURE: egui::Context = egui::Context::default();}
         let (job, _) = self.job(Tick::MAX, view.x, 1.);
@@ -425,10 +440,9 @@ impl Text {
             size
         });
         let ms = (self.travel(view, size).distance * 1000. / rate as f32).ceil() as Tick;
-        let origin = self.fragments.last().unwrap().first;
-        self.duration = self
-            .duration
-            .max(self.fragments[origin].at.saturating_add(ms));
+        let last = self.fragments.last().unwrap();
+        last.at
+            .max(self.fragments[last.first].at.saturating_add(ms))
     }
 
     fn visit(&mut self, n: Node, styles: &Styles, style: Style, depth: usize) -> Result<()> {
@@ -818,6 +832,8 @@ mod tests {
         assert!(first > 5000);
         text.set_duration(None, egui::vec2(700., 100.));
         assert_eq!(text.duration(), first + 2000);
+        text.set_duration(None, egui::vec2(300., 100.));
+        assert_eq!(text.duration(), first - 2000);
     }
 
     #[test]

@@ -94,7 +94,7 @@ For dynamically timed groups, RSMIL sends cues to active containers as playback 
 
 For a clip with a natural duration, `begin="clip.end+250ms"` waits for playback to finish. A cue such as `begin="clip.end-1s"` uses the duration reported by the decoder for a single play. Buffering may shift the actual end. If the duration is unknown until completion, the player joins the cue late or skips it if it has expired. Set an explicit duration for predictable overlaps. The validator rejects missing timing IDs and cycles of explicit timing references. A cue already scheduled from a predicted end may be inaccurate if a later event changes that end.
 
-For predictable ticker timing, set a finite `dur` and use `textConceal="both"` to enter and leave the screen completely. Without a finite duration, automatic motion defaults to 40 canvas pixels per second. Intrinsic timing uses the final text layout and assumes a 960 × 540 canvas when no layout is declared. Jump mode uses whole rendered rows, with best-effort concealment.
+For predictable ticker timing, set a finite `dur` and use `textConceal="both"` to enter and leave the screen completely. Without a finite duration, automatic motion defaults to 40 canvas pixels per second. For inline captions without `dur` or `end`, the player measures the text in the resolved panel at activation. Simple repeats keep that timing. A restart picks up changes to the panel size. Resizing the window leaves the schedule intact. The default canvas is 960 × 540. Jump mode uses whole rendered rows, with best-effort concealment.
 
 To check whether a playlist uses the supported syntax before putting it on a screen, run `mise exec -- cargo run --locked -- --check path/to/playlist.smil`.
 

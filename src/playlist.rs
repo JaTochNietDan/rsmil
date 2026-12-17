@@ -921,9 +921,18 @@ fn item(
     } else if name == "smilText" {
         let region = context.layout.resolve(n)?;
         let mut text = crate::smil_text::Text::parse(n, &context.styles)?;
-        text.set_duration(dur, region.logical_size());
-        if dur.is_none() && end.is_none() && text.duration() > 0 {
-            dur = Some(text.duration());
+        if dur.is_none()
+            && end.is_none()
+            && let Some(attrs) = templates.as_mut()
+            && attrs.placement.is_some()
+            && text.defer_motion()
+        {
+            attrs.measure_text = true;
+        } else {
+            text.set_duration(dur, region.logical_size());
+            if dur.is_none() && end.is_none() && text.duration() > 0 {
+                dur = Some(text.duration());
+            }
         }
         Kind::Inline {
             content: Inline::Text(std::sync::Arc::new(text)),
