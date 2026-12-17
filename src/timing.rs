@@ -230,6 +230,52 @@ pub fn values(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+// SMIL 1.0 syncbase syntax names a begin, an end, or an offset from
+// the source begin. Resolve it through the same graph as modern references.
+fn legacy_syncbase(s: &str) -> Result<(&str, Point, Tick)> {
+    let (id, point) = s
+        .strip_prefix("id(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.split_once(")("))
+        .context("expected id(name)(begin), id(name)(end) or id(name)(clock)")?;
+    ensure!(
+        !id.is_empty() && !id.contains(['(', ')']),
+        "invalid legacy syncbase id"
+    );
+    Ok(match point {
+        "begin" => (id, Point::Begin, 0),
+        "end" => (id, Point::End, 0),
+        value => (id, Point::Begin, clock(value)?),
+    })
+}
+
+pub fn legacy_repeat(n: roxmltree::Node) -> Result<Option<Option<f64>>> {
+    let Some(value) = n.attribute("repeat") else {
+        return Ok(None);
+    };
+    // Later timing controls take precedence, even over an invalid legacy count.
+    if n.has_attribute("repeatCount")
+        || n.has_attribute("repeatDur")
+        || n.attribute("end").is_some_and(|v| {
+            let v = v.trim();
+            clock(v.strip_prefix(['+', '-']).unwrap_or(v)).is_err() && legacy_syncbase(v).is_err()
+        })
+    {
+        return Ok(None);
+    }
+    let value = value.trim();
+    if value == "indefinite" {
+        return Ok(Some(None));
+    }
+    ensure!(
+        digits(value),
+        "repeat must be a positive integer or indefinite"
+    );
+    let count = value.parse::<u64>()?;
+    ensure!(count > 0, "repeat must be positive");
+    Ok(Some(Some(count as f64)))
+}
+
 impl Time {
     pub fn parse(s: &str, epoch: DateTime<Utc>) -> Result<Self> {
         let s = s.trim();
@@ -296,6 +342,26 @@ impl Time {
                 return Ok(Self::Input(kind(target), offset(tail)?));
             }
         }
+        let reference = |id: &str, point, offset| -> Result<Self> {
+            let siblings = siblings.context("syncbase timing requires a parallel parent")?;
+            let Some(&sibling) = siblings.get(id) else {
+                let source = timed
+                    .get(id)
+                    .copied()
+                    .flatten()
+                    .with_context(|| format!("unknown or ambiguous syncbase {id}"))?;
+                return Ok(Self::Input(Input::Boundary(source, point), offset));
+            };
+            Ok(Self::Sync {
+                sibling,
+                point,
+                offset,
+            })
+        };
+        if s.starts_with("id(") {
+            let (id, point, offset) = legacy_syncbase(s)?;
+            return reference(id, point, offset);
+        }
         // A decimal offset can itself contain a dot. Scan from the right
         // until we encounter a supported time symbol.
         for (index, _) in s.rmatch_indices('.').take(2) {
@@ -318,20 +384,7 @@ impl Time {
             };
             let id = id.replace(r"\.", ".").replace(r"\-", "-");
             let offset = offset(tail)?;
-            let siblings = siblings.context("syncbase timing requires a parallel parent")?;
-            let Some(&sibling) = siblings.get(id.as_str()) else {
-                let source = timed
-                    .get(id.as_str())
-                    .copied()
-                    .flatten()
-                    .with_context(|| format!("unknown or ambiguous syncbase {id}"))?;
-                return Ok(Self::Input(Input::Boundary(source, point), offset));
-            };
-            return Ok(Self::Sync {
-                sibling,
-                point,
-                offset,
-            });
+            return reference(&id, point, offset);
         }
         Self::parse(s, epoch)
     }

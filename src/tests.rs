@@ -278,6 +278,164 @@ fn repeated_schedule_joins_current_iteration_and_changes_on_clock_boundaries() {
 }
 
 #[test]
+fn legacy_repeat_copies_delay_and_end_across_containers() {
+    for tag in ["seq", "par", "excl"] {
+        let item=parse(&format!(r#"<{tag}><video src="a" begin="200ms" end="1s" repeat="3"/></{tag}><img src="done" dur="1s"/>"#)).unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for (now, wake, starts) in [
+            (0, 200, 0),
+            (200, 1000, 1),
+            (1000, 1200, 1),
+            (1200, 2000, 2),
+            (2000, 2200, 2),
+            (2200, 3000, 3),
+            (3000, 4000, 4),
+        ] {
+            assert_eq!(settle(&mut a, &d, now), Step::Wake(wake), "{tag} at {now}");
+            assert_eq!(d.starts.borrow().len(), starts);
+        }
+        assert!(d.starts.borrow().last().unwrap().0.ends_with("done"));
+        assert_eq!(settle(&mut a, &d, 4000), Step::Done(4000));
+    }
+}
+
+#[test]
+fn legacy_repeat_late_join_skips_copies_and_seeks_within_the_current_clip() {
+    let item = parse(
+        r#"<video src="spot" begin="200ms" dur="800ms" clipBegin="3s" repeat="indefinite"/>"#,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    assert_eq!(settle(&mut a, &d, 86_400_100), Step::Wake(86_400_200));
+    assert!(d.starts.borrow().is_empty());
+    assert_eq!(settle(&mut a, &d, 86_400_450), Step::Wake(86_401_000));
+    assert_eq!(d.starts.borrow()[0].1, 3250);
+    let visual = d.last_visual.get().unwrap();
+    assert_eq!((visual.offset, visual.duration), (250, 800));
+}
+
+#[test]
+fn legacy_syncbases_expose_the_end_of_all_copies() {
+    let item = parse(
+        r#"<par>
+        <video src="spot" id="ad" begin="id(lead)(250ms)" end="id(lead)(end)" repeat="2"/>
+        <img src="final" begin="id(ad)(end)" dur="100ms"/>
+        <brush id="lead" dur="1s"/>
+    </par>"#,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (now, next) in [(0, 250), (250, 1000), (1000, 1750), (1750, 1850)] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next));
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
+    assert!(d.starts.borrow()[2].0.ends_with("final"));
+}
+
+#[test]
+fn legacy_repeat_can_bind_a_simple_duration_at_another_clips_eof() {
+    let item = parse(
+        r#"<par>
+      <img src="slide" end="id(sound)(end)" repeat="3"/>
+      <audio id="sound" src="music"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(Tick::MAX));
+    d.eof.set(true);
+    assert_eq!(settle(&mut a, &d, 600), Step::Wake(1200));
+    assert_eq!(settle(&mut a, &d, 1200), Step::Wake(1800));
+    assert_eq!(settle(&mut a, &d, 1800), Step::Done(1800));
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .filter(|(s, _)| s.ends_with("slide"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn legacy_repeat_reinitializes_container_state_and_dynamic_sources() {
+    let xml = r#"<smil><head><state><data><number>0</number></data></state></head>
+      <body><par dur="2400ms">
+        <seq begin="100ms" dur="900ms" repeat="2">
+          <setvalue ref="number" value="number+1"/>
+          <brush dur="900ms"/>
+        </seq>
+        <img src="card-{number}" begin="200ms" dur="800ms" repeat="2"/>
+      </par></body></smil>"#;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [0, 100, 200, 1000, 1100, 1200, 2000] {
+        settle(&mut a, &d, now);
+    }
+    assert_eq!(
+        &*d.starts.borrow(),
+        &[("file:///card-1".into(), 0), ("file:///card-2".into(), 0)]
+    );
+}
+
+#[test]
+fn legacy_repeat_is_clipped_by_parent_even_inside_the_copy_delay() {
+    let item = parse(r#"<par dur="1100ms"><video src="clip" begin="200ms" dur="800ms" repeat="indefinite"/></par>"#).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 200), Step::Wake(1000));
+    assert_eq!(settle(&mut a, &d, 1000), Step::Wake(1100));
+    assert_eq!(settle(&mut a, &d, 1100), Step::Done(1100));
+    assert_eq!(d.starts.borrow().len(), 1);
+}
+
+#[test]
+fn legacy_repeat_natural_eof_waits_before_reopening() {
+    let item = parse(r#"<video src="spot" begin="100ms" repeat="2"/>"#).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    assert_eq!(settle(&mut a, &d, 100), Step::Wake(Tick::MAX));
+    d.eof.set(true);
+    assert_eq!(settle(&mut a, &d, 500), Step::Wake(600));
+    d.eof.set(false);
+    assert_eq!(settle(&mut a, &d, 600), Step::Wake(Tick::MAX));
+    d.eof.set(true);
+    assert_eq!(settle(&mut a, &d, 1200), Step::Done(1200));
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn legacy_repeat_is_ignored_when_modern_timing_wins() {
+    for (attrs, end) in [
+        (r#"repeatCount="1.5""#, 1500),
+        (r#"repeatDur="1.7s""#, 1700),
+        (r#"end="3s;5s""#, 1000),
+        (r#"end="indefinite""#, 1000),
+    ] {
+        let item = parse(&format!(
+            r#"<par><brush dur="1s" repeat="invalid" {attrs}/></par>"#
+        ))
+        .unwrap();
+        assert_eq!(
+            settle(
+                &mut Active::new(&item, 0, Tick::MAX),
+                &Fake::default(),
+                2000
+            ),
+            Step::Done(end)
+        );
+    }
+    for count in ["0", "1.5", "-2", "NaN", ""] {
+        assert!(parse(&format!(r#"<brush dur="1s" repeat="{count}"/>"#)).is_err());
+    }
+}
+
+#[test]
 fn end_truncates_a_repeated_interval() {
     let item = parse(r#"<par><video src="a" dur="5s" repeatCount="indefinite" end="12s"/></par>"#)
         .unwrap();

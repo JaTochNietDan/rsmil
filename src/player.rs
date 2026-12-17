@@ -155,7 +155,13 @@ impl<'a> Active<'a> {
         } else {
             parent_limit.min(start.saturating_add(item.max))
         };
-        let active_end = latest_end.min(end.max(earliest_end)).min(repeat_end);
+        // A SMIL 1.0 end limits each copy. Modern end values instead
+        // constrain the complete active interval.
+        let active_end = if item.legacy_repeat {
+            latest_end
+        } else {
+            latest_end.min(end.max(earliest_end)).min(repeat_end)
+        };
         let mut active = Self {
             item,
             resolved: None,
@@ -181,10 +187,18 @@ impl<'a> Active<'a> {
             held: Vec::new(),
             gap: Vec::new(),
         };
-        if let Some(period) = item.dur {
+        if item.legacy_repeat && end != Tick::MAX {
+            active.bind_legacy_end(end);
+        } else if let Some(period) = item.dur {
             active.bind_period(period);
         }
         active
+    }
+
+    fn bind_legacy_end(&mut self, end: Tick) {
+        self.waiting_end = false;
+        let span = end.saturating_sub(self.anchor).max(0);
+        self.bind_period(self.item.dur.unwrap_or(Tick::MAX).min(span));
     }
 
     // A measured simple duration has the same repeat, min/max and parent
@@ -194,10 +208,17 @@ impl<'a> Active<'a> {
         if period != Tick::MAX
             && let Some(count) = self.item.repetitions
         {
-            let count_end = self.anchor.saturating_add((period as f64 * count) as Tick);
+            let span = if self.item.legacy_repeat {
+                let copies = count as Tick;
+                let gaps = self.item.repeat_delay().saturating_mul(copies - 1);
+                period.saturating_mul(copies).saturating_add(gaps)
+            } else {
+                (period as f64 * count) as Tick
+            };
+            let count_end = self.anchor.saturating_add(span);
             self.active_end = self.active_end.min(count_end);
         }
-        self.limit = self.active_end.min(self.anchor.saturating_add(period));
+        self.limit = self.active_end.min(self.start.saturating_add(period));
         if !matches!(self.item.fill, Fill::Freeze | Fill::Hold) {
             self.visual_end = self.active_end.max(self.earliest_end);
         }
@@ -438,8 +459,13 @@ impl<'a> Active<'a> {
         effects: crate::transition::Effects,
         link_offset: Tick,
     ) -> crate::transition::Visual {
-        let natural_active_end =
-            self.period.is_none() && self.item.end.is_none() && self.item.repetitions == Some(1.);
+        let copy = self.item.legacy_repeat;
+        let natural_active_end = self.period.is_none()
+            && self.item.end.is_none()
+            && (copy || self.item.repetitions == Some(1.));
+        let anchor = if copy { self.start } else { self.anchor };
+        let end = if copy { self.limit } else { self.active_end };
+        let visual_end = if copy { self.limit } else { self.visual_end };
         crate::transition::Visual {
             natural_active_end,
             paused: None,
@@ -451,21 +477,21 @@ impl<'a> Active<'a> {
             region,
             effects,
             started: std::time::Instant::now(),
-            offset: now.saturating_sub(self.anchor),
-            duration: if self.visual_end == Tick::MAX {
+            offset: now.saturating_sub(anchor),
+            duration: if visual_end == Tick::MAX {
                 Tick::MAX
             } else {
-                self.visual_end.saturating_sub(self.anchor)
+                visual_end.saturating_sub(anchor)
             },
-            active_duration: if self.active_end == Tick::MAX {
+            active_duration: if end == Tick::MAX {
                 Tick::MAX
             } else {
-                self.active_end.saturating_sub(self.anchor)
+                end.saturating_sub(anchor)
             },
-            minimum_duration: self.earliest_end.saturating_sub(self.anchor),
+            minimum_duration: self.earliest_end.saturating_sub(anchor).max(0),
             natural_end: natural_active_end
-                && self.visual_end == self.active_end
-                && (self.visual_end == Tick::MAX
+                && visual_end == end
+                && (visual_end == Tick::MAX
                     || !matches!(self.item.fill, Fill::Freeze | Fill::Hold)),
         }
     }
@@ -509,7 +535,7 @@ impl<'a> Active<'a> {
         }
         if self.item.repetitions != Some(1.)
             && let Some(period) = self.period
-            && period > 0
+            && (period > 0 || self.item.repeat_delay() > 0)
             && now >= self.limit
         {
             if now >= self.active_end {
@@ -517,21 +543,23 @@ impl<'a> Active<'a> {
             }
             // Compute the current iteration directly, including on a late join or resume.
             let elapsed = i128::from(now) - i128::from(self.anchor);
-            self.iteration = (elapsed / i128::from(period)) as u64;
-            let phase = elapsed % i128::from(period);
-            self.next_cue = 0;
-            self.start = now - phase as Tick;
+            let delay = i128::from(self.item.repeat_delay());
+            let cycle = i128::from(period) + delay;
+            // During the gap, select the upcoming copy and wait for its start.
+            let index = (elapsed + delay) / cycle;
+            let start =
+                (i128::from(self.anchor) + index * cycle).min(i128::from(Tick::MAX)) as Tick;
+            self.prepare_repeat(index as u64, start, now);
             self.limit = self.active_end.min(self.start.saturating_add(period));
-            self.gap.clear();
-            self.transition_end = None;
-            self.held.clear();
-            self.state = State::New;
         }
         if now >= self.limit {
             return Ok(self.finish(self.limit));
         }
         if now < self.start {
             return Ok(Step::Wake(self.start.min(self.limit)));
+        }
+        if self.item.legacy_repeat && matches!(self.state, State::New) {
+            self.held.clear();
         }
         if matches!(self.state, State::New) && !guard_checked && !pending.accepts(self.item) {
             self.earliest_end = self.start;
@@ -725,7 +753,8 @@ impl<'a> Active<'a> {
                     return Ok(Step::Wake(self.limit));
                 }
                 if self.period.is_some()
-                    || (self.item.end.is_some() && self.item.repetitions == Some(1.))
+                    || (self.item.end.is_some()
+                        && (self.item.repetitions == Some(1.) || self.item.legacy_repeat))
                 {
                     if let State::Media(player) = std::mem::replace(&mut self.state, State::Holding)
                     {
@@ -943,26 +972,43 @@ impl<'a> Active<'a> {
         }
     }
 
+    fn prepare_repeat(&mut self, iteration: u64, start: Tick, now: Tick) {
+        self.gap.clear();
+        self.transition_end = None;
+        self.held.clear();
+        if self.item.legacy_repeat {
+            if now < start && matches!(self.item.fill, Fill::Freeze | Fill::Hold) {
+                self.collect_frames();
+            }
+            // Each copy gets its own state interpolation and visual timeline.
+            self.resolved = None;
+        }
+        self.iteration = iteration;
+        self.next_cue = 0;
+        self.start = start;
+        self.state = State::New;
+    }
+
     fn complete(&mut self, natural_end: Tick) -> Step {
         // A sequence or stream may only reveal its duration at EOF. Advance from
         // that boundary and allow the next iteration to have its own duration.
-        if self.period.is_none() && self.item.repetitions != Some(1.) {
+        if self.period.is_none()
+            && self.item.repetitions != Some(1.)
+            && !(self.item.legacy_repeat && self.waiting_end)
+        {
             let elapsed = natural_end.saturating_sub(self.start);
-            self.iteration += 1;
-            let remaining = self.item.repetitions.unwrap_or(f64::INFINITY) - self.iteration as f64;
-            if remaining > 0. && elapsed > 0 && natural_end < self.active_end {
-                self.next_cue = 0;
-                self.start = natural_end;
+            let iteration = self.iteration + 1;
+            let remaining = self.item.repetitions.unwrap_or(f64::INFINITY) - iteration as f64;
+            let delay = self.item.repeat_delay();
+            if remaining > 0. && (elapsed > 0 || delay > 0) && natural_end < self.active_end {
+                let next = natural_end.saturating_add(delay);
+                self.prepare_repeat(iteration, next, natural_end);
                 if remaining < 1. {
                     self.limit = self
                         .active_end
-                        .min(natural_end.saturating_add((elapsed as f64 * remaining) as Tick));
+                        .min(next.saturating_add((elapsed as f64 * remaining) as Tick));
                 }
-                self.gap.clear();
-                self.transition_end = None;
-                self.held.clear();
-                self.state = State::New;
-                return Step::Wake(natural_end);
+                return Step::Wake(next.min(self.limit));
             }
             return self.finish(natural_end);
         }

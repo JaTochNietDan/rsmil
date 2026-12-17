@@ -146,6 +146,7 @@ pub struct Item {
     pub end: Option<Time>,
     extra_times: Box<[(bool, Time)]>,
     pub dur: Option<Tick>,
+    pub legacy_repeat: bool,
     pub repetitions: Option<f64>, // None means indefinite.
     pub repeat_dur: Option<Tick>,
     pub kind: Kind,
@@ -625,9 +626,13 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         let [seq] = sequences.as_slice() else {
             bail!("expected one sequence per priority class")
         };
-        attributes(*seq, &["begin", "end", "repeatCount"])?;
+        attributes(*seq, &["begin", "end", "repeatCount", "repeat"])?;
         ensure!(
-            seq.has_tag_name("seq") && seq.attribute("repeatCount") == Some("indefinite"),
+            seq.has_tag_name("seq")
+                && seq
+                    .attribute("repeatCount")
+                    .or_else(|| seq.attribute("repeat"))
+                    == Some("indefinite"),
             "expected a looping priority sequence"
         );
         let window = match (seq.attribute("begin"), seq.attribute("end")) {
@@ -666,6 +671,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 end: None,
                 extra_times: Box::default(),
                 dur: None,
+                legacy_repeat: false,
                 repetitions: Some(1.),
                 repeat_dur: None,
                 refresh_seconds: None,
@@ -789,6 +795,8 @@ fn interval(
         repeat_dur,
         repetitions,
     } = DurationSpec::parse(n)?;
+    let legacy = crate::timing::legacy_repeat(n)?;
+    let repetitions = legacy.unwrap_or(repetitions);
     if is_animation(n) && dur.is_none() {
         dur = Some(match name {
             "set" => Tick::MAX,
@@ -814,6 +822,7 @@ fn interval(
         end,
         extra_times: extra_times.into_boxed_slice(),
         dur,
+        legacy_repeat: legacy.is_some(),
         repetitions,
         repeat_dur,
         kind: Kind::Seq(Vec::new()),
@@ -916,6 +925,7 @@ fn populate<'a, 'i>(
                 "begin",
                 "end",
                 "dur",
+                "repeat",
                 "repeatCount",
                 "repeatDur",
                 "transIn",
@@ -982,6 +992,7 @@ fn populate<'a, 'i>(
                 "begin",
                 "end",
                 "dur",
+                "repeat",
                 "repeatCount",
                 "repeatDur",
                 "src",
@@ -1117,7 +1128,15 @@ fn populate<'a, 'i>(
         );
         attributes(
             n,
-            &["begin", "end", "dur", "repeatCount", "repeatDur", "endsync"],
+            &[
+                "begin",
+                "end",
+                "dur",
+                "repeat",
+                "repeatCount",
+                "repeatDur",
+                "endsync",
+            ],
         )?;
         let mut selected = context.tests.children(n)?;
         let mut policies = Vec::new();
@@ -1276,6 +1295,13 @@ fn populate<'a, 'i>(
 }
 
 impl Item {
+    pub fn repeat_delay(&self) -> Tick {
+        match self.begin {
+            Time::Offset(v) if self.legacy_repeat => v.max(0),
+            _ => 0,
+        }
+    }
+
     // A local link to a waiting child is a begin instance at activation time.
     // Bind after switch selection so excluded branches cannot fire a link.
     fn bind_links(

@@ -311,10 +311,15 @@ impl Events {
             let item = &items[i];
             if let Some(child) = slot {
                 if let Some(end) = times.deadline(child.anchor)
-                    && (child.waiting_end || end.max(child.earliest_end) < child.active_end)
+                    && (child.waiting_end
+                        || (!item.legacy_repeat && end.max(child.earliest_end) < child.active_end))
                     && !matches!(child.state, State::Done(_))
                 {
-                    child.set_end(end);
+                    if item.legacy_repeat {
+                        child.bind_legacy_end(end);
+                    } else {
+                        child.set_end(end);
+                    }
                     changed = true;
                 }
                 // An event may precede a previously scheduled first start.

@@ -83,6 +83,23 @@ struct Playing<'a> {
     child: Active<'a>,
     delay: Tick,
 }
+impl Playing<'_> {
+    fn deadline(&mut self, events: &mut Events) -> Tick {
+        let item = self.child.item;
+        if item.legacy_repeat {
+            if self.child.waiting_end
+                && let Some(end) = events.end(self.index, self.child.anchor)
+            {
+                self.child.bind_legacy_end(end.saturating_sub(self.delay));
+            }
+            return Tick::MAX;
+        }
+        events
+            .end(self.index, self.child.anchor)
+            .unwrap_or(Tick::MAX)
+    }
+}
+
 struct Waiting<'a> {
     index: usize,
     since: Tick,
@@ -130,10 +147,13 @@ impl<'a> Running<'a> {
         self.started[index] = true;
         self.ended[index] = false;
         self.events.reset(index);
+        let item = &self.items[index];
+        let mut child = Active::interval(item, at, Tick::MAX, Tick::MAX);
+        child.waiting_end = item.legacy_repeat && item.end.is_some();
         self.current = Some(Box::new(Playing {
             index,
             delay: 0,
-            child: Active::interval(&self.items[index], at, Tick::MAX, Tick::MAX),
+            child,
         }));
     }
     fn enqueue(&mut self, entry: Waiting<'a>) {
@@ -211,7 +231,9 @@ impl<'a> Running<'a> {
         let mut i = 0;
         while i < self.queue.len() {
             let entry = &self.queue[i];
-            if let Some(end) = self.events.end(entry.index, entry.since) {
+            if !(self.items[entry.index].legacy_repeat && entry.suspended.is_some())
+                && let Some(end) = self.events.end(entry.index, entry.since)
+            {
                 if end <= now {
                     let entry = self.queue.remove(i).unwrap();
                     if let Some(p) = entry.suspended {
@@ -240,11 +262,8 @@ impl<'a> Running<'a> {
         // An interval ending at the requested start no longer arbitrates
         // against that request, including after a late join.
         for (at, index) in self.events.due(now) {
-            if let Some(p) = &self.current {
-                let scheduled = self
-                    .events
-                    .end(p.index, p.child.anchor)
-                    .unwrap_or(Tick::MAX);
+            if let Some(p) = &mut self.current {
+                let scheduled = p.deadline(&mut self.events);
                 let end = p
                     .child
                     .active_end
@@ -264,10 +283,7 @@ impl<'a> Running<'a> {
             self.resume(self.last)?;
         }
         if let Some(p) = &mut self.current {
-            let end = self
-                .events
-                .end(p.index, p.child.anchor)
-                .unwrap_or(Tick::MAX);
+            let end = p.deadline(&mut self.events);
             let step = if now >= end {
                 Step::Done(end)
             } else {
