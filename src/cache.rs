@@ -55,6 +55,7 @@ pub struct Asset {
 pub enum Body {
     Disk { path: PathBuf, _pin: File },
     Text(String),
+    Image(Arc<[u8]>),
     Stream,
 }
 
@@ -71,7 +72,7 @@ impl Asset {
         let xml = match self.body {
             Body::Disk { path, _pin } => fs::read_to_string(path)?,
             Body::Text(xml) => xml,
-            Body::Stream => bail!("expected a playlist body"),
+            Body::Stream | Body::Image(_) => bail!("expected a playlist body"),
         };
         Ok((xml, self.base))
     }
@@ -375,6 +376,20 @@ impl Cache {
             {
                 if guard.is_some() {
                     let _ = fs::remove_file(&index);
+                }
+                // Use the current response once, without retaining it on disk or
+                // making playbin reopen the URL. Larger resources still stream.
+                if !cacheable
+                    && media_type == Some(crate::playlist::MediaType::Image)
+                    && let Some(size @ 1..=2_097_152) = length
+                {
+                    let mut data = vec![0; size as usize];
+                    response.into_reader().read_exact(&mut data)?;
+                    return Ok(Asset {
+                        media_type,
+                        base: current,
+                        body: Body::Image(data.into()),
+                    });
                 }
                 return Ok(Asset {
                     media_type,
@@ -921,6 +936,24 @@ mod tests {
                 .0,
             xml
         );
+    }
+
+    #[test]
+    fn no_store_images_use_the_current_response_and_leave_no_cache_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), DEFAULT_CACHE_MIB).unwrap();
+        let (url, server) = serve(vec![
+            ok("no-store", "bytes").replace("video/webm", "image/png"),
+        ]);
+        let asset = cache.fetch(&url, Resource::Media, false).unwrap();
+        assert!(matches!(asset.body,Body::Image(b) if &*b==b"bytes"));
+        assert!(
+            dir.path()
+                .read_dir()
+                .unwrap()
+                .all(|f| f.unwrap().path().extension().unwrap() == "lock")
+        );
+        server.join().unwrap();
     }
 
     #[test]

@@ -131,7 +131,7 @@ impl Decoder for Engine {
         if !self.stream && src.scheme() != "file" {
             let ticket = self.downloads.request(src)?;
             return Ok(Box::new(Pending {
-                ticket,
+                ticket: Some(ticket),
                 engine: self.clone(),
                 media_type,
                 sound,
@@ -143,7 +143,7 @@ impl Decoder for Engine {
                 asset: None,
             }));
         }
-        self.open(src, clip, media_type, sound, visual)
+        self.open(src, clip, media_type, sound, visual, None)
     }
 }
 
@@ -249,7 +249,7 @@ impl Playback for Prefetch {
 }
 
 struct Pending {
-    ticket: crate::downloads::Ticket,
+    ticket: Option<crate::downloads::Ticket>,
     engine: Engine,
     sound: Option<std::sync::Arc<crate::layout::Sound>>,
     media_type: MediaType,
@@ -293,7 +293,12 @@ impl Playback for Pending {
     }
     fn finished(&mut self) -> Result<bool> {
         if self.playback.is_none() {
-            let Some(asset) = self.ticket.poll()? else {
+            let Some(asset) = self
+                .ticket
+                .as_ref()
+                .context("missing download ticket")?
+                .poll()?
+            else {
                 return Ok(false);
             };
             // A response header can supply a more specific type than the
@@ -311,8 +316,16 @@ impl Playback for Pending {
                 self.media_type,
                 self.sound.take(),
                 self.visual,
+                if let crate::cache::Body::Image(bytes) = &asset.body {
+                    Some(bytes.clone())
+                } else {
+                    None
+                },
             )?);
-            self.asset = Some(asset);
+            self.ticket = None;
+            if matches!(asset.body, crate::cache::Body::Disk { .. }) {
+                self.asset = Some(asset);
+            }
         }
         self.playback.as_mut().unwrap().finished()
     }
@@ -326,10 +339,29 @@ impl Engine {
         media_type: MediaType,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
+        image: Option<std::sync::Arc<[u8]>>,
     ) -> Result<Box<dyn Playback>> {
         let element = gst::ElementFactory::make("playbin3")
-            .property("uri", src.as_str())
+            .property(
+                "uri",
+                if image.is_some() {
+                    "appsrc://"
+                } else {
+                    src.as_str()
+                },
+            )
             .build()?;
+        if let Some(bytes) = image {
+            let bytes = std::sync::Mutex::new(Some(bytes));
+            element.connect("source-setup", false, move |args| {
+                let source = args.get(1)?.get::<gstreamer_app::AppSrc>().ok()?;
+                let data = bytes.lock().ok()?.take()?;
+                source.set_size(data.len() as i64);
+                let _ = source.push_buffer(gst::Buffer::from_slice(data));
+                let _ = source.end_of_stream();
+                None
+            });
+        }
         configure_audio(&element, media_type, sound, visual.simple_offset)?;
         if self.display.is_none() {
             for name in ["video-sink", "audio-sink"] {
