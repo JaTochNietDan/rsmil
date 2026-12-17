@@ -227,6 +227,7 @@ impl Route {
             super::Sample {
                 at: time,
                 count: self.track.count,
+                dur: self.track.dur,
             },
             base,
         )

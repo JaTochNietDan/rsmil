@@ -901,6 +901,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_fade_repeats_on_decoded_audio_without_fading_the_gaps() -> Result<()> {
+        use crate::playlist::{self, Kind};
+        let xml = r#"<smil><body><audio src="music.wav" dur="1s">
+          <transitionFilter type="audioFade" begin="100ms" dur="300ms" repeat="2"/>
+        </audio></body></smil>"#;
+        let root = playlist::parse(xml, &Url::parse("file:///test.smil")?, chrono::Utc::now())?;
+        let Kind::Seq(items) = root.kind else {
+            panic!()
+        };
+        let Kind::Media { sound, .. } = &items[0].kind else {
+            panic!()
+        };
+        let frames = decode_levels::<1>(&[12000], sound.clone(), true, None)?;
+        assert_eq!(frames.len(), 48000);
+        for (ms, expected) in [
+            (50, 12000.),
+            (250, 6000.),
+            (450, 12000.),
+            (650, 6000.),
+            (850, 12000.),
+        ] {
+            let sample = frames[ms * 48].1[0];
+            assert!(
+                (f64::from(sample) - expected).abs() < 4.,
+                "at {ms}ms, got {sample}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fades_ramp_inside_pcm_buffers_and_preserve_stereo_gain() -> Result<()> {
         use crate::playlist::{self, Kind};
         let xml = r#"<smil><head>

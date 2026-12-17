@@ -13,6 +13,7 @@ use roxmltree::Node;
 pub(crate) struct Window {
     pub begin: Tick,
     pub span: Option<Tick>,
+    pub copy_delay: Tick,
     pub from_end: bool,
     pub end_offset: Option<Tick>,
     pub order: u64,
@@ -97,6 +98,7 @@ pub(super) struct Track<T> {
     end_offset: Option<Tick>,
     order: u64,
     dur: Tick,
+    copy_delay: Option<Tick>,
     count: f64,
     freeze: bool,
     discrete: bool,
@@ -165,6 +167,7 @@ pub(super) enum Anchor {
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
     at: Tick,
+    dur: Tick,
     count: f64,
 }
 
@@ -173,6 +176,7 @@ pub(super) struct Sample {
 #[derive(Clone)]
 struct Layers {
     runs: [std::ops::Range<usize>; 3],
+    order: Vec<usize>,
 }
 
 impl Layers {
@@ -194,7 +198,8 @@ impl Layers {
             }
         }
         let r = &mut self.runs[best?.0];
-        if reverse { r.next_back() } else { r.next() }
+        let slot = if reverse { r.next_back() } else { r.next() }?;
+        Some(self.order.get(slot).copied().unwrap_or(slot))
     }
 }
 
@@ -262,6 +267,7 @@ impl<T: Copy> Track<T> {
                     "accumulate",
                     "begin",
                     "dur",
+                    "repeat",
                     "repeatCount",
                     "fill",
                     "calcMode",
@@ -279,6 +285,7 @@ impl<T: Copy> Track<T> {
                     "by",
                     "begin",
                     "dur",
+                    "repeat",
                     "repeatCount",
                     "fill",
                     "calcMode",
@@ -306,6 +313,7 @@ impl<T: Copy> Track<T> {
                     "to",
                     "begin",
                     "dur",
+                    "repeat",
                     "repeatCount",
                     "fill",
                     "calcMode",
@@ -326,7 +334,7 @@ impl<T: Copy> Track<T> {
             Some(w) => w.begin,
             None => clock(n.attribute("begin").unwrap_or("0"))?,
         };
-        let dur = match n.attribute("dur") {
+        let mut dur = match n.attribute("dur") {
             None | Some("indefinite") if set => Tick::MAX,
             Some(v) => clock(v)?,
             None if filter => 1000,
@@ -348,7 +356,7 @@ impl<T: Copy> Track<T> {
                 c
             }
         };
-        let end_span = if let Some(w) = n.window {
+        let mut end_span = if let Some(w) = n.window {
             w.span
         } else {
             n.attribute("end")
@@ -357,6 +365,20 @@ impl<T: Copy> Track<T> {
                 .transpose()?
                 .map(|end| end - begin)
         };
+        let mut copy_delay = None;
+        if let Some(copies) = crate::timing::legacy_repeat(n.node)? {
+            if let Some(span) = end_span.take() {
+                ensure!(span > 0, "animation end must follow begin");
+                dur = dur.min(span);
+            }
+            count = copies.unwrap_or(f64::INFINITY);
+            if (count > 1. && dur != Tick::MAX) || n.window.is_some_and(|w| w.end_offset.is_some())
+            {
+                // A sibling's projected begin is relative to the target, not
+                // the delay between copies in the enclosing time container.
+                copy_delay = Some(n.window.map_or(begin, |w| w.copy_delay));
+            }
+        }
         let repeat_span = repeat_dur
             .filter(|v| *v != "indefinite")
             .map(clock)
@@ -488,6 +510,7 @@ impl<T: Copy> Track<T> {
             end_offset: n.window.and_then(|w| w.end_offset),
             order: n.window.map_or(u64::from(n.id().get()) << 32, |w| w.order),
             dur,
+            copy_delay,
             count,
             freeze,
             discrete,
@@ -503,8 +526,13 @@ impl<T: Copy> Track<T> {
         tracks.sort_unstable_by_key(Self::key);
     }
 
-    pub(super) fn key(&self) -> (Anchor, Tick, u64) {
-        (self.anchor, self.begin, self.order)
+    pub(super) fn key(&self) -> (bool, Anchor, Tick, u64) {
+        (
+            self.copy_delay.is_none(),
+            self.anchor,
+            self.begin,
+            self.order,
+        )
     }
 
     fn layers<R>(
@@ -512,6 +540,44 @@ impl<T: Copy> Track<T> {
         time: SampleTime,
         track: impl Fn(&R) -> &Self,
     ) -> (Layers, Option<Tick>) {
+        // A new legacy copy can overtake other effects in the same
+        // stack. Only these stacks need to recompute their order.
+        if items.first().is_some_and(|r| track(r).copy_delay.is_some()) {
+            let mut order = Vec::new();
+            let mut wake = None;
+            // Small stacks can merge one track per run without allocating
+            // an index buffer on each audio or visual sample.
+            let mut runs = [0..0, 0..0, 0..0];
+            for (i, item) in items.iter().enumerate() {
+                let t = track(item);
+                if t.anchor == Anchor::End && time.duration == Tick::MAX {
+                    continue;
+                }
+                let at = t.local_time(time.active(), time);
+                let elapsed = at.saturating_sub(t.begin);
+                if elapsed >= 0 {
+                    if items.len() <= runs.len() {
+                        runs[i] = i..i + 1;
+                    } else {
+                        order.push(i);
+                    }
+                }
+                if t.anchor == Anchor::Iteration && time.held.is_some() {
+                    continue;
+                }
+                let next = if elapsed < 0 {
+                    Some(elapsed.saturating_neg())
+                } else {
+                    t.copy_at(elapsed, time).1
+                };
+                wake = wake.into_iter().chain(next).min();
+            }
+            if !order.is_empty() {
+                order.sort_unstable_by_key(|&i| track(&items[i]).priority(time));
+                runs[0] = 0..order.len();
+            }
+            return (Layers { runs, order }, wake);
+        }
         let split = items.partition_point(|r| track(r).anchor == Anchor::Iteration);
         let exit = if items.last().is_some_and(|r| track(r).anchor == Anchor::End) {
             items.partition_point(|r| track(r).anchor != Anchor::End)
@@ -543,7 +609,13 @@ impl<T: Copy> Track<T> {
                 )
             },
         ];
-        (Layers { runs }, wake)
+        (
+            Layers {
+                runs,
+                order: Vec::new(),
+            },
+            wake,
+        )
     }
 
     fn priority(&self, time: SampleTime) -> (Tick, u64) {
@@ -552,38 +624,81 @@ impl<T: Copy> Track<T> {
             Anchor::Start => 0,
             Anchor::End => time.duration,
         };
-        (origin.saturating_add(self.begin), self.order)
+        let elapsed = self
+            .local_time(time.active(), time)
+            .saturating_sub(self.begin);
+        (
+            origin
+                .saturating_add(self.begin)
+                .saturating_add(self.copy_at(elapsed, time).0),
+            self.order,
+        )
     }
 
-    fn moment(&self, active: Tick, time: SampleTime) -> Option<Sample> {
-        let at = match self.anchor {
+    // Return the current copy's start and the time until the next start.
+    // No expansion, including for an indefinite repeat or a late join.
+    fn copy_at(&self, elapsed: Tick, time: SampleTime) -> (Tick, Option<Tick>) {
+        let Some(delay) = self.copy_delay else {
+            return (0, None);
+        };
+        let period = self.dur.min(self.measured_span(time).unwrap_or(Tick::MAX));
+        if period <= 0 || period == Tick::MAX {
+            return (0, None);
+        }
+        let cycle = period.saturating_add(delay);
+        let index = (elapsed.max(0) / cycle).min((self.count as Tick) - 1);
+        let start = index * cycle;
+        let wake = (index + 1 < self.count as Tick).then(|| cycle - (elapsed - start));
+        (start, wake)
+    }
+
+    fn measured_span(&self, time: SampleTime) -> Option<Tick> {
+        let offset = self.end_offset?;
+        (time.duration != Tick::MAX).then(|| {
+            time.duration
+                .saturating_add(offset)
+                .saturating_sub(self.begin)
+        })
+    }
+
+    fn local_time(&self, active: Tick, time: SampleTime) -> Tick {
+        match self.anchor {
             Anchor::Iteration => active.saturating_sub(time.iteration).min(time.simple),
             Anchor::Start => active,
             Anchor::End => active.saturating_sub(time.duration),
-        };
+        }
+    }
+
+    fn moment(&self, active: Tick, time: SampleTime) -> Option<Sample> {
+        let mut at = self.local_time(active, time);
+        if at < self.begin {
+            return None;
+        }
+        let mut dur = self.dur;
         let mut count = self.count;
-        if let Some(offset) = self.end_offset
-            && time.duration != Tick::MAX
-        {
-            let span = time
-                .duration
-                .saturating_add(offset)
-                .saturating_sub(self.begin);
+        if let Some(span) = self.measured_span(time) {
             if span <= 0 {
                 return None;
             }
-            count = count.min(span as f64 / self.dur as f64);
+            if self.copy_delay.is_some() {
+                dur = dur.min(span);
+            } else {
+                count = count.min(span as f64 / dur as f64);
+            }
         }
-        (at >= self.begin
-            && (self.freeze || (at.saturating_sub(self.begin) as f64 / self.dur as f64) < count))
-            .then_some(Sample { at, count })
+        if self.copy_delay.is_some() {
+            at -= self.copy_at(at.saturating_sub(self.begin), time).0;
+            count = 1.;
+        }
+        (self.freeze || (at.saturating_sub(self.begin) as f64 / dur as f64) < count)
+            .then_some(Sample { at, dur, count })
     }
 
     fn iteration(&self, sample: Sample) -> f32 {
         if !self.cumulative {
             return 0.;
         }
-        let completed = sample.at.saturating_sub(self.begin) / self.dur;
+        let completed = sample.at.saturating_sub(self.begin) / sample.dur;
         (completed as f64).min(sample.count.ceil() - 1.) as f32
     }
 
@@ -606,13 +721,13 @@ impl<T: Copy> Track<T> {
             let Some(local) = t.moment(at, time) else {
                 continue;
             };
-            let done = local.at.saturating_sub(t.begin) as f64 / t.dur as f64 >= local.count;
+            let done = local.at.saturating_sub(t.begin) as f64 / local.dur as f64 >= local.count;
             if t.to_only && done && local.count.fract() != 0. {
                 snapshots.push((i, at));
                 at = t
                     .priority(time)
                     .0
-                    .saturating_add((t.dur as f64 * local.count).round() as Tick);
+                    .saturating_add((local.dur as f64 * local.count).round() as Tick);
             } else if !t.additive && (!t.to_only || done) {
                 for (run, left) in layers.runs.iter_mut().zip(remaining.runs.iter()) {
                     run.start = left.end;
@@ -698,7 +813,11 @@ impl<T: Copy> Track<T> {
 
     fn sample<const N: usize>(
         &self,
-        Sample { at: time, count }: Sample,
+        Sample {
+            at: time,
+            dur,
+            count,
+        }: Sample,
         base: [f32; N],
         resolve: impl Fn(T) -> [f32; N],
     ) -> ([f32; N], Option<Tick>) {
@@ -707,22 +826,22 @@ impl<T: Copy> Track<T> {
             return (base, Some(self.begin - time));
         }
         let elapsed = time.saturating_sub(self.begin);
-        let cycles = elapsed as f64 / self.dur as f64;
+        let cycles = elapsed as f64 / dur as f64;
         let done = cycles >= count;
         if done && !self.freeze {
             return (base, None);
         }
         if self.frames.len() == 1 {
             let wake = if self.cumulative && !done && cycles.floor() + 1. < count {
-                Some(self.dur - elapsed % self.dur)
+                Some(dur - elapsed % dur)
             } else if done
                 || self.freeze
                 || count.is_infinite()
-                || (self.dur == Tick::MAX && count >= 1.)
+                || (dur == Tick::MAX && count >= 1.)
             {
                 None
             } else {
-                Some(((count - cycles) * self.dur as f64).ceil().max(1.) as Tick)
+                Some(((count - cycles) * dur as f64).ceil().max(1.) as Tick)
             };
             return (value(0), wake);
         }
@@ -733,7 +852,7 @@ impl<T: Copy> Track<T> {
                 count.fract()
             }
         } else {
-            (elapsed % self.dur) as f64 / self.dur as f64
+            (elapsed % dur) as f64 / dur as f64
         };
         let next = self.frames.partition_point(|(t, _)| *t <= phase);
         let start = self.frames[next - 1].0;
@@ -741,7 +860,7 @@ impl<T: Copy> Track<T> {
         let mut wake = None;
         if !done {
             let until = self.frames.get(next).map_or(1., |p| p.0) - phase;
-            wake = Some((until.min(count - cycles) * self.dur as f64).ceil().max(1.) as Tick);
+            wake = Some((until.min(count - cycles) * dur as f64).ceil().max(1.) as Tick);
         }
         if !self.discrete
             && let Some((end, _)) = self.frames.get(next)
@@ -1008,6 +1127,90 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn legacy_set_restarts_above_a_later_effect_and_wakes_through_gaps() {
+        let s = styles(
+            r#"<img>
+            <set attributeName="mediaOpacity" begin="200ms" end="500ms" repeat="3" to="0.25"/>
+            <set attributeName="mediaOpacity" begin="400ms" dur="800ms" to="0.5"/>
+        </img>"#,
+        );
+        for (t, expected, next) in [
+            (0, 1., Some(200)),
+            (200, 0.25, Some(200)),
+            (400, 0.5, Some(300)),
+            (700, 0.25, Some(300)),
+            (1000, 0.5, Some(200)),
+            (1200, 0.25, Some(300)),
+            (1500, 1., None),
+        ] {
+            let mut opacity = Some(1.);
+            let (_, wake) = s.sample(t, &mut opacity);
+            assert_eq!((opacity, wake), (Some(expected), next), "at {t}");
+        }
+    }
+
+    #[test]
+    fn legacy_copies_reset_accumulation_and_freeze_between_iterations() {
+        let s = styles(
+            r#"<img>
+            <animate attributeName="mediaOpacity" from="0" to="0.5" dur="800ms" begin="200ms"
+                repeat="indefinite" accumulate="sum" fill="freeze"/>
+        </img>"#,
+        );
+        for (t, expected, next) in [
+            (600, 0.25, 0),
+            (1000, 0.5, 200),
+            (1200, 0., 0),
+            (86_400_150, 0.5, 50),
+            (86_400_600, 0.25, 0),
+        ] {
+            let mut opacity = Some(1.);
+            let (_, wake) = s.sample(t, &mut opacity);
+            assert_eq!((opacity, wake), (Some(expected), Some(next)), "at {t}");
+        }
+    }
+
+    #[test]
+    fn legacy_restarts_reorder_large_mixed_stacks() {
+        let s = styles(
+            r#"<img>
+            <set attributeName="mediaOpacity" begin="100ms" dur="400ms" repeat="3" to="0.1"/>
+            <set attributeName="mediaOpacity" begin="200ms" dur="2s" to="0.2"/>
+            <set attributeName="mediaOpacity" begin="300ms" dur="2s" to="0.3"/>
+            <set attributeName="mediaOpacity" begin="400ms" dur="2s" to="0.4"/>
+            <set attributeName="mediaOpacity" begin="750ms" dur="100ms" to="0.5"/>
+        </img>"#,
+        );
+        for (time, expected) in [
+            (450, 0.4),
+            (600, 0.1),
+            (750, 0.5),
+            (900, 0.1),
+            (1000, 0.4),
+            (1100, 0.1),
+            (1500, 0.4),
+        ] {
+            let mut opacity = None;
+            s.sample(time, &mut opacity);
+            assert_eq!(opacity, Some(expected), "at {time}");
+        }
+    }
+
+    #[test]
+    fn modern_animation_repeats_override_legacy_attributes() {
+        let s = styles(
+            r#"<img>
+            <set attributeName="mediaOpacity" begin="200ms" dur="300ms" repeat="bad" repeatCount="2" to="0.25"/>
+        </img>"#,
+        );
+        for (t, expected) in [(500, 0.25), (799, 0.25), (800, 1.)] {
+            let mut opacity = Some(1.);
+            s.sample(t, &mut opacity);
+            assert_eq!(opacity, Some(expected));
+        }
     }
 
     #[test]

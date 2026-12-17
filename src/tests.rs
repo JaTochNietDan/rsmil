@@ -3899,6 +3899,75 @@ fn targeted_tracks_use_parent_time_and_publish_their_own_end() {
 }
 
 #[test]
+fn legacy_animation_tracks_follow_a_measured_end_and_continue_on_held_frames() {
+    let xml = r#"<smil><body><par>
+      <video id="clip" src="movie" fill="freeze"/>
+      <animate targetElement="clip" attributeName="mediaOpacity" from="0" to="1"
+          begin="200ms" end="id(clip)(end)" dur="5s" repeat="2"/>
+    </par></body></smil>"#;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&item, 0, Tick::MAX), &d, 0);
+    for (now, opacity) in [
+        (600, Some(0.5)),
+        (1100, Some(1.)),
+        (1600, Some(0.5)),
+        (2000, Some(1.)),
+    ] {
+        let mut v = d.last_visual.get().unwrap();
+        v.measure_duration(1000);
+        v.paused = Some((
+            Pause::Show,
+            v.started + std::time::Duration::from_millis(now),
+        ));
+        if now >= 1000 {
+            v.frozen_time = Some(1000);
+        }
+        scene.animate(&mut v);
+        assert_eq!(v.region.media_opacity, opacity, "at {now}");
+    }
+}
+
+#[test]
+fn legacy_sibling_effects_use_parent_delay_and_per_copy_end() {
+    let xml = r#"<smil><body><par>
+      <video id="ad" src="clip" begin="100ms" dur="3s"/>
+      <transitionFilter id="fade" targetElement="ad" type="audioVisualFade" begin="200ms" dur="1s" end="1s" repeat="2"/>
+      <animateMotion targetElement="ad" begin="200ms" end="1s" dur="1s" path="M0 0 h200" repeat="2"/>
+      <set targetElement="ad" attributeName="soundLevel" to="50%" begin="200ms" end="1s" repeat="2"/>
+      <brush begin="fade.end" dur="200ms"/>
+    </par></body></smil>"#;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    for (now, alpha, gain, left) in [
+        (600, 0.5, 0.25, 100.),
+        (1100, 1., 1., 0.),
+        (1200, 0., 0., 0.),
+        (1600, 0.5, 0.25, 100.),
+        (2000, 1., 1., 0.),
+    ] {
+        let d = Fake::default();
+        settle(&mut Active::new(&item, 0, Tick::MAX), &d, now);
+        let mut visual = d.last_visual.get().unwrap();
+        visual.paused = Some((Pause::Show, visual.started));
+        scene.move_media(&mut visual);
+        let rect = eframe::egui::Rect::from_min_size(
+            eframe::egui::Pos2::ZERO,
+            eframe::egui::vec2(960., 540.),
+        );
+        assert_eq!(visual.region.bounds(rect).0.left(), left, "motion at {now}");
+        assert_eq!(scene.animate(&mut visual).2.opacity, alpha, "fade at {now}");
+        let sound = d.last_sound.borrow().clone().unwrap();
+        assert!(
+            (sound.level_at(now - 100, 0, 3000) - gain).abs() < 1e-6,
+            "level at {now}"
+        );
+        assert_eq!(d.last_inline.get().is_some(), now == 2000);
+    }
+}
+
+#[test]
 fn targeted_filter_motion_and_volume_share_the_parallel_clock() {
     let xml = r#"<smil><body><par>
       <transitionFilter type="audioVisualFade" targetElement="ad" begin="500ms" dur="2s"/>

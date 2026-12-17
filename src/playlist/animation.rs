@@ -22,6 +22,7 @@ struct Stamp {
 struct Clock {
     begin: Option<Stamp>,
     end: Option<Stamp>,
+    copy_span: Option<Tick>,
     priority: u64,
 }
 
@@ -115,6 +116,9 @@ fn clocks(selected: &[Node], items: &[Item], order: &[usize], parent_limit: Tick
             });
         clocks[i] = Clock {
             begin: Some(start),
+            // Legacy end limits a single copy. The clock published to
+            // syncbase listeners still covers the entire series.
+            copy_span: limit.map(|at| at.saturating_sub(start.at)),
             end,
             priority,
         };
@@ -177,7 +181,9 @@ pub(super) fn animation_targets<'a, 'i>(
         let span = match items[i].end {
             None | Some(Time::Indefinite) => None,
             Some(_) => {
-                if let Some(end) = clocks[i].end {
+                if items[i].legacy_repeat && clocks[i].copy_span.is_some() {
+                    clocks[i].copy_span
+                } else if let Some(end) = clocks[i].end {
                     Some(end.at.saturating_sub(start.at))
                 } else if !from_end
                     && let Some(Time::Sync {
@@ -204,6 +210,7 @@ pub(super) fn animation_targets<'a, 'i>(
                 start.at.saturating_sub(origin.at)
             },
             from_end,
+            copy_delay: items[i].repeat_delay(),
             end_offset,
             span,
             order: clocks[i].priority,
