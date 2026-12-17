@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 pub struct Publish {
     pub begin: bool,
     pub end: bool,
-    pub forecast: bool,
+    pub forecast: Vec<Tick>,
     pub begin_event: bool,
     pub end_event: bool,
     pub repeat: bool,
@@ -269,8 +269,8 @@ impl Index {
         match point {
             Point::Begin => publish.begin = true,
             Point::End if offset < 0 => {
-                *time = Time::Input(Input::Forecast(source), offset);
-                publish.forecast = true;
+                *time = Time::Input(Input::Forecast(source, offset), offset);
+                publish.forecast.push(offset);
             }
             Point::End => publish.end = true,
             Point::Event(Event::Begin) => publish.begin_event = true,
@@ -300,7 +300,11 @@ fn children(item: &mut Item, mut visit: impl FnMut(&mut Item)) {
 }
 
 fn attach(item: &mut Item, publish: &mut HashMap<NodeId, Publish>) {
-    item.publish = publish.remove(&item.node).map(Box::new);
+    item.publish = publish.remove(&item.node).map(|mut plan| {
+        plan.forecast.sort_unstable();
+        plan.forecast.dedup();
+        Box::new(plan)
+    });
     children(item, |child| attach(child, publish));
 }
 

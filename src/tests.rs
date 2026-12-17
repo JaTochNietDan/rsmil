@@ -1457,6 +1457,137 @@ fn exclusive_peers_stop_and_missing_begin_waits_for_a_trigger() {
 }
 
 #[test]
+fn paused_source_moves_unfired_offsets_and_preserves_fired_ones() {
+    let item = parse(
+        r#"<par dur="10s">
+        <excl><priorityClass peers="pause">
+            <video id="movie" begin="0" src="movie" dur="4s"/>
+            <video begin="2s" src="alert" dur="3s"/>
+        </priorityClass></excl>
+        <img src="first" begin="movie.end-3s" dur="100ms"/>
+        <img src="second" begin="movie.end-2.5s" dur="100ms"/>
+        <img src="during" begin="movie.end-2s" dur="100ms"/>
+        <img src="after" begin="movie.end-500ms" dur="100ms"/>
+        <img src="duplicate" begin="movie.end-500ms" dur="100ms"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (at, next) in [
+        (0, 1000),
+        (1000, 1100),
+        (1100, 1500),
+        (1500, 1600),
+        (1600, 2000),
+        (2000, 5000),
+        (5000, 5100),
+        (5100, 6500),
+        (6500, 6600),
+        (6600, 7000),
+    ] {
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{at}");
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|(url, _)| url.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "movie",
+            "first",
+            "second",
+            "alert",
+            "during",
+            "after",
+            "duplicate"
+        ]
+    );
+}
+
+#[test]
+fn paused_duration_waits_for_unknown_resume_but_parent_deadline_does_not() {
+    for (attrs, expected) in [(r#"dur="4s""#, 6000), (r#"end="4s""#, 3000)] {
+        let item = parse(&format!(
+            r#"<par dur="9s"><excl><priorityClass peers="pause">
+            <video id="movie" src="movie" begin="0" {attrs}/>
+            <video src="alert" begin="2s" end="accesskey(x)"/>
+        </priorityClass></excl>
+        <img src="caption" begin="movie.end-1s" dur="100ms"/></par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        assert_eq!(settle(&mut a, &d, 0), Step::Wake(2000));
+        let next = settle(&mut a, &d, 2000);
+        if expected == 3000 {
+            assert_eq!(next, Step::Wake(3000));
+            assert_eq!(settle(&mut a, &d, 3000), Step::Wake(3100));
+            settle(&mut a, &d, 3100);
+            settle(&mut a, &d, 4000);
+        } else {
+            assert_eq!(next, Step::Wake(9000));
+            assert_eq!(settle(&mut a, &d, 3000), Step::Wake(9000));
+            assert_eq!(d.starts.borrow().len(), 2);
+        }
+        a.input(timing::Input::Key('x'), 5000);
+        let next = settle(&mut a, &d, 5000);
+        if expected == 6000 {
+            assert_eq!(next, Step::Wake(6000));
+            settle(&mut a, &d, expected);
+        }
+        assert_eq!(d.starts.borrow().len(), 3);
+        assert!(d.starts.borrow().last().unwrap().0.ends_with("caption"));
+    }
+}
+
+#[test]
+fn two_successive_interruptions_move_link_and_end_offsets_together() {
+    let item=parse(r##"<par dur="9s"><excl><priorityClass peers="pause">
+        <video id="movie" src="movie" begin="0" dur="4s"/>
+        <video src="alert" begin="1s" dur="2s"/>
+        <video src="urgent" begin="2s" dur="1s"/>
+    </priorityClass></excl>
+    <brush dur="9s"><area begin="movie.end-1s" href="#caption" dur="100ms" actuate="onLoad"/></brush>
+    <img id="caption" src="caption" begin="indefinite" dur="200ms"/>
+    <img src="background" end="movie.end-500ms"/></par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (at, next) in [
+        (0, 1000),
+        (1000, 2000),
+        (2000, 3000),
+        (3000, 4000),
+        (4000, 6000),
+        (6000, 6200),
+        (6200, 6500),
+        (6500, 7000),
+    ] {
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{at}");
+    }
+    assert_eq!(d.starts.borrow().len(), 5);
+    assert!(d.starts.borrow().last().unwrap().0.ends_with("caption"));
+}
+
+#[test]
+fn exclusive_sibling_negative_end_interrupts_before_completion() {
+    let item = parse(
+        r#"<excl>
+        <video id="movie" src="movie" begin="0" dur="3s"/>
+        <img src="alert" begin="movie.end-500ms" dur="1s"/>
+    </excl>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(2500));
+    assert_eq!(settle(&mut a, &d, 2500), Step::Wake(3500));
+    assert_eq!(settle(&mut a, &d, 3500), Step::Done(3500));
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
 fn exclusive_pause_resumes_decoder_and_preserves_nested_sequence_clock() {
     for (attr, mode) in [
         ("", Pause::Show),

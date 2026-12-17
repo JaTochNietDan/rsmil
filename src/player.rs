@@ -153,7 +153,7 @@ pub struct Active<'a> {
     next_cue: usize,
     cue_repeats: Option<Box<Repeats>>,
     observed: Option<u64>,
-    predicted: bool,
+    predicted: usize,
     rejected: bool,
     start: Tick,
     limit: Tick,
@@ -240,7 +240,7 @@ impl<'a> Active<'a> {
             next_cue: 0,
             cue_repeats: None,
             observed: None,
-            predicted: false,
+            predicted: 0,
             rejected: false,
             active_end,
             waiting_end: false,
@@ -468,7 +468,7 @@ impl<'a> Active<'a> {
         }?;
         // min may extend an interval after its last iteration. Already-frozen
         // frames are retained until the extended end, without restarting media.
-        let step = match step {
+        let mut step = match step {
             Step::Done(t) if now < t => Step::Wake(t),
             Step::Wake(t) if !matches!(self.state, State::New | State::Done(_)) => {
                 let next = self
@@ -490,9 +490,38 @@ impl<'a> Active<'a> {
             other => other,
         };
         if self.item.publish.is_some() && now >= self.anchor {
+            if let Step::Wake(wake) = &mut step
+                && let Some(end) = self.boundary(true, true)
+            {
+                *wake = (*wake).min(self.project_end(end, now, pending));
+            }
             self.publish(&step, now, pending);
         }
         Ok(step)
+    }
+
+    // Keep predictions with the source until a particular offset falls
+    // due. A pause, restart or early end can move all remaining deadlines
+    // without leaving stale start or end instances in other containers.
+    fn project_end(&mut self, end: Tick, now: Tick, pending: &mut Traversals) -> Tick {
+        let Some(plan) = &self.item.publish else {
+            return Tick::MAX;
+        };
+        if self.rejected || end == Tick::MAX {
+            return Tick::MAX;
+        }
+        for &offset in &plan.forecast[self.predicted..] {
+            let due = end.saturating_add(offset);
+            if due > now {
+                return due;
+            }
+            pending.signals.insert(
+                Input::Forecast(self.item.node, offset),
+                end.saturating_sub(now),
+            );
+            self.predicted += 1;
+        }
+        Tick::MAX
     }
 
     fn publish(&mut self, step: &Step, now: Tick, pending: &mut Traversals) {
@@ -501,14 +530,8 @@ impl<'a> Active<'a> {
         if self.rejected || self.observed == Some(u64::MAX) {
             return;
         }
-        if flags.forecast
-            && !self.predicted
-            && let Some(at) = self.boundary(true, true)
-        {
-            pending
-                .signals
-                .insert(Input::Forecast(self.item.node), at.saturating_sub(now));
-            self.predicted = true;
+        if let Step::Done(at) = *step {
+            self.project_end(at, now, pending);
         }
         let mut send = |point, at: Tick| {
             pending.signals.insert(

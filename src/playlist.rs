@@ -1252,6 +1252,33 @@ fn populate<'a, 'i>(
         } else {
             vec![]
         };
+        // Exclusive siblings can pause or interrupt each other. Schedule
+        // negative offsets on the source clock just like external listeners.
+        if name == "excl" {
+            for child in &mut children {
+                for time in std::iter::once(&mut child.begin)
+                    .chain(child.end.iter_mut())
+                    .chain(child.extra_times.iter_mut().map(|(_, time)| time))
+                {
+                    if let Time::Sync {
+                        sibling,
+                        point: crate::timing::Point::End,
+                        offset,
+                    } = *time
+                        && offset < 0
+                    {
+                        *time = Time::Input(
+                            crate::timing::Input::Boundary(
+                                selected[sibling].id(),
+                                crate::timing::Point::End,
+                            ),
+                            offset,
+                        );
+                        context.cross = true;
+                    }
+                }
+            }
+        }
         let mut targeted = if name == "par" && selected.iter().copied().any(is_animation) {
             animation::animation_targets(
                 &selected,
@@ -1518,7 +1545,7 @@ impl Item {
                             t,
                             crate::timing::Input::StateChange(_)
                                 | crate::timing::Input::Boundary(..)
-                                | crate::timing::Input::Forecast(_)
+                                | crate::timing::Input::Forecast(..)
                         )
                     }),
             );
@@ -1529,7 +1556,7 @@ impl Item {
                     input,
                     crate::timing::Input::Traverse(_)
                         | crate::timing::Input::StateChange(_)
-                        | crate::timing::Input::Forecast(_)
+                        | crate::timing::Input::Forecast(..)
                         | crate::timing::Input::Boundary(..)
                 )
             {

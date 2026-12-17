@@ -111,6 +111,7 @@ pub struct Running<'a> {
     events: Events,
     current: Option<Box<Playing<'a>>>,
     queue: VecDeque<Waiting<'a>>,
+    track_ends: bool,
     started: Vec<bool>,
     ended: Vec<bool>,
     last: Tick,
@@ -125,6 +126,11 @@ impl<'a> Running<'a> {
             events: Events::exclusive(items, base, limit),
             current: None,
             queue: VecDeque::new(),
+            track_ends: items.iter().any(|item| {
+                item.publish
+                    .as_ref()
+                    .is_some_and(|p| !p.forecast.is_empty())
+            }),
             started: vec![false; items.len()],
             ended: vec![false; items.len()],
             last: base,
@@ -267,6 +273,47 @@ impl<'a> Running<'a> {
         wake
     }
 
+    // Project suspended intervals in priority order. A duration stops
+    // advancing while paused, whereas an explicit end stays on the parent
+    // clock, even if the interrupting item's duration is unknown.
+    fn project_ends(&mut self, now: Tick, pending: &mut Traversals) -> Tick {
+        let Some(current) = &mut self.current else {
+            return Tick::MAX;
+        };
+        let mut cursor = current
+            .child
+            .boundary(true, true)
+            .map_or(Tick::MAX, |at| at.saturating_add(current.delay))
+            .min(current.deadline(&mut self.events));
+        let mut wake = current.child.project_end(cursor, now, pending);
+        for entry in &mut self.queue {
+            let item = &self.items[entry.index];
+            let deadline = self
+                .events
+                .end(entry.index, entry.since)
+                .unwrap_or(Tick::MAX);
+            if let Some(p) = &mut entry.suspended {
+                let mut end = if cursor == Tick::MAX {
+                    Tick::MAX
+                } else {
+                    let delay = p.delay.saturating_add(cursor.saturating_sub(entry.since));
+                    p.child
+                        .boundary(true, true)
+                        .map_or(Tick::MAX, |at| at.saturating_add(delay))
+                };
+                if !item.legacy_repeat {
+                    end = end.min(deadline);
+                }
+                wake = wake.min(p.child.project_end(end, now, pending));
+                cursor = cursor.max(end);
+            } else if cursor != Tick::MAX && (deadline > cursor || item.legacy_repeat) {
+                cursor =
+                    Active::resolved_end(item, cursor, deadline, Tick::MAX).unwrap_or(Tick::MAX);
+            }
+        }
+        wake
+    }
+
     pub fn step(
         &mut self,
         now: Tick,
@@ -337,6 +384,9 @@ impl<'a> Running<'a> {
             || matches!(sync,EndSync::Child(i) if self.ended[i])
         {
             return Ok(Step::Done(self.last));
+        }
+        if self.track_ends {
+            wake = wake.min(self.project_ends(now, pending));
         }
         if self.events.awaits(pending)
             || self.events.changed()

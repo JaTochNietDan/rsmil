@@ -165,7 +165,7 @@ pub enum Input {
     Activate(roxmltree::NodeId),
     Traverse(roxmltree::NodeId),
     Boundary(roxmltree::NodeId, Point),
-    Forecast(roxmltree::NodeId),
+    Forecast(roxmltree::NodeId, Tick),
     StateChange(usize),
     Enter(roxmltree::NodeId),
     Leave(roxmltree::NodeId),
