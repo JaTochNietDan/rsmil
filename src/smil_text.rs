@@ -338,7 +338,8 @@ impl Text {
                 "unexpected text namespace"
             );
             match child.tag_name().name() {
-                "animate" | "animateColor" | "set" | "transitionFilter" | "animateMotion"
+                "area" | "anchor" | "animate" | "animateColor" | "set" | "transitionFilter"
+                | "animateMotion"
                     if depth == 0 =>
                 {
                     continue;

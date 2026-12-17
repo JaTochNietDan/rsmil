@@ -337,7 +337,7 @@ pub fn parse_scene(
         n.is_element()
             && matches!(
                 n.tag_name().name(),
-                "img" | "video" | "audio" | "ref" | "smilText" | "brush"
+                "img" | "video" | "audio" | "ref" | "smilText" | "brush" | "area" | "anchor"
             )
     }) {
         if let Some(id) = n
@@ -361,6 +361,29 @@ pub fn parse_scene(
     };
     let mut root = item(body, &mut context, false, 0, None)?;
     root.refresh_seconds = refresh_seconds;
+    let mut links = HashMap::new();
+    for area in context.layout.scene.areas.values().flatten() {
+        if let Some(id) = area.href.as_deref() {
+            links
+                .entry(id)
+                .or_insert_with(Vec::new)
+                .push(crate::timing::Input::Activate(area.node));
+        }
+    }
+    if !links.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for n in body.descendants().filter(Node::is_element) {
+            if let Some(id) = n
+                .attribute("id")
+                .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+                && links.contains_key(id)
+            {
+                ensure!(seen.insert(id), "ambiguous local link target {id}");
+            }
+        }
+        root.bind_links(&doc, &mut links, false)?;
+        ensure!(links.is_empty(), "missing or inactive area target");
+    }
     Ok((root, context.layout.scene))
 }
 
@@ -848,6 +871,42 @@ fn item(
 }
 
 impl Item {
+    // A local link to a waiting child is a begin instance at activation time.
+    // Bind after switch selection so excluded branches cannot fire a link.
+    fn bind_links(
+        &mut self,
+        doc: &Document,
+        links: &mut HashMap<&str, Vec<crate::timing::Input>>,
+        concurrent: bool,
+    ) -> Result<()> {
+        let n = doc
+            .get_node(self.node)
+            .context("unknown playlist element")?;
+        if let Some(id) = n
+            .attribute("id")
+            .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+            && let Some(actions) = links.remove(id)
+        {
+            ensure!(
+                concurrent && matches!(self.begin, Time::Indefinite),
+                "link target {id} must await a start in par or excl"
+            );
+            let mut times = std::mem::take(&mut self.extra_times).into_vec();
+            times.extend(
+                actions
+                    .into_iter()
+                    .map(|input| (false, Time::Input(input, 0))),
+            );
+            self.extra_times = times.into_boxed_slice();
+        }
+        let concurrent = matches!(self.kind, Kind::Par(..) | Kind::Exclusive(..));
+        if let Kind::Par(items, _) | Kind::Exclusive(items, _) | Kind::Seq(items) = &mut self.kind {
+            for child in items {
+                child.bind_links(doc, links, concurrent)?;
+            }
+        }
+        Ok(())
+    }
     pub fn inputs(&self, inputs: &mut std::collections::HashSet<crate::timing::Input>) {
         for (_, time) in self.times() {
             if let Time::Input(input, _) = time {

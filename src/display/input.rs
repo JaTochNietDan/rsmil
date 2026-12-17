@@ -5,10 +5,25 @@ use roxmltree::NodeId;
 use std::{collections::HashSet, sync::mpsc, time::Instant};
 
 pub(super) struct Hit {
+    pub key: Option<char>,
+    pub tab: u16,
     pub node: Option<NodeId>,
     pub bounds: Rect,
     pub visible: Rect,
     pub captures: bool,
+}
+
+impl Default for Hit {
+    fn default() -> Self {
+        Self {
+            key: None,
+            tab: 0,
+            node: None,
+            bounds: Rect::NOTHING,
+            visible: Rect::NOTHING,
+            captures: false,
+        }
+    }
 }
 
 pub(super) fn pointer_position(i: &egui::InputState) -> Option<egui::Pos2> {
@@ -109,7 +124,16 @@ impl Router {
     fn key(&mut self, event: &Event, hits: &[Hit]) {
         match event {
             Event::Text(text) if text.chars().count() == 1 => {
-                self.emit(Input::Key(text.chars().next().unwrap()))
+                let key = text.chars().next().unwrap();
+                self.emit(Input::Key(key));
+                if let Some(id) = hits
+                    .iter()
+                    .rev()
+                    .find(|h| h.key == Some(key) && h.visible.is_positive())
+                    .and_then(|h| h.node)
+                {
+                    self.emit(Input::Activate(id));
+                }
             }
             Event::Key {
                 key: Key::Tab,
@@ -121,20 +145,20 @@ impl Router {
                 let mut order: Vec<_> = hits
                     .iter()
                     .filter(|hit| hit.visible.is_positive())
-                    .filter_map(|hit| hit.node)
-                    .filter(|id| self.focusable(*id))
+                    .filter_map(|hit| hit.node.map(|id| (hit.tab, id)))
+                    .filter(|(_, id)| self.focusable(*id))
                     .collect();
-                order.sort_unstable_by_key(|id| id.get());
+                order.sort_unstable_by_key(|(tab, id)| (*tab == 0, *tab, id.get()));
                 order.dedup();
                 if modifiers.shift {
                     order.reverse();
                 }
                 let next = order
                     .iter()
-                    .position(|id| Some(*id) == self.focus)
+                    .position(|(_, id)| Some(*id) == self.focus)
                     .and_then(|i| order.get(i + 1))
                     .or(order.first())
-                    .copied();
+                    .map(|&(_, id)| id);
                 self.focus(next, true);
             }
             Event::Key {
@@ -153,7 +177,9 @@ impl Router {
 
     pub fn route(&mut self, ui: &egui::Ui, hits: &[Hit], fullscreen: bool) {
         if let Some(id) = self.focus
-            && !hits.iter().any(|h| h.node == Some(id))
+            && !hits
+                .iter()
+                .any(|h| h.node == Some(id) && h.visible.is_positive())
         {
             self.focus(None, false);
         }
@@ -208,6 +234,7 @@ mod tests {
             bounds,
             visible: bounds,
             captures: true,
+            ..Default::default()
         }
     }
     #[test]
@@ -273,6 +300,37 @@ mod tests {
                 Input::Activate(b),
                 Input::Key('k')
             ]
+        );
+    }
+
+    #[test]
+    fn hotspot_keyboard_order_and_visible_shortcuts() {
+        let [a, b, c] = [1, 2, 3].map(NodeId::new);
+        let (mut r, read, _) = router(&[a, b, c].map(Input::Activate));
+        let mut hits = [hit(1, 0.), hit(2, 100.), hit(3, 200.)];
+        hits[1].tab = 3;
+        hits[2].tab = 1;
+        hits[1].key = Some('x');
+        let tab = |shift| Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift,
+                ..Default::default()
+            },
+        };
+        for (shift, id) in [(false, c), (false, b), (false, a), (false, c), (true, a)] {
+            r.key(&tab(shift), &hits);
+            assert_eq!(r.focus, Some(id));
+        }
+        r.key(&Event::Text("x".into()), &hits);
+        hits[1].visible = Rect::NOTHING;
+        r.key(&Event::Text("x".into()), &hits);
+        assert_eq!(
+            read.try_iter().map(|e| e.0).collect::<Vec<_>>(),
+            [Input::Activate(b)]
         );
     }
 

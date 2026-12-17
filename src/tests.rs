@@ -1959,3 +1959,44 @@ fn sensitivity_is_a_percentage_or_keyword() {
         assert!(parse(&format!("<img src='a' sensitivity='{bad}'/>")).is_err());
     }
 }
+
+#[test]
+fn area_link_starts_waiting_sibling_and_honors_restart() {
+    let xml = r##"<smil><body><par dur="10s">
+    <video src="main" dur="10s"><area shape="circle" coords="50%,50%,25%" href="#offer" accesskey="x"/></video>
+    <img xml:id="offer" src="offer" dur="1s" begin="indefinite" restart="whenNotActive"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let input = timing::Input::Activate(scene.areas.values().next().unwrap()[0].node);
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    assert!(inputs.contains(&input));
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    a.step(0, &d).unwrap();
+    assert_eq!(d.starts.borrow().len(), 1);
+    for (ms, next) in [(300, 1300), (1000, 1300), (1800, 2800)] {
+        a.input(input, ms);
+        assert_eq!(settle(&mut a, &d, ms), Step::Wake(next));
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
+    assert_eq!(d.starts.borrow()[2].0, "file:///offer");
+}
+
+#[test]
+fn hotspot_events_are_resolvable_and_links_validate_their_destination() {
+    parse(
+        r#"<par><img src="a"><area id="badge" coords="1,1,200,200"/></img>
+       <img src="b" begin="badge.activateEvent" end="badge.outOfBoundsEvent"/></par>"#,
+    )
+    .unwrap();
+    for body in [
+        r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next" begin="indefinite"/><img src="c" xml:id="next" begin="indefinite"/></par>"##,
+        r##"<par><img src="a"><area href="#missing"/></img></par>"##,
+        r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next"/></par>"##,
+        r##"<img src="a"><area href="#next"/></img><img src="b" id="next"/>"##,
+    ] {
+        assert!(parse(body).is_err());
+    }
+}

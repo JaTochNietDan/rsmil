@@ -534,7 +534,9 @@ impl Presentation {
                 ui.ctx().request_repaint_after(delay);
             }
         }
-        let pointer = selects.then(|| ui.input(input::pointer_position)).flatten();
+        let pointer = interactive
+            .then(|| ui.input(input::pointer_position))
+            .flatten();
         let mut hits = Vec::new();
         for op in &self.plan {
             let (content, visual) = match *op {
@@ -552,6 +554,7 @@ impl Presentation {
                                     .region(index)
                                     .sensitivity
                                     .captures(|| f32::from(color.a()) / 255.),
+                                ..Default::default()
                             });
                         }
                     }
@@ -611,12 +614,14 @@ impl Presentation {
                         bounds: clip,
                         visible: clip,
                         captures: region.sensitivity.captures(|| f32::from(color.a()) / 255.),
+                        ..Default::default()
                     });
                 }
             }
             if let Some(color) = draw.color {
                 painter.rect_filled(rect, 0., color);
             }
+            let first_hit = hits.len();
             let mut caption = None;
             let media_alpha = region.media_opacity.unwrap_or(1.);
             let mut opacity = draw.opacity * media_alpha;
@@ -704,8 +709,41 @@ impl Presentation {
                         bounds,
                         visible,
                         captures,
+                        ..Default::default()
                     });
                 }
+            }
+            if interactive
+                && !matches!(visual.paused, Some((Pause::Disable, _)))
+                && let Some(areas) = self.scene.areas.get(&visual.node)
+            {
+                let time = visual.simple_time();
+                let (_, scale) = region.bounds(screen);
+                let surface = caption.as_ref().map_or(rect, |(bounds, _)| *bounds);
+                let sensitive = hits[first_hit..].iter().any(|hit| hit.captures);
+                let mut next = None;
+                // The router searches back to front. Earlier areas win overlaps.
+                for area in areas.iter().rev() {
+                    let (active, wake) = area.timing(time);
+                    next = next.into_iter().chain(wake).min();
+                    if !active {
+                        continue;
+                    }
+                    let (bounds, inside) = area.geometry(surface, scale, pointer);
+                    let visible = bounds.intersect(clip);
+                    if !visible.is_positive() {
+                        continue;
+                    }
+                    hits.push(Hit {
+                        node: (!area.nohref).then_some(area.node),
+                        key: area.key,
+                        tab: area.tab,
+                        bounds: if inside { visible } else { egui::Rect::NOTHING },
+                        visible,
+                        captures: sensitive && inside,
+                    });
+                }
+                schedule(next);
             }
         }
         if interactive {

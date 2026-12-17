@@ -593,7 +593,7 @@ impl Styles {
         let mut styles = Self::default();
         for child in n.children().filter(Node::is_element) {
             let tag = child.tag_name().name();
-            if tag == "animateMotion" {
+            if tag == "animateMotion" || crate::area::is_area(child) {
                 continue;
             }
             if tag == "transitionFilter" {

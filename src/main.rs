@@ -1,3 +1,4 @@
+mod area;
 mod cache;
 mod content;
 mod display;

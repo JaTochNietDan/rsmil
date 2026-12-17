@@ -184,6 +184,7 @@ struct Plane {
 }
 
 pub struct Scene {
+    pub areas: HashMap<roxmltree::NodeId, Vec<crate::area::Area>>,
     planes: Vec<Plane>,
     motions: HashMap<roxmltree::NodeId, animation::Motion>,
     animations: HashMap<roxmltree::NodeId, animation::Styles>,
@@ -194,6 +195,7 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             planes: vec![Plane::default()],
+            areas: HashMap::new(),
             crops: HashMap::new(),
             motions: HashMap::new(),
             animations: HashMap::new(),
@@ -632,6 +634,14 @@ impl Layout {
         n: Node,
         media: Option<crate::playlist::MediaType>,
     ) -> Result<Region> {
+        let areas = crate::area::Area::parse(n)?;
+        if !areas.is_empty() {
+            ensure!(
+                media != Some(crate::playlist::MediaType::Audio),
+                "spatial areas require visual media"
+            );
+            self.scene.areas.insert(n.id(), areas);
+        }
         let mut index = match n.attribute("region") {
             Some(name) => *self
                 .regions
