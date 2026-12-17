@@ -38,10 +38,17 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Fill behavior | `fill` and inherited `fillDefault` support `auto`, `remove`, `freeze`, and `hold`. In a sequence, freeze covers the gap before the next item. Hold keeps the layer until the sequence ends. |
 | Media and clipping | `video`, `audio`, and `img` with relative or absolute sources. Supports `clipBegin` and `clipEnd` in normal play time. Late joins and clipping depend on seekable media. |
 | Daily signage schedules | An `excl` can contain ordered `priorityClass` elements with one looping sequence each. Same-day local `wallclock(R/…/P1D)` windows take priority over a final unscheduled loop. The selected sequence starts on entry. Proof-of-play metadata is ignored. |
-| Content control | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
-| Outside current coverage | Nested regions, transitions, animation, smilText, linking, state, conditional selection, general exclusive-container arbitration, and event and syncbase timing. |
+| Conditional playback | `switch` selects the first matching child. Inline tests and `customTest` defaults are evaluated before scheduling and prefetch. |
+| Content delivery | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
+| Outside current coverage | Nested regions, transitions, animation, smilText, linking, state, general exclusive-container arbitration, and event and syncbase timing. |
 
 To check whether a playlist uses the supported syntax before putting it on a screen, run `mise exec -- cargo run --locked -- --check path/to/playlist.smil`.
+
+### Choosing content for a device
+
+Use `systemLanguage` for language variants, `systemScreenSize` for minimum display dimensions (height × width), or `systemComponent="urn:gstreamer:element:vp8dec"` to test for a registered GStreamer element. All tests on a branch must pass. Place an unconditional fallback last. Selection happens when a document starts. A later playback error does not select a different branch.
+
+The player reads the device locale and graphical display size. Set `RSMIL_LANGUAGES` (comma-separated language tags), `RSMIL_SCREEN_SIZE` (such as `1080X1920`), or `RSMIL_BITRATE` (bits per second) to set deployment preferences. Unknown screen sizes and bitrates fail the corresponding test. `RSMIL_OS` and `RSMIL_CPU` override operating system and architecture identifiers, including the privacy value `unknown`. Caption, audio description, and voice preferences use `RSMIL_CAPTIONS`, `RSMIL_AUDIO_DESC` and `RSMIL_AUDIO_MODE` (defaults `off`, `off`, `overdub`). [W3C content control](https://www.w3.org/TR/SMIL3/smil-content.html)
 
 ## Network playback
 

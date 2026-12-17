@@ -1,4 +1,5 @@
 mod cache;
+mod content;
 mod display;
 mod downloads;
 mod gui;

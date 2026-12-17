@@ -294,6 +294,11 @@ pub fn run(
         "RSMIL Presentation",
         options,
         Box::new(move |cc| {
+            if let Some(size) = cc.egui_ctx.input(|i| i.viewport().monitor_size) {
+                let pixels = size * cc.egui_ctx.pixels_per_point();
+                let _ =
+                    crate::content::SCREEN.set([pixels.x.round() as u32, pixels.y.round() as u32]);
+            }
             let display = Display {
                 ctx: cc.egui_ctx.clone(),
                 layers: Default::default(),

@@ -454,3 +454,38 @@ fn active_duration_bounds_respect_repeats_and_parent_deadlines() {
         );
     }
 }
+
+#[test]
+fn switch_and_inline_conditions_filter_before_timing_and_lookahead() {
+    let xml = r#"<smil><head><customAttributes>
+        <customTest xml:id="store" defaultState="true"/>
+        <customTest id="closed"/>
+    </customAttributes></head><body>
+        <img src="omitted" dur="20s" customTest="store + closed"/>
+        <par endsync="chosen">
+          <video systemScreenDepth="48" src="omitted"/>
+          <switch>
+            <video systemComponent="urn:gstreamer:element:no-such-factory-for-rsmil" src="unavailable"/>
+            <img id="chosen" src="visible" customTest="store" dur="1s"/>
+            <video src="fallback"/>
+          </switch>
+          <video src="background" dur="10s"/>
+        </par>
+        <switch><audio src="omitted" customTest="closed"/></switch>
+    </body></smil>"#;
+    let base = Url::parse("https://example.org/show.smil").unwrap();
+    let item = playlist::parse(xml, &base, epoch()).unwrap();
+    assert_eq!(item.first_resource().unwrap().path(), "/visible");
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(active.step(0, &decoder).unwrap(), Step::Wake(1000));
+    assert_eq!(active.step(1000, &decoder).unwrap(), Step::Done(1000));
+    assert_eq!(decoder.starts.borrow().len(), 2);
+}
+
+#[test]
+fn selected_media_obey_network_source_restrictions() {
+    let base = Url::parse("https://example.org/show.smil").unwrap();
+    let xml = r#"<smil><body><switch><video src="file:///private.mp4"/></switch></body></smil>"#;
+    assert!(playlist::parse(xml, &base, epoch()).is_err());
+}

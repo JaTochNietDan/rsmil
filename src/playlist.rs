@@ -46,7 +46,7 @@ pub enum EndSync {
     Child(usize),
 }
 
-fn end_sync(n: Node) -> Result<EndSync> {
+fn end_sync(n: Node, selected: &[Node]) -> Result<EndSync> {
     let Some(value) = n.attribute("endsync") else {
         return Ok(EndSync::Last);
     };
@@ -62,9 +62,8 @@ fn end_sync(n: Node) -> Result<EndSync> {
                 .strip_prefix("id(")
                 .and_then(|s| s.strip_suffix(')'))
                 .unwrap_or(value);
-            let index = n
-                .children()
-                .filter(Node::is_element)
+            let index = selected
+                .iter()
                 .position(|c| {
                     c.attribute("id")
                         .or_else(|| c.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
@@ -111,8 +110,25 @@ pub enum Kind {
     },
 }
 
-fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
+pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
     for a in node.attributes() {
+        if a.namespace().is_none()
+            && crate::content::test_attribute(a.name())
+            && matches!(
+                node.tag_name().name(),
+                "switch"
+                    | "seq"
+                    | "par"
+                    | "excl"
+                    | "priorityClass"
+                    | "audio"
+                    | "video"
+                    | "img"
+                    | "prefetch"
+            )
+        {
+            continue;
+        }
         if matches!(a.name(), "min" | "max" | "fill" | "fillDefault")
             && a.namespace().is_none()
             && allowed.contains(&"dur")
@@ -174,6 +190,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
     let mut refresh_seconds = None;
     let mut saw_head = false;
     let mut layout = None;
+    let mut tests = crate::content::Tests::device();
     for n in root.children().filter(Node::is_element) {
         ensure!(
             n.tag_name().namespace() == root.tag_name().namespace(),
@@ -188,6 +205,10 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
                         meta.tag_name().namespace() == root.tag_name().namespace(),
                         "unexpected head namespace"
                     );
+                    if meta.tag_name().name() == "customAttributes" {
+                        tests.declare(meta)?;
+                        continue;
+                    }
                     if meta.tag_name().name() == "layout" {
                         ensure!(layout.is_none(), "duplicate layout");
                         layout = Some(Layout::parse(meta)?);
@@ -222,29 +243,29 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
             name => bail!("unsupported or duplicate <{name}>"),
         }
     }
-    let mut root = item(
-        body.context("missing body")?,
+    let context = ParseContext {
         base,
         epoch,
-        false,
-        0,
-        &layout.unwrap_or_default(),
-    )?;
+        layout: layout.unwrap_or_default(),
+        tests,
+    };
+    let mut root = item(body.context("missing body")?, &context, false, 0)?;
     root.refresh_seconds = refresh_seconds;
     Ok(root)
 }
 
-fn priority_schedule(
-    n: Node,
-    base: &Url,
+struct ParseContext<'a> {
+    base: &'a Url,
     epoch: DateTime<Utc>,
-    depth: usize,
-    layout: &Layout,
-) -> Result<Kind> {
+    layout: Layout,
+    tests: crate::content::Tests,
+}
+
+fn priority_schedule(n: Node, context: &ParseContext, depth: usize) -> Result<Kind> {
     use crate::priority::{Class, Schedule, Window};
     let mut classes = Vec::new();
     let mut fallback = false;
-    for class in n.children().filter(Node::is_element) {
+    for class in context.tests.children(n)? {
         ensure!(
             class.has_tag_name("priorityClass") && !fallback,
             "expected ordered priority classes with fallback last"
@@ -274,12 +295,12 @@ fn priority_schedule(
             _ => bail!("expected both begin and end for a daily window"),
         };
         let mut children = Vec::new();
-        for child in seq.children().filter(Node::is_element) {
+        for child in context.tests.children(*seq)? {
             ensure!(
                 child.tag_name().namespace() == n.tag_name().namespace(),
                 "unexpected priority child namespace"
             );
-            children.push(item(child, base, epoch, true, depth + 3, layout)?);
+            children.push(item(child, context, true, depth + 3)?);
         }
         ensure!(!children.is_empty(), "empty looping priority sequence");
         classes.push(Class {
@@ -300,7 +321,10 @@ fn priority_schedule(
         });
     }
     ensure!(!classes.is_empty(), "empty exclusive schedule");
-    Ok(Kind::Priority(Schedule { epoch, classes }))
+    Ok(Kind::Priority(Schedule {
+        epoch: context.epoch,
+        classes,
+    }))
 }
 
 fn media_url(n: Node, base: &Url) -> Result<Url> {
@@ -320,14 +344,10 @@ fn media_url(n: Node, base: &Url) -> Result<Url> {
     Ok(src)
 }
 
-fn item(
-    n: Node,
-    base: &Url,
-    epoch: DateTime<Utc>,
-    sequential: bool,
-    depth: usize,
-    layout: &Layout,
-) -> Result<Item> {
+fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Result<Item> {
+    let base = context.base;
+    let epoch = context.epoch;
+    let mut sync = EndSync::Last;
     let name = n.tag_name().name();
     ensure!(depth < 64, "timing tree exceeds 64 levels");
     let timing = |key| {
@@ -454,7 +474,7 @@ fn item(
             src,
             clip,
             clip_end,
-            region: layout.resolve(n)?,
+            region: context.layout.resolve(n)?,
             media_type: match name {
                 "audio" => MediaType::Audio,
                 "img" => MediaType::Image,
@@ -463,7 +483,7 @@ fn item(
         }
     } else if name == "excl" {
         attributes(n, &["begin", "end", "dur"])?;
-        priority_schedule(n, base, epoch, depth, layout)?
+        priority_schedule(n, context, depth)?
     } else {
         ensure!(
             matches!(name, "body" | "seq" | "par"),
@@ -474,13 +494,15 @@ fn item(
             &["begin", "end", "dur", "repeatCount", "repeatDur", "endsync"],
         )?;
         let mut children = Vec::new();
-        for c in n.children().filter(Node::is_element) {
+        let selected = context.tests.children(n)?;
+        sync = end_sync(n, &selected)?;
+        for c in selected {
             ensure!(
                 c.tag_name().namespace() == n.tag_name().namespace()
                     && c.tag_name().name() != "body",
                 "unexpected child of <{name}>"
             );
-            children.push(item(c, base, epoch, name != "par", depth + 1, layout)?);
+            children.push(item(c, context, name != "par", depth + 1)?);
         }
         if name == "par" {
             Kind::Par(children)
@@ -492,7 +514,7 @@ fn item(
         min,
         max,
         fill: fill_behavior(n)?,
-        end_sync: end_sync(n)?,
+        end_sync: sync,
         refresh_seconds: None,
         begin,
         end,
