@@ -1402,6 +1402,8 @@ fn pan_zoom_uses_region_defaults_and_per_item_overrides() {
             offset: 0,
             duration: 1000,
             natural_end: false,
+            audio_duration: Tick::MAX,
+            natural_audio_end: false,
             simple_offset: 0,
             frozen_time: Some(ms),
         };
@@ -1847,6 +1849,8 @@ fn moving_subregion_tracks_clipped_parent_at_each_scale() {
             offset: 0,
             duration: 2000,
             natural_end: false,
+            audio_duration: Tick::MAX,
+            natural_audio_end: false,
             simple_offset: 0,
             frozen_time: Some(time),
         };
@@ -3458,4 +3462,67 @@ fn measured_crawl_late_join_and_syncbase_use_actual_deadline() {
     assert_eq!(settle(&mut a, &d, period + 150), Step::Wake(period + 2000));
     assert!(d.last_inline.get().is_none());
     assert_eq!(d.starts.borrow()[0], ("file:///next".into(), 150));
+}
+
+#[test]
+fn audio_fades_cross_on_the_active_clock_without_extending_frozen_sound() {
+    let xml = r#"<smil><head>
+    <transition id="fade" type="audioFade" subtype="fade" dur="1s"/>
+    <transition id="both" type="audioVisualFade" subtype="fadeFromColor" fadeColor="red" dur="1s"/>
+    </head><body><par dur="7s">
+    <video id="a" src="a" dur="2s" repeatCount="1.5" fill="freeze" transIn="fade" transOut="fade"/>
+    <video src="b" begin="a.end-1s" dur="3s" transIn="both"/>
+    </par></body></smil>"#;
+    let root = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    settle(&mut a, &d, 500);
+    let first = d.last_visual.get().unwrap();
+    let outgoing = d.last_sound.borrow().clone().unwrap();
+    assert_eq!(first.duration, 7000);
+    assert_eq!(first.audio_duration, 3000);
+    assert_eq!(first.effects.entrance_duration(), None);
+    assert_eq!(first.effects.at(500, 7000).opacity, 1.);
+    assert_eq!(outgoing.level_at(500, 0, first.audio_duration), 0.5);
+    settle(&mut a, &d, 2000);
+    let incoming = d.last_sound.borrow().clone().unwrap();
+    let second = d.last_visual.get().unwrap();
+    assert_eq!(d.starts.borrow().last().unwrap().0, "file:///b");
+    for t in [0, 125, 500, 750, 999] {
+        let out = outgoing.level_at(t, 2000, first.audio_duration);
+        let level = incoming.level_at(t, 0, second.audio_duration);
+        let draw = second.effects.at(t, second.duration);
+        assert!((out + level - 1.).abs() < 1e-6);
+        assert!((level - t as f64 / 1000.).abs() < 1e-6);
+        assert_eq!(level, f64::from(draw.opacity));
+        assert_eq!(draw.color, Some(eframe::egui::Color32::RED));
+    }
+}
+
+#[test]
+fn inline_audio_visual_fade_overrides_shorthand_and_releases_to_animated_volume() {
+    let xml = r#"<smil><head><transition id="fade" type="audioVisualFade" dur="2s"/></head>
+    <body><video src="movie" dur="3s" soundLevel="50%" transIn="fade">
+    <set attributeName="soundLevel" begin="500ms" dur="1s" to="25%"/>
+    <transitionFilter type="audioVisualFade" begin="500ms" dur="1s" mode="out" values="0;0.25;1"/>
+    </video></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&root, 0, Tick::MAX), &d, 0);
+    let sound = d.last_sound.borrow().clone().unwrap();
+    for (time, opacity, level) in [
+        (250, 0.125, 0.5),
+        (500, 1., 0.25),
+        (1000, 0.75, 0.25),
+        (1500, 0.75, 0.5),
+    ] {
+        let mut visual = d.last_visual.get().unwrap();
+        visual.frozen_time = Some(time);
+        visual.offset = time;
+        visual.paused = Some((Pause::Show, visual.started));
+        assert_eq!(scene.animate(&mut visual).2.opacity, opacity);
+        assert!((sound.level_at(time, 0, 3000) - f64::from(opacity) * level).abs() < 1e-6);
+    }
+    assert!(parse(r#"<brush dur="1s"><transitionFilter type="audioFade"/></brush>"#).is_err());
 }

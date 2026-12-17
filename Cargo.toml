@@ -17,6 +17,7 @@ rfd = "0.15"
 ureq = "2.12"
 gstreamer = { version = "0.25", features = ["v1_26"] }
 gstreamer-app = { version = "0.25", features = ["v1_26"] }
+gstreamer-controller = { version = "0.25", features = ["v1_26"] }
 chrono = "0.4"
 ctrlc = "3"
 roxmltree = "0.21"

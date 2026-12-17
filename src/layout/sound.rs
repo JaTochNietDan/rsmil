@@ -1,5 +1,6 @@
 //! SMIL AudioLayout. Nested levels add in decibels, including media modifiers.
-use super::animation::Track;
+use super::animation::{Filter, Track};
+use crate::transition::Effects;
 use crate::{state::template::dynamic, timing::Tick};
 use anyhow::{Result, bail, ensure};
 use roxmltree::Node;
@@ -92,8 +93,14 @@ struct Envelope {
     decibels: bool,
 }
 
+struct Fades {
+    effects: Effects,
+    inline: Vec<Filter>,
+}
+
 #[derive(Clone)]
 pub struct Sound {
+    fades: Option<Arc<Fades>>,
     channel: Channel,
     routing: Arc<[Track<Channel>]>,
     inherited: f64,
@@ -103,7 +110,12 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub fn parse(n: Node, region: super::Region, clip: Tick) -> Result<Option<Arc<Self>>> {
+    pub fn parse(
+        n: Node,
+        region: super::Region,
+        clip: Tick,
+        effects: Effects,
+    ) -> Result<Option<Arc<Self>>> {
         let inherited = region.sound_db;
         let align = n.attribute("soundAlign");
         let level = n.attribute("soundLevel");
@@ -154,7 +166,11 @@ impl Sound {
                 decibels: unit.map_or(decibels.get(), |s| s.trim().ends_with("dB")),
             });
         }
-        if !align.is_some_and(dynamic)
+        let inline = Filter::audio(n)?;
+        let fades = (effects.has_audio() || !inline.is_empty())
+            .then(|| Arc::new(Fades { effects, inline }));
+        if fades.is_none()
+            && !align.is_some_and(dynamic)
             && !level.is_some_and(dynamic)
             && channel == Channel::Both
             && routing.is_empty()
@@ -165,6 +181,7 @@ impl Sound {
         }
         tracks.sort_by_key(|e| e.track.begin);
         let sound = Self {
+            fades,
             channel,
             routing: routing.into(),
             inherited,
@@ -176,7 +193,10 @@ impl Sound {
     }
 
     fn neutral(&self) -> bool {
-        !self.routes_channels() && !self.animated() && self.inherited + self.base.db() == 0.
+        self.fades.is_none()
+            && !self.routes_channels()
+            && !self.animated()
+            && self.inherited + self.base.db() == 0.
     }
 
     // Resolve once per media activation. Keyframes stay shared across runs.
@@ -217,6 +237,33 @@ impl Sound {
 
     pub fn animated(&self) -> bool {
         !self.tracks.is_empty()
+    }
+
+    pub fn fading(&self) -> bool {
+        self.fades.is_some()
+    }
+
+    pub fn linear_fades(&self) -> Option<Effects> {
+        let f = self.fades.as_ref()?;
+        (f.inline.is_empty() && !self.animated()).then_some(f.effects)
+    }
+
+    pub fn level_at(&self, simple: Tick, iteration_start: Tick, duration: Tick) -> f64 {
+        let gain = self.gain(simple);
+        let Some(fades) = &self.fades else {
+            return gain;
+        };
+        let factor = fades
+            .inline
+            .iter()
+            .rev()
+            .find_map(|f| f.gain(simple))
+            .unwrap_or_else(|| {
+                fades
+                    .effects
+                    .audio_gain(iteration_start.saturating_add(simple), duration)
+            });
+        gain * factor
     }
 
     pub fn gain(&self, time: Tick) -> f64 {

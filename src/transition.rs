@@ -15,6 +15,8 @@ pub use sweep::{Edge, Window};
 #[derive(Clone, Copy, Debug)]
 enum Effect {
     Fade(Option<Color32>),
+    AudioFade,
+    AudioVisualFade(Option<Color32>),
     Bar { vertical: bool },
     Box { anchor: [f32; 2] },
     FourBox { inward: bool },
@@ -47,11 +49,22 @@ impl Transition {
             _ => bail!("invalid transition direction"),
         };
         let effect = match (kind, subtype) {
-            ("fade", "" | "crossfade") => Some(Effect::Fade(None)),
-            ("fade", "fadeFromColor" | "fadeToColor") => Some(Effect::Fade(Some(
-                crate::layout::parse_color(n.attribute("fadeColor").unwrap_or("black"))?
-                    .context("invalid fade color")?,
-            ))),
+            ("audioFade", "" | "fade") => Some(Effect::AudioFade),
+            ("fade" | "audioVisualFade", "" | "crossfade" | "fadeFromColor" | "fadeToColor") => {
+                let color = if matches!(subtype, "fadeFromColor" | "fadeToColor") {
+                    Some(
+                        crate::layout::parse_color(n.attribute("fadeColor").unwrap_or("black"))?
+                            .context("invalid fade color")?,
+                    )
+                } else {
+                    None
+                };
+                Some(if kind == "fade" {
+                    Effect::Fade(color)
+                } else {
+                    Effect::AudioVisualFade(color)
+                })
+            }
             ("barWipe", "" | "leftToRight" | "topToBottom") => Some(Effect::Bar {
                 vertical: subtype == "topToBottom",
             }),
@@ -100,7 +113,7 @@ impl Transition {
         Ok(effect.and_then(|effect| {
             let mut grid = [count("horzRepeat")?, count("vertRepeat")?];
             match effect {
-                Effect::Fade(_) => grid = [1, 1],
+                Effect::Fade(_) | Effect::AudioFade | Effect::AudioVisualFade(_) => grid = [1, 1],
                 Effect::Bar { vertical } => grid[usize::from(!vertical)] = 1,
                 Effect::Barn { vertical } => grid[usize::from(vertical)] = 1,
                 _ => {}
@@ -165,6 +178,8 @@ pub struct Visual {
     pub offset: Tick,
     pub duration: Tick,
     pub natural_end: bool,
+    pub audio_duration: Tick,
+    pub natural_audio_end: bool,
     pub simple_offset: Tick,
     pub frozen_time: Option<Tick>,
 }
@@ -279,14 +294,39 @@ impl Visual {
 }
 
 impl Effects {
+    pub fn has_audio(self) -> bool {
+        self.enter.is_some_and(Transition::audio) || self.exit.is_some_and(Transition::audio)
+    }
+
+    pub fn audio_gain(self, t: Tick, duration: Tick) -> f64 {
+        let entrance = self.enter.filter(|e| e.audio() && e.duration <= duration);
+        if let Some(e) = entrance
+            && t < e.duration
+        {
+            return f64::from(e.progress(t));
+        }
+        if let Some(e) = self
+            .exit
+            .filter(|e| e.audio() && e.duration > 0 && e.duration <= duration)
+            && duration != Tick::MAX
+        {
+            let start = duration - e.duration;
+            if start >= entrance.map_or(0, |e| e.duration) && t >= start {
+                return 1. - f64::from(e.progress(t - start));
+            }
+        }
+        1.
+    }
+
     pub fn entrance_duration(self) -> Option<Tick> {
-        self.inline_enter.or_else(|| self.enter.map(|t| t.duration))
+        self.inline_enter
+            .or_else(|| self.enter.filter(|t| t.visual()).map(|t| t.duration))
     }
 
     pub fn at(self, elapsed: Tick, duration: Tick) -> Draw {
         let mut draw = Draw::default();
         // SMIL §11.6.4 discards an effect longer than its media interval.
-        let entrance = self.enter.filter(|t| t.duration <= duration);
+        let entrance = self.enter.filter(|t| t.visual() && t.duration <= duration);
         let enter_end = entrance.map_or(0, |t| t.duration);
         if let Some(enter) = entrance
             && elapsed < enter.duration
@@ -294,7 +334,7 @@ impl Effects {
             enter.apply(&mut draw, elapsed, false);
             return draw;
         }
-        if let Some(exit) = self.exit
+        if let Some(exit) = self.exit.filter(|t| t.visual())
             && duration != Tick::MAX
             && exit.duration > 0
             && exit.duration <= duration
@@ -314,9 +354,20 @@ impl Effects {
 }
 
 impl Transition {
-    fn apply(self, draw: &mut Draw, elapsed: Tick, out: bool) {
+    pub fn audio(self) -> bool {
+        matches!(self.effect, Effect::AudioFade | Effect::AudioVisualFade(_))
+    }
+    pub fn visual(self) -> bool {
+        !matches!(self.effect, Effect::AudioFade)
+    }
+
+    fn progress(self, elapsed: Tick) -> f32 {
         let fraction = (elapsed as f32 / self.duration as f32).clamp(0., 1.);
-        let p = self.from + fraction * (self.to - self.from);
+        self.from + fraction * (self.to - self.from)
+    }
+
+    fn apply(self, draw: &mut Draw, elapsed: Tick, out: bool) {
+        let p = self.progress(elapsed);
         if elapsed < self.duration {
             draw.wake_ms = Some(if self.from == self.to {
                 self.duration - elapsed
@@ -358,7 +409,8 @@ impl Transition {
                 }
                 draw.matrix = Some(mask);
             }
-            Effect::Fade(color) => {
+            Effect::AudioFade => {}
+            Effect::Fade(color) | Effect::AudioVisualFade(color) => {
                 draw.outside = false;
                 draw.opacity = if out { 1. - p } else { p };
                 draw.color = color;

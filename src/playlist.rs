@@ -1033,6 +1033,7 @@ fn item(
                 );
                 None
             };
+            let effects = context.effects(n);
             let sound = if matches!(media_type, MediaType::Image | MediaType::Text) {
                 ensure!(
                     !n.has_attribute("soundLevel") && !n.has_attribute("soundAlign"),
@@ -1040,7 +1041,7 @@ fn item(
                 );
                 None
             } else {
-                crate::layout::Sound::parse(n, region, clip.start_ms())?
+                crate::layout::Sound::parse(n, region, clip.start_ms(), effects)?
             };
             Kind::Media {
                 text,
@@ -1048,7 +1049,7 @@ fn item(
                 sound,
                 clip,
                 region,
-                effects: context.effects(n),
+                effects,
                 media_type,
             }
         } else {

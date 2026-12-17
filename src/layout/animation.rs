@@ -530,13 +530,43 @@ impl<T: Copy> Track<T> {
     }
 }
 
-struct Filter {
+pub(super) struct Filter {
     transition: Transition,
     out: bool,
     progress: Track<f32>,
 }
 
 impl Filter {
+    pub(super) fn audio(n: Node) -> Result<Vec<Self>> {
+        let mut filters = n
+            .children()
+            .filter(|c| {
+                crate::metadata::element(c)
+                    && c.has_tag_name("transitionFilter")
+                    && matches!(c.attribute("type"), Some("audioFade" | "audioVisualFade"))
+            })
+            .map(Self::parse)
+            .collect::<Result<Vec<_>>>()?;
+        filters.sort_by_key(|f| f.progress.begin);
+        Ok(filters)
+    }
+
+    pub(super) fn gain(&self, time: Tick) -> Option<f64> {
+        let p = self.value(time)?.0;
+        Some(f64::from(if self.out { 1. - p } else { p }))
+    }
+
+    fn value(&self, time: Tick) -> Option<(f32, Option<Tick>)> {
+        let track = &self.progress;
+        if time < track.begin
+            || (!track.freeze && (time - track.begin) as f64 / track.dur as f64 >= track.count)
+        {
+            return None;
+        }
+        let ([p], next) = track.sample(time, [0.], |p| [p]);
+        Some((p.clamp(0., 1.), next))
+    }
+
     fn parse(n: Node) -> Result<Self> {
         let transition = Transition::parse(n)?.context("unsupported inline transition pattern")?;
         let out = match n.attribute("mode").unwrap_or("in") {
@@ -599,11 +629,20 @@ impl Styles {
                 continue;
             }
             if tag == "transitionFilter" {
-                ensure!(
-                    media != Some(MediaType::Audio),
-                    "visual filter requires visual media"
-                );
-                styles.filters.push(Filter::parse(child)?);
+                let filter = Filter::parse(child)?;
+                if media == Some(MediaType::Audio) {
+                    ensure!(
+                        filter.transition.audio(),
+                        "visual filter requires visual media"
+                    );
+                } else if filter.transition.visual() {
+                    styles.filters.push(filter);
+                } else {
+                    ensure!(
+                        media == Some(MediaType::Video),
+                        "audio filter requires audio or video"
+                    );
+                }
                 continue;
             }
             if n.has_tag_name("smilText") && !matches!(tag, "animate" | "animateColor" | "set") {
@@ -672,13 +711,11 @@ impl Styles {
         let end = self.filters.partition_point(|f| f.progress.begin <= time);
         let wake = self.filters.get(end).map(|f| f.progress.begin - time);
         for f in self.filters[..end].iter().rev() {
-            let track = &f.progress;
-            if !track.freeze && (time - track.begin) as f64 / track.dur as f64 >= track.count {
+            let Some((p, next)) = f.value(time) else {
                 continue;
-            }
-            let ([p], next) = track.sample(time, [0.], |p| [p]);
+            };
             let mut draw = Draw::default();
-            f.transition.render(&mut draw, p.clamp(0., 1.), f.out);
+            f.transition.render(&mut draw, p, f.out);
             return (Some(draw), wake.into_iter().chain(next).min());
         }
         (None, wake)

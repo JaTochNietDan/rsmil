@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+mod fade;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -47,6 +48,7 @@ impl Engine {
 }
 
 struct Pipeline {
+    audio_end: Option<fade::NaturalEnd>,
     element: gst::Element,
     events: mpsc::Receiver<gst::Message>,
     src: Url,
@@ -362,7 +364,7 @@ impl Engine {
                 None
             });
         }
-        configure_audio(&element, media_type, sound, visual.simple_offset)?;
+        let audio_end = configure_audio(&element, media_type, sound, visual.into())?;
         if self.display.is_none() {
             for name in ["video-sink", "audio-sink"] {
                 let sink = gst::ElementFactory::make("fakesink")
@@ -395,6 +397,7 @@ impl Engine {
                 gst::BusSyncReply::Drop
             });
         let mut pipeline = Pipeline {
+            audio_end,
             events,
             element,
             src: src.clone(),
@@ -434,6 +437,9 @@ impl Pipeline {
         if let Some(end) = stop.or(duration) {
             if clip.start_ns >= end {
                 return Ok(true);
+            }
+            if let Some(audio) = self.audio_end.take() {
+                audio.update((end / 1_000_000) as Tick);
             }
             let remaining = Duration::from_nanos(end - clip.start_ns);
             self.expected_end = Instant::now().checked_add(remaining);
@@ -597,8 +603,8 @@ fn configure_audio(
     element: &gst::Element,
     media_type: MediaType,
     sound: Option<std::sync::Arc<crate::layout::Sound>>,
-    offset: Tick,
-) -> Result<()> {
+    timing: fade::Timing,
+) -> Result<Option<fade::NaturalEnd>> {
     if let Some(sound) = sound {
         let flags = if media_type == MediaType::Audio {
             "audio+soft-volume+force-filters"
@@ -606,31 +612,42 @@ fn configure_audio(
             "video+audio+text+soft-volume+buffering+deinterlace+soft-colorbalance+force-filters"
         };
         element.set_property_from_str("flags", flags);
-        element.set_property("audio-filter", audio_filter(sound, offset)?);
+        let (filter, end) = audio_filter(sound, timing)?;
+        element.set_property("audio-filter", filter);
+        return Ok(end);
     } else if media_type == MediaType::Audio {
         element.set_property_from_str("flags", "audio+soft-volume");
     }
-    Ok(())
+    Ok(None)
 }
 
-fn audio_filter(sound: std::sync::Arc<crate::layout::Sound>, offset: Tick) -> Result<gst::Element> {
+fn audio_filter(
+    sound: std::sync::Arc<crate::layout::Sound>,
+    timing: fade::Timing,
+) -> Result<(gst::Element, Option<fade::NaturalEnd>)> {
+    let offset = timing.offset;
     let route = sound.routes_channels();
-    let gain = sound.gain(offset);
+    let gain = sound.level_at(offset, timing.iteration_start, timing.duration);
     let volume = gst::ElementFactory::make("volume")
         .property("volume", gain)
         .build()?;
-    if sound.animated() {
-        let envelope = sound.clone();
-        automate(
-            &volume,
-            sound.clip,
-            gain,
-            move |t| envelope.gain(t),
-            |filter, v| filter.set_property("volume", v),
-        )?;
-    }
+    let end = if sound.fading() {
+        fade::install(&volume, sound.clone(), timing)?
+    } else {
+        if sound.animated() {
+            let envelope = sound.clone();
+            automate(
+                &volume,
+                sound.clip,
+                gain,
+                move |t| envelope.gain(t),
+                |filter, v| filter.set_property("volume", v),
+            )?;
+        }
+        None
+    };
     if !route {
-        return Ok(volume);
+        return Ok((volume, end));
     }
     // Simple panning silences the opposite source channel instead of mixing
     // its content into the selected one. Mono is expanded to stereo.
@@ -658,7 +675,7 @@ fn audio_filter(sound: std::sync::Arc<crate::layout::Sound>, offset: Tick) -> Re
             .context("missing audio filter pad")?;
         bin.add_pad(&gst::GhostPad::builder_with_target(&pad)?.name(name).build())?;
     }
-    Ok(bin.upcast())
+    Ok((bin.upcast(), end))
 }
 
 // Apply changes to decoded PCM in stream time, before the audio sink queues
@@ -706,6 +723,7 @@ mod tests {
             .build()?;
         element.set_state(gst::State::Paused)?;
         let mut image = Pipeline {
+            audio_end: None,
             element,
             events: mpsc::channel().1,
             src: Url::parse("file:///image.png")?,
@@ -746,13 +764,27 @@ mod tests {
         clip: Tick,
     ) -> Result<Vec<(u64, [i16; N])>> {
         let doc = roxmltree::Document::parse(xml)?;
-        let sound = crate::layout::Sound::parse(doc.root_element(), Default::default(), clip)?;
+        let sound = crate::layout::Sound::parse(
+            doc.root_element(),
+            Default::default(),
+            clip,
+            Default::default(),
+        )?;
         decoded_with_sound(input, sound)
     }
 
     fn decoded_with_sound<const N: usize>(
         input: &[i16],
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
+    ) -> Result<Vec<(u64, [i16; N])>> {
+        decode_levels(input, sound, false, None)
+    }
+
+    fn decode_levels<const N: usize>(
+        input: &[i16],
+        sound: Option<std::sync::Arc<crate::layout::Sound>>,
+        all_samples: bool,
+        timing: Option<fade::Timing>,
     ) -> Result<Vec<(u64, [i16; N])>> {
         gst::init()?;
         let dir = tempfile::tempdir()?;
@@ -787,21 +819,108 @@ mod tests {
             .property("uri", Url::from_file_path(file).unwrap().as_str())
             .property("audio-sink", &sink)
             .build()?;
-        configure_audio(&player, MediaType::Audio, sound, 0)?;
+        if let Some(end) = configure_audio(
+            &player,
+            MediaType::Audio,
+            sound,
+            timing.unwrap_or(fade::Timing {
+                offset: 0,
+                iteration_start: 0,
+                duration: 1000,
+                natural: false,
+            }),
+        )? {
+            end.update(1000);
+        }
         let mut levels = Vec::new();
         player.set_state(gst::State::Playing)?;
         player.state(gst::ClockTime::from_seconds(3)).0?;
         while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_seconds(3)) {
             let buffer = sample.buffer().unwrap();
             let bytes = buffer.map_readable()?;
-            levels.push((
-                buffer.pts().unwrap().mseconds(),
-                std::array::from_fn(|i| i16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])),
-            ));
+            let frames = bytes.chunks_exact(2 * N);
+            for (index, frame) in frames.enumerate() {
+                levels.push((
+                    buffer.pts().unwrap().mseconds() + index as u64 / 48,
+                    std::array::from_fn(|i| i16::from_le_bytes([frame[2 * i], frame[2 * i + 1]])),
+                ));
+                if !all_samples {
+                    break;
+                }
+            }
         }
         player.set_state(gst::State::Null)?;
         assert!(levels.len() >= 5, "{levels:?}");
         Ok(levels)
+    }
+
+    #[test]
+    fn fades_ramp_inside_pcm_buffers_and_preserve_stereo_gain() -> Result<()> {
+        use crate::playlist::{self, Kind};
+        let xml = r#"<smil><head>
+        <transition id="in" type="audioFade" dur="400ms"/>
+        <transition id="out" type="audioVisualFade" dur="400ms"/>
+        </head><body><audio src="music.wav" soundLevel="50%" transIn="in" transOut="out" dur="1s"/></body></smil>"#;
+        let root = playlist::parse(xml, &Url::parse("file:///test.smil")?, chrono::Utc::now())?;
+        let Kind::Seq(items) = root.kind else {
+            panic!()
+        };
+        let Kind::Media { sound, .. } = &items[0].kind else {
+            panic!()
+        };
+        let levels = decode_levels::<2>(&[16000, -8000], sound.clone(), true, None)?;
+        assert_eq!(levels.len(), 48000);
+        for (index, (_, frame)) in levels.iter().enumerate() {
+            let factor = index.min(48000 - index).min(19200) as f64 / 19200.;
+            for (sample, full) in frame.iter().zip([8000., -4000.]) {
+                let expected = full * factor;
+                assert!(
+                    (f64::from(*sample) - expected).abs() < 4.,
+                    "sample {index} got {frame:?} expected {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn natural_audio_exit_and_inline_filter_follow_source_time() -> Result<()> {
+        use crate::playlist::{self, Kind};
+        for inline in [false, true] {
+            let child = if inline {
+                r#"<transitionFilter type="audioFade" mode="out" begin="0.4s" dur="400ms" fill="freeze"/>"#
+            } else {
+                ""
+            };
+            let xml = format!(
+                r#"<smil><head><transition id="exit" type="audioFade" dur="400ms"/></head>
+            <body><audio src="test.wav" clipBegin="200ms" transOut="exit">{child}</audio></body></smil>"#
+            );
+            let root =
+                playlist::parse(&xml, &Url::parse("file:///test.smil")?, chrono::Utc::now())?;
+            let Kind::Seq(items) = root.kind else {
+                panic!()
+            };
+            let Kind::Media { sound, .. } = &items[0].kind else {
+                panic!()
+            };
+            let timing = fade::Timing {
+                offset: 0,
+                iteration_start: 0,
+                duration: Tick::MAX,
+                natural: true,
+            };
+            let levels = decode_levels::<1>(&[12000], sound.clone(), true, Some(timing))?;
+            assert_eq!(levels.len(), 48000);
+            for (index, (_, [sample])) in levels.iter().enumerate().skip(9600) {
+                let expected = 12000. * (48000 - index).min(19200) as f64 / 19200.;
+                assert!(
+                    (f64::from(*sample) - expected).abs() < 4.,
+                    "inline {inline} sample {index} got {sample} expected {expected}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
