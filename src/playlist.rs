@@ -534,7 +534,7 @@ pub fn parse_with_state(
                 ensure!(seen.insert(id), "ambiguous local link target {id}");
             }
         }
-        root.bind_links(&doc, &mut links, &mut plan, false, Some(0))?;
+        root.bind_links(&doc, &mut links, &mut plan, false, Some(0), &mut Vec::new())?;
         ensure!(links.is_empty(), "missing or inactive link target");
     }
     if context.cross {
@@ -1581,18 +1581,26 @@ impl Item {
         plan: &mut crate::state::links::Plan,
         concurrent: bool,
         base: Option<Tick>,
+        path: &mut Vec<crate::state::links::Ancestor>,
     ) -> Result<()> {
         // A resolved local fragment seeks the entire timeline. A waiting
         // destination instead receives a new begin instance at activation.
-        let start = match self.begin {
-            Time::Offset(offset)
-                if self.guard.is_none() && self.extra_times.iter().all(|(end, _)| *end) =>
-            {
-                base.and_then(|t| t.checked_add(offset))
-                    .filter(|t| *t >= 0 && *t < Tick::MAX)
-            }
-            _ => None,
-        };
+        let start = base
+            .filter(|_| {
+                self.guard.is_none()
+                    && self.times().all(|(end, time)| {
+                        end || matches!(time, Time::Offset(_) | Time::Indefinite)
+                    })
+            })
+            .and_then(|base| {
+                self.times()
+                    .filter_map(|(end, time)| match (end, time) {
+                        (false, Time::Offset(offset)) => base.checked_add(offset),
+                        _ => None,
+                    })
+                    .filter(|t| *t < Tick::MAX)
+                    .min()
+            });
         let waiting = concurrent && matches!(self.begin, Time::Indefinite);
         let n = doc
             .get_node(self.node)
@@ -1608,8 +1616,15 @@ impl Item {
                 actions.push(crate::timing::Input::Traverse(self.node));
             }
             if let Some(at) = start {
-                plan.seeks
-                    .extend(actions.into_iter().map(|input| (input, at)));
+                let destination = std::sync::Arc::new(crate::state::links::Destination {
+                    first: at,
+                    path: path.as_slice().into(),
+                });
+                plan.seeks.extend(
+                    actions
+                        .into_iter()
+                        .map(|input| (input, destination.clone())),
+                );
             } else {
                 ensure!(
                     waiting,
@@ -1626,7 +1641,9 @@ impl Item {
         }
         if let Kind::Priority(schedule) = &mut self.kind {
             for class in &mut schedule.classes {
-                class.sequence.bind_links(doc, links, plan, false, None)?;
+                class
+                    .sequence
+                    .bind_links(doc, links, plan, false, None, path)?;
             }
         }
         let sequence = matches!(self.kind, Kind::Seq(_));
@@ -1635,14 +1652,30 @@ impl Item {
         } else {
             None
         };
+        let ancestor = base
+            .zip(cursor)
+            .map(|(base, first)| crate::state::links::Ancestor {
+                slot: 0,
+                first,
+                limit: crate::player::Active::first_limit(self, base, first),
+            });
         let concurrent = matches!(self.kind, Kind::Par(..) | Kind::Exclusive(..));
         if let Kind::Par(items, _)
         | Kind::Exclusive(items, _)
         | Kind::Choice(items)
         | Kind::Seq(items) = &mut self.kind
         {
-            for child in items {
-                child.bind_links(doc, links, plan, concurrent, cursor)?;
+            for (index, child) in items.iter_mut().enumerate() {
+                if let Some(parent) = ancestor {
+                    path.push(crate::state::links::Ancestor {
+                        slot: index,
+                        ..parent
+                    });
+                }
+                child.bind_links(doc, links, plan, concurrent, cursor, path)?;
+                if ancestor.is_some() {
+                    path.pop();
+                }
                 if sequence {
                     cursor = cursor.and_then(|t| t.checked_add(child.fixed_end()?));
                 }

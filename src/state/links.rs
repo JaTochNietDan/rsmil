@@ -9,9 +9,22 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy)]
+pub struct Ancestor {
+    pub slot: usize,
+    pub first: Tick,
+    pub limit: Tick,
+}
+
+pub struct Destination {
+    pub first: Tick,
+    // The route is shared by every link pointing to this destination.
+    pub path: Box<[Ancestor]>,
+}
+
 #[derive(Default)]
 pub struct Plan {
-    pub seeks: HashMap<Input, Tick>,
+    pub seeks: HashMap<Input, Arc<Destination>>,
     templates: HashMap<NodeId, Template>,
     manual: HashSet<NodeId>,
     pub targets: HashMap<String, NodeId>,
@@ -88,8 +101,8 @@ impl Routes {
         )
     }
 
-    pub fn seek(&mut self, input: Input, automatic: bool) -> Option<Tick> {
-        let at = *self.plan.seeks.get(&input)?;
+    pub fn seek(&mut self, input: Input, automatic: bool) -> Option<&Destination> {
+        let destination = self.plan.seeks.get(&input)?;
         if automatic {
             if !self.followed.insert(input) {
                 return None;
@@ -97,7 +110,7 @@ impl Routes {
         } else {
             self.followed.clear();
         }
-        Some(at)
+        Some(destination)
     }
     pub fn settled(&mut self) {
         self.followed.clear();

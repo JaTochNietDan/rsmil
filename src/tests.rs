@@ -3100,6 +3100,111 @@ fn local_seek_repositions_parallel_tracks_and_preserves_elapsed_deadlines() {
 }
 
 #[test]
+fn navigation_uses_enclosing_iterations_and_the_active_interval() {
+    for (body, now, target) in [
+        // Jump ahead in an implicit sequence cycle. The target doesn't have a live child yet.
+        (
+            r#"<seq begin="1s" repeatCount="3"><brush dur="2s"/><img id="dest" src="menu" dur="1s"/></seq>"#,
+            7500,
+            9000,
+        ),
+        // Both ancestors have repeated. Rewind inside the current inner cycle.
+        (
+            r#"<par begin="1s" dur="8s" repeatCount="3"><seq begin="1s" dur="3s" repeatCount="2"><img id="dest" src="menu" begin="500ms" dur="1s"/></seq></par>"#,
+            14000,
+            13500,
+        ),
+        // A target's own repeat is part of a single active interval.
+        (
+            r#"<img id="dest" src="menu" begin="1s" dur="2s" repeatCount="4"/>"#,
+            6500,
+            1000,
+        ),
+        // A new start creates a separate interval. After it ends, choose the first.
+        (
+            r#"<img id="dest" src="menu" begin="6s;1s" dur="2s"/>"#,
+            6500,
+            6000,
+        ),
+        (
+            r#"<img id="dest" src="menu" begin="6s;1s" dur="2s"/>"#,
+            8500,
+            1000,
+        ),
+        // An ignored restart cannot create another interval.
+        (
+            r#"<img id="dest" src="menu" begin="1s;2s" restart="whenNotActive" dur="3s"/>"#,
+            2500,
+            1000,
+        ),
+    ] {
+        let item = parse(&format!(r##"<par dur="30s"><video src="base" dur="30s"><area href="#dest"/></video>{body}</par>"##)).unwrap();
+        let mut inputs = std::collections::HashSet::new();
+        item.inputs(&mut inputs);
+        let input = *inputs.iter().next().unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        settle(&mut a, &d, 0);
+        settle(&mut a, &d, now);
+        d.starts.borrow_mut().clear();
+        a.input(input, now);
+        settle(&mut a, &d, now);
+        assert_eq!(
+            *d.starts.borrow(),
+            [
+                ("file:///demo/base".into(), target),
+                ("file:///demo/menu".into(), 0)
+            ],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn seek_clamps_to_live_and_future_parent_boundaries() {
+    for (body, now, at) in [
+        // The target starts before its parent. Join it already in progress.
+        (
+            r#"<par begin="2s" dur="3s"><video id="menu" begin="-1s" src="menu" dur="4s"/></par>"#,
+            500,
+            2000,
+        ),
+        // The nested parent does not exist yet when this link fires.
+        (
+            r#"<seq><brush dur="3s"/><par dur="2s"><img id="menu" begin="4s" src="menu" dur="1s"/></par></seq>"#,
+            500,
+            5000,
+        ),
+        (
+            r#"<seq><brush dur="3s"/><par begin="1s" end="2s"><img id="menu" begin="4s" src="menu" dur="1s"/></par></seq>"#,
+            500,
+            5000,
+        ),
+        // The final fractional iteration cuts off before the child's start.
+        (
+            r#"<par dur="2s" repeatCount="2.5"><img id="menu" begin="1500ms" src="menu" dur="500ms"/></par>"#,
+            4250,
+            5000,
+        ),
+    ] {
+        let item=parse(&format!(r##"<par dur="10s"><video src="base" dur="10s"><area href="#menu"/></video>{body}</par>"##)).unwrap();
+        let mut inputs = std::collections::HashSet::new();
+        item.inputs(&mut inputs);
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        settle(&mut a, &d, now);
+        d.starts.borrow_mut().clear();
+        a.input(*inputs.iter().next().unwrap(), now);
+        settle(&mut a, &d, now);
+        let mut expected = vec![("file:///demo/base".into(), at)];
+        if at == 2000 {
+            expected.push(("file:///demo/menu".into(), 1000));
+        }
+        assert_eq!(*d.starts.borrow(), expected, "{body}");
+    }
+}
+
+#[test]
 fn automatic_seek_skips_intervening_media_and_cannot_loop_during_reconstruction() {
     let item = parse(
         r##"<par dur="12s">

@@ -221,6 +221,21 @@ impl<'a> Active<'a> {
         Self::new(item, base, limit).boundary(true, false)
     }
 
+    // A future branch has no live interval yet. Use the same simple
+    // duration and active cutoff as playback, including fractional counts.
+    pub(crate) fn first_limit(item: &'a Item, base: Tick, start: Tick) -> Tick {
+        let end = item
+            .times()
+            .filter_map(|(end, time)| match (end, time) {
+                (true, crate::timing::Time::Offset(value)) => base.checked_add(value),
+                _ => None,
+            })
+            .filter(|at| *at >= start)
+            .min()
+            .unwrap_or(Tick::MAX);
+        Self::interval(item, start, end, Tick::MAX).limit
+    }
+
     pub(crate) fn resolved_end(
         item: &'a Item,
         start: Tick,
@@ -366,20 +381,64 @@ impl<'a> Active<'a> {
             .map_or(0, |r| r.shift)
     }
 
+    fn destination_time(&self, route: &crate::state::links::Destination, now: Tick) -> Tick {
+        let mut live = Some(self);
+        let mut shift: Tick = 0;
+        let (mut lower, mut upper) = (0, Tick::MAX);
+        for parent in &route.path {
+            // A live parent's start already includes all outer repetitions.
+            // For future sequence branches, use the compiled schedule.
+            let (start, end) = if let Some(active) = live {
+                shift = active.start.saturating_sub(parent.first);
+                (active.start, active.limit)
+            } else {
+                let start = parent.first.saturating_add(shift);
+                let end = if parent.limit == Tick::MAX {
+                    Tick::MAX
+                } else {
+                    parent.limit.saturating_add(shift)
+                };
+                (start, end)
+            };
+            lower = start.clamp(lower, upper);
+            upper = end.clamp(lower, upper);
+            live = live.and_then(|active| match &active.state {
+                State::Seq { index, child, .. } if *index == parent.slot => child.as_deref(),
+                State::Par { children, .. } => children.get(parent.slot).and_then(Option::as_ref),
+                _ => None,
+            });
+        }
+        // A repeat changes start but leaves the interval anchor intact.
+        let at = match live {
+            Some(active)
+                if active.anchor <= now
+                    && now < active.active_end.max(active.earliest_end)
+                    && !matches!(active.state, State::Done(_)) =>
+            {
+                active.anchor
+            }
+            _ => route.first.saturating_add(shift),
+        };
+        at.clamp(lower, upper)
+    }
+
     fn seek(&mut self, input: Input, elapsed: Tick, automatic: bool) -> bool {
-        let Some(routes) = self.model.as_mut().and_then(|m| m.links.as_mut()) else {
+        let Some(mut model) = self.model.take() else {
             return false;
         };
-        let Some(target) = routes.seek(input, automatic) else {
-            return false;
-        };
-        routes.shift = target.saturating_sub(elapsed);
-        // Drop all old decoders before sampling the new document position.
-        // Keep the state model and the presentation surface across the jump.
-        let model = self.model.take();
-        *self = Self::new(self.item, 0, Tick::MAX);
-        self.model = model;
-        true
+        let sought = model.links.as_mut().is_some_and(|routes| {
+            let now = elapsed.saturating_add(routes.shift);
+            let Some(target) = routes.seek(input, automatic) else {
+                return false;
+            };
+            routes.shift = self.destination_time(target, now).saturating_sub(elapsed);
+            // Release decoders before sampling the new position. Keep state
+            // and the presentation surface across the jump.
+            *self = Self::new(self.item, 0, Tick::MAX);
+            true
+        });
+        self.model = Some(model);
+        sought
     }
 
     pub fn input(&mut self, input: Input, elapsed: Tick) {
