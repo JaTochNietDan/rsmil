@@ -1620,7 +1620,11 @@ impl Item {
                     .filter(|t| *t < Tick::MAX)
                     .min()
             });
-        let waiting = concurrent && matches!(self.begin, Time::Indefinite);
+        let event_start = concurrent
+            && self
+                .times()
+                .any(|(end, time)| !end && matches!(time, Time::Input(..) | Time::Sync { .. }));
+        let waiting = concurrent && matches!(self.begin, Time::Indefinite) || event_start;
         let n = doc
             .get_node(self.node)
             .context("unknown playlist element")?;
@@ -1634,17 +1638,16 @@ impl Item {
                 plan.targets.insert(id.to_owned(), self.node);
                 actions.push(crate::timing::Input::Traverse(self.node));
             }
-            if let Some(at) = start {
+            if start.is_some() || (waiting && base.is_some() && self.guard.is_none()) {
                 let destination = std::sync::Arc::new(crate::state::links::Destination {
-                    first: at,
+                    activation_only: start.is_none() && !event_start,
+                    first: start,
                     path: path.as_slice().into(),
                 });
-                plan.seeks.extend(
-                    actions
-                        .into_iter()
-                        .map(|input| (input, destination.clone())),
-                );
-            } else {
+                plan.seeks
+                    .extend(actions.iter().map(|&input| (input, destination.clone())));
+            }
+            if start.is_none() {
                 ensure!(
                     waiting,
                     "link target {id} has no resolved start or waiting interval"

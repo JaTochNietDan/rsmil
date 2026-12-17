@@ -3018,7 +3018,7 @@ fn sensitivity_is_a_percentage_or_keyword() {
 }
 
 #[test]
-fn area_link_starts_waiting_sibling_and_honors_restart() {
+fn manual_area_link_seeks_to_resolved_interval_without_requesting_restart() {
     let xml = r##"<smil><body><par dur="10s">
     <video src="main" dur="10s"><area shape="circle" coords="50%,50%,25%" href="#offer" accesskey="x"/></video>
     <img xml:id="offer" src="offer" dur="1s" begin="indefinite" restart="whenNotActive"/>
@@ -3033,12 +3033,23 @@ fn area_link_starts_waiting_sibling_and_honors_restart() {
     let mut a = Active::new(&item, 0, Tick::MAX);
     a.step(0, &d).unwrap();
     assert_eq!(d.starts.borrow().len(), 1);
-    for (ms, next) in [(300, 1300), (1000, 1300), (1800, 2800)] {
+    for ms in [300, 1000, 1800] {
         a.input(input, ms);
-        assert_eq!(settle(&mut a, &d, ms), Step::Wake(next));
+        assert_eq!(settle(&mut a, &d, ms), Step::Wake(ms + 1000));
     }
-    assert_eq!(d.starts.borrow().len(), 3);
-    assert_eq!(d.starts.borrow()[2].0, "file:///offer");
+    // The original interval is still the destination even when a new
+    // begin instance would be ignored by restart="whenNotActive".
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///main".into(), 0),
+            ("file:///offer".into(), 0),
+            ("file:///main".into(), 300),
+            ("file:///offer".into(), 0),
+            ("file:///main".into(), 300),
+            ("file:///offer".into(), 0),
+        ]
+    );
 }
 
 #[test]
@@ -3051,7 +3062,7 @@ fn hotspot_events_are_resolvable_and_links_validate_their_destination() {
     for body in [
         r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next" begin="indefinite"/><img src="c" xml:id="next" begin="indefinite"/></par>"##,
         r##"<par><img src="a"><area href="#missing"/></img></par>"##,
-        r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next" begin="accesskey(x)"/></par>"##,
+        r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next" begin="missing.begin"/></par>"##,
     ] {
         assert!(parse(body).is_err());
     }
@@ -3340,6 +3351,162 @@ fn repeated_sequence_seek_does_not_replay_skipped_events_at_the_landing_time() {
             ]
         );
     }
+}
+
+#[test]
+fn event_destination_uses_current_then_first_accepted_start() {
+    let item = parse(
+        r##"<par dur="15s">
+        <video src="background" dur="15s"><area href="#menu"/></video>
+        <img src="menu" id="menu" begin="accesskey(m)+200ms" dur="1s"/>
+    </par>"##,
+    )
+    .unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    let click = inputs
+        .into_iter()
+        .find(|input| matches!(input, timing::Input::Activate(_)))
+        .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    // The initial traversal resolves an otherwise waiting target immediately.
+    a.input(click, 400);
+    assert_eq!(settle(&mut a, &d, 400), Step::Wake(1400));
+    assert_eq!(d.starts.borrow().len(), 2);
+    settle(&mut a, &d, 1400);
+    a.input(timing::Input::Key('m'), 2000);
+    assert_eq!(settle(&mut a, &d, 2000), Step::Wake(2200));
+    settle(&mut a, &d, 2200);
+    for (ms, expected) in [(2400, 2200), (3600, 400)] {
+        settle(&mut a, &d, ms);
+        d.starts.borrow_mut().clear();
+        a.input(click, ms);
+        assert_eq!(settle(&mut a, &d, ms), Step::Wake(ms + 1000));
+        assert_eq!(
+            *d.starts.borrow(),
+            [
+                ("file:///demo/background".into(), expected),
+                ("file:///demo/menu".into(), 0)
+            ]
+        );
+    }
+}
+
+#[test]
+fn timed_link_seeks_to_resolved_syncbase_without_starting_the_source_early() {
+    let item=parse(r##"<par dur="12s">
+        <video src="base" dur="12s"><area href="#menu" begin="500ms" dur="100ms" actuate="onLoad"/></video>
+        <video src="scheduled" id="ad" begin="2s" dur="3s"/>
+        <img src="menu" id="menu" begin="ad.end+250ms" dur="1s"/>
+    </par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(500));
+    assert_eq!(settle(&mut a, &d, 500), Step::Wake(1500));
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/base".into(), 0),
+            ("file:///demo/base".into(), 5250),
+            ("file:///demo/menu".into(), 0)
+        ]
+    );
+}
+
+#[test]
+fn backward_seek_preserves_independent_event_starts_and_resets_with_parent() {
+    let item = parse(
+        r##"<par dur="6s" repeatCount="2">
+        <video src="base" dur="6s"><area href="#intro"/></video>
+        <img id="intro" src="intro" begin="1s" dur="500ms"/>
+        <video src="offer" begin="accesskey(o)" dur="2s" restart="never"/>
+        <img src="other" begin="accesskey(o)+2s" dur="200ms"/>
+    </par>"##,
+    )
+    .unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    let click = inputs
+        .into_iter()
+        .find(|i| matches!(i, timing::Input::Activate(_)))
+        .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    a.input(timing::Input::Key('o'), 2000);
+    settle(&mut a, &d, 2000);
+    a.input(click, 2500);
+    assert_eq!(settle(&mut a, &d, 2500), Step::Wake(3000));
+    d.starts.borrow_mut().clear();
+    assert_eq!(settle(&mut a, &d, 3000), Step::Wake(3500));
+    // A new key press before the restored start cannot move restart="never".
+    a.input(timing::Input::Key('o'), 3100);
+    assert_eq!(settle(&mut a, &d, 3100), Step::Wake(3500));
+    assert!(d.starts.borrow().is_empty());
+    settle(&mut a, &d, 3500);
+    settle(&mut a, &d, 5100);
+    settle(&mut a, &d, 5500);
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/offer".into(), 0),
+            ("file:///demo/other".into(), 0),
+            ("file:///demo/other".into(), 0)
+        ]
+    );
+    settle(&mut a, &d, 7500);
+    assert_eq!(settle(&mut a, &d, 9000), Step::Wake(13500));
+}
+
+#[test]
+fn pointer_target_rewinds_to_its_start_and_forgets_the_later_exit() {
+    let item=parse(r##"<par dur="10s">
+        <video src="base" id="card" dur="10s"><area href="#menu"/></video>
+        <img id="menu" src="menu" begin="card.inBoundsEvent+100ms" end="card.outOfBoundsEvent" dur="2s"/>
+    </par>"##).unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    let input =
+        |matches: fn(timing::Input) -> bool| inputs.iter().copied().find(|i| matches(*i)).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    a.input(input(|i| matches!(i, timing::Input::Enter(_))), 200);
+    assert_eq!(settle(&mut a, &d, 200), Step::Wake(300));
+    settle(&mut a, &d, 300);
+    a.input(input(|i| matches!(i, timing::Input::Leave(_))), 600);
+    assert_eq!(settle(&mut a, &d, 600), Step::Wake(10000));
+    d.starts.borrow_mut().clear();
+    a.input(input(|i| matches!(i, timing::Input::Activate(_))), 1000);
+    assert_eq!(settle(&mut a, &d, 1000), Step::Wake(3000));
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/base".into(), 300),
+            ("file:///demo/menu".into(), 0)
+        ]
+    );
+}
+
+#[test]
+fn activating_unresolved_event_target_does_not_back_propagate_to_its_source() {
+    let item = parse(
+        r##"<par dur="10s">
+        <video src="playing" id="ad"><area href="#menu" begin="500ms" actuate="onLoad"/></video>
+        <img src="menu" id="menu" begin="ad.end" dur="1s"/>
+    </par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(500));
+    assert_eq!(settle(&mut a, &d, 500), Step::Wake(1500));
+    assert_eq!(Rc::strong_count(&d.eof), 3);
+    assert_eq!(settle(&mut a, &d, 1500), Step::Wake(10000));
+    assert_eq!(Rc::strong_count(&d.eof), 2);
+    assert_eq!(d.starts.borrow().len(), 2);
 }
 
 #[test]

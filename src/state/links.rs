@@ -18,7 +18,9 @@ pub struct Ancestor {
 }
 
 pub struct Destination {
-    pub first: Tick,
+    // Timed signage cues to begin="indefinite" are repeated activations.
+    pub activation_only: bool,
+    pub first: Option<Tick>,
     // The route is shared by every link pointing to this destination.
     pub path: Box<[Ancestor]>,
 }
@@ -38,7 +40,7 @@ pub struct Routes {
     plan: Arc<Plan>,
     selected: HashMap<NodeId, NodeId>,
     pub shift: Tick,
-    pub history: SequenceHistory,
+    pub history: SeekHistory,
     // Reconstructing a timeline can enter the same onLoad link again.
     followed: HashSet<Input>,
 }
@@ -46,13 +48,35 @@ pub struct Routes {
 // Only retain the latest interval per authored item. A later iteration
 // has a different anchor, so it cannot inherit an earlier EOF.
 #[derive(Clone, Default)]
-pub struct SequenceHistory {
+pub struct SeekHistory {
     ends: HashMap<NodeId, (Tick, Tick)>,
     pub interrupted: Option<NodeId>,
     pub rebuilding: bool,
+    pub landing: Option<Landing>,
+    pub starts: HashMap<NodeId, SavedStarts>,
 }
 
-impl SequenceHistory {
+// Bound storage to one parent iteration per child, even on looping signage.
+#[derive(Clone)]
+pub struct SavedStarts {
+    pub parent: Tick,
+    pub first: Tick,
+    pub latest: Tick,
+    pub ended: Option<Tick>,
+    pub pending: Vec<Tick>,
+}
+
+// Restore the destination instance when reconstructing a presentation.
+// Input events that created it must not be replayed into unrelated tracks.
+#[derive(Clone, Copy)]
+pub struct Landing {
+    pub node: NodeId,
+    pub slot: usize,
+    pub first: Tick,
+    pub at: Tick,
+}
+
+impl SeekHistory {
     pub fn record(&mut self, node: NodeId, anchor: Tick, end: Tick) {
         self.ends.insert(node, (anchor, end));
     }
@@ -101,6 +125,9 @@ impl SequenceHistory {
 
     pub fn rewind(&mut self, target: Tick) {
         self.ends.retain(|_, (_, end)| *end <= target);
+        for saved in self.starts.values_mut() {
+            saved.ended = saved.ended.filter(|&at| at <= target);
+        }
         self.rebuilding = true;
     }
 }
@@ -150,7 +177,7 @@ impl Plan {
             selected: HashMap::new(),
             followed: HashSet::new(),
             shift: 0,
-            history: SequenceHistory::default(),
+            history: SeekHistory::default(),
         }))
     }
 }
@@ -169,7 +196,7 @@ impl Routes {
     pub fn seek(&mut self, input: Input, automatic: bool) -> Option<Arc<Destination>> {
         let destination = self.plan.seeks.get(&input)?;
         if automatic {
-            if !self.followed.insert(input) {
+            if destination.activation_only || !self.followed.insert(input) {
                 return None;
             }
         } else {
@@ -179,6 +206,7 @@ impl Routes {
     }
     pub fn settled(&mut self) {
         self.history.rebuilding = false;
+        self.history.landing = None;
         self.followed.clear();
     }
 

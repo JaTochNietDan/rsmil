@@ -385,14 +385,15 @@ impl<'a> Active<'a> {
         &self,
         route: &crate::state::links::Destination,
         now: Tick,
-        history: &mut crate::state::links::SequenceHistory,
-    ) -> Tick {
+        history: &mut crate::state::links::SeekHistory,
+    ) -> Option<Tick> {
         let mut item = self.item;
         history.interrupted = None;
+        let mut resolved = None;
         let mut live = Some(self);
         let mut shift: Tick = 0;
         let (mut lower, mut upper) = (0, Tick::MAX);
-        for parent in &route.path {
+        for (depth, parent) in route.path.iter().enumerate() {
             // A live parent's start already includes all outer repetitions.
             // For future sequence branches, use the compiled schedule.
             let (start, end) = if let Some(active) = live {
@@ -429,6 +430,21 @@ impl<'a> Active<'a> {
                 shift = shift.saturating_add(delta);
             }
             item = &items[parent.slot];
+            if route.first.is_none()
+                && depth + 1 == route.path.len()
+                && let Some(Self {
+                    state:
+                        State::Par {
+                            children,
+                            events: Some(events),
+                        },
+                    ..
+                }) = live
+            {
+                // Without an interval, ordinary activation starts this child
+                // in place. Do not rebuild unrelated playing media.
+                resolved = Some(events.first_start(parent.slot, children[parent.slot].as_ref())?);
+            }
             live = live.and_then(|active| match &active.state {
                 State::Seq { index, child, .. } if *index == parent.slot => child.as_deref(),
                 State::Par { children, .. } => children.get(parent.slot).and_then(Option::as_ref),
@@ -436,6 +452,11 @@ impl<'a> Active<'a> {
             });
         }
         // A repeat changes start but leaves the interval anchor intact.
+        let first = route
+            .first
+            .map(|t| t.saturating_add(shift))
+            .or(resolved)
+            .unwrap_or_else(|| now.clamp(lower, upper));
         let at = match live {
             Some(active)
                 if active.anchor <= now
@@ -444,9 +465,36 @@ impl<'a> Active<'a> {
             {
                 active.anchor
             }
-            _ => route.first.saturating_add(shift),
+            _ => first,
         };
-        at.clamp(lower, upper)
+        history.landing = if route.first.is_none() {
+            Some(crate::state::links::Landing {
+                node: item.node,
+                slot: route.path.last()?.slot,
+                first,
+                at,
+            })
+        } else {
+            None
+        };
+        Some(at.clamp(lower, upper))
+    }
+
+    fn remember_starts(&self, history: &mut crate::state::links::SeekHistory) {
+        match &self.state {
+            State::Seq {
+                child: Some(child), ..
+            } => child.remember_starts(history),
+            State::Par { children, events } => {
+                if let Some(events) = events {
+                    events.remember(self.start, children, history);
+                }
+                for child in children.iter().flatten() {
+                    child.remember_starts(history);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn seek(&mut self, input: Input, elapsed: Tick, automatic: bool) -> bool {
@@ -458,7 +506,10 @@ impl<'a> Active<'a> {
             let Some(target) = routes.seek(input, automatic) else {
                 return false;
             };
-            let at = self.destination_time(&target, now, &mut routes.history);
+            let Some(at) = self.destination_time(&target, now, &mut routes.history) else {
+                return false;
+            };
+            self.remember_starts(&mut routes.history);
             routes.history.rewind(at);
             routes.shift = at.saturating_sub(elapsed);
             // Release decoders before sampling the new position. Keep state
@@ -1133,6 +1184,10 @@ impl<'a> Active<'a> {
                         let mut events =
                             Box::new(events::Events::new(items, self.start, child_limit));
                         events.realign(pending.document_now.saturating_sub(now), None);
+                        if let Some(routes) = pending.model.as_ref().and_then(|m| m.links.as_ref())
+                        {
+                            events.restore_starts(self.start, items, &routes.history);
+                        }
                         events.bind(&mut children, items, order, now, true, pending);
                         State::Par {
                             children,

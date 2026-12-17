@@ -172,6 +172,9 @@ impl Instances {
 }
 
 pub(super) struct Events {
+    // Keep the original interval only when a restart displaces it. The
+    // whole table is discarded when this parent iteration ends.
+    first: HashMap<usize, Tick>,
     sources: HashMap<usize, Observer>,
     inputs: HashMap<Input, Vec<(usize, bool, Tick)>>,
     times: Vec<Instances>,
@@ -242,6 +245,7 @@ impl Events {
             times.push(instances);
         }
         Self {
+            first: HashMap::new(),
             sources,
             inputs,
             times,
@@ -475,6 +479,91 @@ impl Events {
         }
     }
 
+    pub fn first_start(&self, index: usize, child: Option<&Active>) -> Option<Tick> {
+        self.first
+            .get(&index)
+            .copied()
+            .or_else(|| child.map(|c| c.anchor))
+    }
+
+    pub fn remember(
+        &self,
+        parent: Tick,
+        children: &[Option<Active>],
+        history: &mut crate::state::links::SeekHistory,
+    ) {
+        for (index, child) in children.iter().enumerate() {
+            let Some(child) = child else { continue };
+            // Numeric starts and calendars are already in the document.
+            if child.rejected
+                || !child.item.times().any(|(end, time)| {
+                    !end && matches!(
+                        time,
+                        Time::Input(..)
+                            | Time::Sync {
+                                point: Point::Event(_),
+                                ..
+                            }
+                    )
+                })
+            {
+                continue;
+            }
+            let ended = match child.state {
+                State::Done(t) => Some(t),
+                _ => None,
+            };
+            history.starts.insert(
+                child.item.node,
+                crate::state::links::SavedStarts {
+                    parent,
+                    first: self.first.get(&index).copied().unwrap_or(child.anchor),
+                    latest: child.anchor,
+                    ended,
+                    pending: self.times[index].begins.iter().copied().collect(),
+                },
+            );
+        }
+    }
+
+    pub fn restore_starts(
+        &mut self,
+        parent: Tick,
+        items: &[Item],
+        history: &crate::state::links::SeekHistory,
+    ) {
+        if !history.starts.is_empty() {
+            for (index, item) in items.iter().enumerate() {
+                let Some(saved) = history
+                    .starts
+                    .get(&item.node)
+                    .filter(|s| s.parent == parent)
+                else {
+                    continue;
+                };
+                self.first.insert(index, saved.first);
+                let times = &mut self.times[index];
+                times.begins.extend([saved.first, saved.latest]);
+                times.begins.extend(saved.pending.iter().copied());
+                if let Some(end) = saved.ended {
+                    times.ends.insert(end);
+                }
+            }
+        }
+        if let Some(landing) = history.landing
+            && items
+                .get(landing.slot)
+                .is_some_and(|i| i.node == landing.node)
+        {
+            self.restore_link(landing);
+        }
+    }
+
+    fn restore_link(&mut self, landing: crate::state::links::Landing) {
+        self.first.insert(landing.slot, landing.first);
+        self.times[landing.slot].insert(false, landing.at);
+    }
+
     pub fn next(&self) -> Option<Tick> {
         self.next
     }
@@ -501,6 +590,15 @@ impl Events {
             times.resolve(children);
             let slot = &mut children[i];
             let item = &items[i];
+            // A backward seek does not reset a previously resolved
+            // restart="never" interval, even before its original start.
+            if item.restart == Restart::Never
+                && let Some(first) = self.first.get(&i)
+            {
+                while let Some(at) = times.next_begin().filter(|at| at < first) {
+                    times.pop_begin(at, false);
+                }
+            }
             if let Some(child) = slot {
                 if let Some(end) = times.deadline(child.anchor)
                     && (child.waiting_end
@@ -602,6 +700,12 @@ impl Events {
                 }
                 let mut child = Active::interval(item, at, end.unwrap_or(Tick::MAX), self.limit);
                 child.waiting_end = end.is_none() && item.end.is_some();
+                if let Some(previous) = slot {
+                    self.first.entry(i).or_insert(previous.anchor);
+                }
+                if let Some(first) = self.first.get_mut(&i) {
+                    *first = (*first).min(at);
+                }
                 *slot = Some(child);
                 if let Some(observer) = self.sources.get_mut(&i) {
                     observer.iteration = None;
