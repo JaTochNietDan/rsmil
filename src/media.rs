@@ -135,13 +135,8 @@ impl Playback for HeadlessInline {
 struct Prefetch(Option<crate::downloads::Ticket>);
 impl Playback for Prefetch {
     fn finished(&mut self) -> Result<bool> {
-        match self.0.as_ref().map(|t| t.try_recv()) {
-            Some(Err(mpsc::TryRecvError::Empty)) => Ok(false),
-            Some(Ok(result)) => {
-                result?;
-                Ok(true)
-            }
-            Some(Err(err)) => Err(err.into()),
+        match &self.0 {
+            Some(ticket) => Ok(ticket.poll()?.is_some()),
             None => Ok(true),
         }
     }
@@ -189,10 +184,8 @@ impl Playback for Pending {
     }
     fn finished(&mut self) -> Result<bool> {
         if self.playback.is_none() {
-            let asset = match self.ticket.try_recv() {
-                Ok(result) => result?,
-                Err(mpsc::TryRecvError::Empty) => return Ok(false),
-                Err(e) => return Err(e.into()),
+            let Some(asset) = self.ticket.poll()? else {
+                return Ok(false);
             };
             let seek = if self.seek == 0 {
                 0
