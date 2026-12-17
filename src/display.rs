@@ -346,8 +346,13 @@ impl Presentation {
                     }
                     Content::Text(text) => {
                         let (_, scale) = region.bounds(screen);
-                        text.content
-                            .paint(&painter, rect, scale, text.elapsed(*visual));
+                        text.content.paint(
+                            &painter,
+                            rect,
+                            scale,
+                            text.elapsed(*visual),
+                            text.frozen.get().is_none(),
+                        );
                     }
                 }
             }

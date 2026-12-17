@@ -41,6 +41,13 @@ pub fn contain(screen: Rect, size: Vec2) -> Rect {
 }
 
 impl Region {
+    pub fn logical_size(self) -> Vec2 {
+        self.bounds
+            .map(|b| b.size())
+            .or(self.canvas)
+            .unwrap_or(vec2(960., 540.))
+    }
+
     pub fn canvas(self, screen: Rect) -> Rect {
         self.canvas.map_or(screen, |size| contain(screen, size))
     }

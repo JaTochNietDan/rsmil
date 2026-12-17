@@ -10,7 +10,71 @@ use roxmltree::Node;
 use std::{collections::HashMap, time::Duration};
 
 #[derive(Default)]
-pub struct Styles<'a, 'input>(HashMap<String, Node<'a, 'input>>);
+pub struct Styles<'a, 'input> {
+    named: HashMap<String, Node<'a, 'input>>,
+    regions: HashMap<String, Node<'a, 'input>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Append,
+    Replace,
+    Crawl,
+    Scroll,
+    Jump,
+}
+
+impl Mode {
+    fn moving(self) -> bool {
+        matches!(self, Self::Crawl | Self::Scroll)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Conceal {
+    initial: bool,
+    trailing: bool,
+}
+
+struct Travel {
+    start: f32,
+    distance: f32,
+}
+
+impl Travel {
+    fn new(view: f32, size: f32, align: Align, conceal: Conceal) -> Self {
+        let start = if conceal.initial {
+            view
+        } else {
+            (view - size) * align.to_factor()
+        };
+        let end = if conceal.trailing {
+            -size
+        } else {
+            (view - size).min(0.)
+        };
+        Self {
+            start,
+            distance: (start - end).max(0.),
+        }
+    }
+    fn position(
+        &self,
+        elapsed: Tick,
+        duration: Tick,
+        rate: Option<u32>,
+        scale: f32,
+    ) -> (f32, bool) {
+        let displacement = match rate {
+            Some(px) => px as f32 * scale * (elapsed.max(0) as f32 / 1000.),
+            None => self.distance * (elapsed.max(0) as f32 / duration.max(1) as f32),
+        };
+        (
+            self.start - displacement.min(self.distance),
+            displacement < self.distance && rate != Some(0),
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Style {
@@ -23,7 +87,9 @@ struct Style {
     align: Align,
     place: Align,
     wrap: bool,
-    replace: bool,
+    mode: Mode,
+    conceal: Conceal,
+    rate: Option<u32>,
 }
 
 impl Default for Style {
@@ -38,7 +104,9 @@ impl Default for Style {
             align: Align::LEFT,
             place: Align::TOP,
             wrap: true,
-            replace: false,
+            mode: Mode::Append,
+            conceal: Conceal::default(),
+            rate: None,
         }
     }
 }
@@ -53,6 +121,21 @@ fn align(s: &str) -> Result<Align> {
 }
 
 impl<'a, 'input> Styles<'a, 'input> {
+    pub fn regions(&mut self, layout: Node<'a, 'input>) {
+        for n in layout.children().filter(|n| n.has_tag_name("region")) {
+            for key in [
+                n.attribute("id"),
+                n.attribute(("http://www.w3.org/XML/1998/namespace", "id")),
+                n.attribute("regionName"),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.regions.insert(key.into(), n);
+            }
+        }
+    }
+
     pub fn read(&mut self, root: Node<'a, 'input>) -> Result<()> {
         for n in root.children().filter(Node::is_element) {
             ensure!(
@@ -65,7 +148,7 @@ impl<'a, 'input> Styles<'a, 'input> {
                 .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
                 .context("missing text style identifier")?;
             ensure!(
-                self.0.insert(id.to_owned(), n).is_none(),
+                self.named.insert(id.to_owned(), n).is_none(),
                 "duplicate text style {id}"
             );
         }
@@ -76,7 +159,7 @@ impl<'a, 'input> Styles<'a, 'input> {
         ensure!(depth < 32, "cyclic or excessively nested text styles");
         if let Some(id) = n.attribute("textStyle") {
             let reference = self
-                .0
+                .named
                 .get(id)
                 .with_context(|| format!("unknown text style {id}"))?;
             style = self.resolve(*reference, style, depth + 1)?;
@@ -106,11 +189,37 @@ impl<'a, 'input> Styles<'a, 'input> {
                 "textPlace" => style.place = align(v)?,
                 "textWrapOption" => style.wrap = v != "noWrap",
                 "textMode" => {
-                    style.replace = match v {
-                        "append" => false,
-                        "replace" => true,
+                    style.mode = match v {
+                        "append" => Mode::Append,
+                        "replace" => Mode::Replace,
+                        "crawl" => Mode::Crawl,
+                        "scroll" => Mode::Scroll,
+                        "jump" => Mode::Jump,
                         _ => bail!("unsupported text mode {v}"),
                     }
+                }
+                "textWritingMode" if v == "lr-tb" => {}
+                "textRate" => {
+                    style.rate = if v == "auto" {
+                        None
+                    } else {
+                        Some(
+                            v.strip_suffix("px")
+                                .unwrap_or(v)
+                                .parse()
+                                .context("invalid textRate")?,
+                        )
+                    }
+                }
+                "textConceal" => {
+                    ensure!(
+                        matches!(v, "none" | "initial" | "final" | "both"),
+                        "invalid textConceal {v}"
+                    );
+                    style.conceal = Conceal {
+                        initial: matches!(v, "initial" | "both"),
+                        trailing: matches!(v, "final" | "both"),
+                    };
                 }
                 "space" if a.namespace() == Some("http://www.w3.org/XML/1998/namespace") => {
                     style.preserve = v == "preserve"
@@ -141,22 +250,76 @@ pub struct Text {
     style: Style,
     fragments: Vec<Fragment>,
     at_space: bool,
+    duration: Tick,
 }
 
 impl Text {
     pub fn parse(n: Node, styles: &Styles) -> Result<Self> {
-        let style = styles.resolve(n, Style::default(), 0)?;
+        let base = match n
+            .attribute("region")
+            .and_then(|key| styles.regions.get(key))
+        {
+            Some(node) => styles.resolve(*node, Style::default(), 0)?,
+            None => Style::default(),
+        };
+        let style = styles.resolve(n, base, 0)?;
         let mut text = Self {
             style,
             fragments: vec![Fragment::default()],
             at_space: true,
+            duration: 0,
         };
         text.visit(n, styles, style, 0)?;
+        text.duration = text.fragments.last().unwrap().at;
         Ok(text)
     }
 
     pub fn duration(&self) -> Tick {
-        self.fragments.last().unwrap().at
+        self.duration
+    }
+
+    fn travel(&self, view: egui::Vec2, size: egui::Vec2) -> Travel {
+        if self.style.mode == Mode::Crawl {
+            Travel::new(view.x, size.x, self.style.align, self.style.conceal)
+        } else {
+            Travel::new(view.y, size.y, self.style.place, self.style.conceal)
+        }
+    }
+
+    pub fn set_duration(&mut self, dur: Option<Tick>, view: egui::Vec2) {
+        if self.style.mode == Mode::Jump {
+            self.duration = dur.unwrap_or(self.duration);
+        }
+        if !self.style.mode.moving() {
+            return;
+        }
+        if let Some(d) = dur {
+            self.duration = d;
+            if d == Tick::MAX {
+                self.style.rate.get_or_insert(40);
+            }
+            return;
+        }
+        // Without a finite simple duration, measure once in canvas coordinates.
+        // The scheduler and renderer then share a deadline independent of resizes.
+        let rate = *self.style.rate.get_or_insert(40);
+        if rate == 0 {
+            self.duration = Tick::MAX;
+            return;
+        }
+        thread_local! {static MEASURE: egui::Context = egui::Context::default();}
+        let (job, _) = self.job(Tick::MAX, view.x, 1.);
+        let size = MEASURE.with(|ctx| {
+            ctx.begin_pass(Default::default());
+            let size = ctx.fonts(|f| f.layout_job(job)).size();
+            let _ = ctx.end_pass();
+            size
+        });
+        let ms = (self.travel(view, size).distance * 1000. / rate as f32).ceil() as Tick;
+        let origin = self.fragments.last().unwrap().first;
+        self.duration = self
+            .duration
+            .max(self.fragments[origin].at.saturating_add(ms));
     }
 
     fn visit(&mut self, n: Node, styles: &Styles, style: Style, depth: usize) -> Result<()> {
@@ -183,6 +346,9 @@ impl Text {
                     },
                 ),
                 "tev" | "clear" => {
+                    if self.style.mode.moving() && self.style.rate.is_none() {
+                        continue;
+                    }
                     let previous = self.fragments.last().unwrap();
                     let at = if let Some(begin) = child.attribute("begin") {
                         clock(begin)?
@@ -191,12 +357,13 @@ impl Text {
                             .at
                             .saturating_add(clock(child.attribute("next").unwrap_or("0s"))?)
                     };
-                    let first = if style.replace || child.tag_name().name() == "clear" {
-                        self.at_space = true;
-                        self.fragments.len()
-                    } else {
-                        previous.first
-                    };
+                    let first =
+                        if self.style.mode == Mode::Replace || child.tag_name().name() == "clear" {
+                            self.at_space = true;
+                            self.fragments.len()
+                        } else {
+                            previous.first
+                        };
                     self.fragments.push(Fragment {
                         at: at.max(previous.at),
                         first,
@@ -253,6 +420,9 @@ impl Text {
                 }
             }
         }
+        if self.style.mode == Mode::Crawl && text.contains(['\n', '\r']) {
+            text = text.replace(['\n', '\r'], " ");
+        }
         if !text.is_empty() {
             self.at_space = text.ends_with(char::is_whitespace);
             fragment.runs.push(Run { value: text, style });
@@ -266,7 +436,7 @@ impl Text {
             halign: self.style.align,
             ..Default::default()
         };
-        if self.style.wrap {
+        if self.style.wrap && self.style.mode != Mode::Crawl {
             job.wrap.max_width = width;
         }
         for run in self.fragments[first..end].iter().flat_map(|f| &f.runs) {
@@ -292,17 +462,56 @@ impl Text {
         (job, self.fragments.get(end).map(|f| f.at - elapsed))
     }
 
-    pub fn paint(&self, painter: &Painter, bounds: Rect, scale: f32, elapsed: Tick) {
+    pub fn paint(&self, painter: &Painter, bounds: Rect, scale: f32, elapsed: Tick, running: bool) {
         let (job, wake) = self.job(elapsed, bounds.width(), scale);
-        if let Some(ms) = wake {
+        if running && let Some(ms) = wake {
             painter
                 .ctx()
                 .request_repaint_after(Duration::from_millis(ms as u64));
         }
         let galley = painter.layout_job(job);
-        let x = bounds.left() + self.style.align.to_factor() * bounds.width();
-        let y = bounds.top() + self.style.place.to_factor() * (bounds.height() - galley.size().y);
-        painter.galley(egui::pos2(x, y), galley, self.style.fg);
+        let size = galley.size();
+        let align = self.style.align.to_factor();
+        let mut x = align * bounds.width();
+        let mut y = self.style.place.to_factor() * (bounds.height() - size.y);
+        if self.style.mode.moving() {
+            let end = self.fragments.partition_point(|f| f.at <= elapsed.max(0));
+            let origin = self.fragments[self.fragments[end - 1].first].at;
+            let (position, moving) = self.travel(bounds.size(), size).position(
+                elapsed.saturating_sub(origin),
+                self.duration,
+                self.style.rate,
+                scale,
+            );
+            if self.style.mode == Mode::Crawl {
+                x = position + align * size.x;
+            } else {
+                y = position;
+            }
+            if running && moving {
+                painter.ctx().request_repaint();
+            }
+        } else if self.style.mode == Mode::Jump {
+            let step = self.style.rate.unwrap_or(1) as usize;
+            if self.style.conceal.initial {
+                y = bounds.height() - size.y;
+            }
+            if step > 0 {
+                let overflow = size.y + y - bounds.height();
+                if overflow > 0. {
+                    let rows = galley.rows.partition_point(|r| r.rect.top() < overflow);
+                    let skip = rows
+                        .div_ceil(step)
+                        .saturating_mul(step)
+                        .min(galley.rows.len().saturating_sub(1));
+                    y -= galley.rows.get(skip).map_or(size.y, |r| r.rect.top());
+                }
+            }
+            if self.style.conceal.trailing && elapsed >= self.duration && self.duration > 0 {
+                y = -size.y;
+            }
+        }
+        painter.galley(bounds.min + egui::vec2(x, y), galley, self.style.fg);
     }
 }
 
@@ -343,5 +552,98 @@ mod tests {
         let doc=Document::parse(r#"<smilText textMode="replace">one<tev next="1s"/><span xml:space="preserve">  two  </span></smilText>"#).unwrap();
         let text = Text::parse(doc.root_element(), &Styles::default()).unwrap();
         assert_eq!(text.job(1000, 300., 1.).0.text, "  two  ");
+    }
+
+    #[test]
+    fn automatic_crawl_uses_all_text_and_region_defaults() {
+        let doc=Document::parse(r#"<root xmlns="http://www.w3.org/ns/SMIL"><layout><region xml:id="strip" textMode="crawl" textRate="50px" textConceal="both"/></layout><smilText region="strip" textRate="auto">A<br/>B<clear begin="2s"/>C<tev next="1s"/>D</smilText></root>"#).unwrap();
+        let root = doc.root_element();
+        let mut styles = Styles::default();
+        styles.regions(root.first_element_child().unwrap());
+        let mut text = Text::parse(root.last_element_child().unwrap(), &styles).unwrap();
+        let view = egui::vec2(200., 100.);
+        text.set_duration(Some(4000), view);
+        let (job, wake) = text.job(0, 20., 1.);
+        assert_eq!(job.text, "A BCD");
+        assert!(job.wrap.max_width.is_infinite());
+        assert_eq!(wake, None);
+        let travel = text.travel(view, egui::vec2(80., 20.));
+        let at = |t| travel.position(t, text.duration(), text.style.rate, 1.);
+        assert_eq!(at(0), (200., true));
+        assert_eq!(at(2000), (60., true));
+        assert_eq!(at(4000), (-80., false));
+    }
+
+    #[test]
+    fn explicit_scroll_keeps_cues_and_scales_rate() {
+        let doc=Document::parse(r#"<smilText textMode="scroll" textRate="30px" textConceal="initial">A<br/>B<tev next="1s"/>C</smilText>"#).unwrap();
+        let text = Text::parse(doc.root_element(), &Styles::default()).unwrap();
+        assert_eq!(text.job(0, 200., 1.).0.text, "A\nB");
+        assert_eq!(text.job(1000, 200., 1.).0.text, "A\nBC");
+        let travel = text.travel(egui::vec2(500., 200.), egui::vec2(80., 40.));
+        assert_eq!(
+            travel.position(1000, 5000, text.style.rate, 2.),
+            (140., true)
+        );
+        assert_eq!(
+            travel.position(5000, 5000, text.style.rate, 2.),
+            (0., false)
+        );
+        assert_eq!(travel.position(5000, 5000, Some(0), 2.), (200., false));
+    }
+
+    #[test]
+    fn unspecified_duration_measures_the_logical_canvas() {
+        let doc = Document::parse(
+            r#"<smilText textMode="crawl" textRate="100" textConceal="both">News</smilText>"#,
+        )
+        .unwrap();
+        let mut text = Text::parse(doc.root_element(), &Styles::default()).unwrap();
+        text.set_duration(None, egui::vec2(500., 100.));
+        let first = text.duration();
+        assert!(first > 5000);
+        text.set_duration(None, egui::vec2(700., 100.));
+        assert_eq!(text.duration(), first + 2000);
+    }
+
+    #[test]
+    fn reject_invalid_motion_values() {
+        for attribute in [
+            r#"textRate="-1""#,
+            r#"textRate="3.5px""#,
+            r#"textConceal="always""#,
+        ] {
+            let xml = format!("<smilText {attribute}/>");
+            let doc = Document::parse(&xml).unwrap();
+            assert!(Text::parse(doc.root_element(), &Styles::default()).is_err());
+        }
+    }
+
+    #[test]
+    fn jump_moves_by_whole_rendered_rows_after_a_cue() {
+        let doc = Document::parse(
+            r#"<smilText textMode="jump" textRate="2">A<br/>B<tev begin="1s"/><br/>C</smilText>"#,
+        )
+        .unwrap();
+        let text = Text::parse(doc.root_element(), &Styles::default()).unwrap();
+        let ctx = egui::Context::default();
+        let render = |ms| {
+            let output = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let bounds = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 50.));
+                text.paint(&painter, bounds, 1., ms, true);
+            });
+            output
+                .shapes
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::Text(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(render(999).pos.y, 0.);
+        let jumped = render(1000);
+        assert_eq!(jumped.pos.y, -jumped.galley.rows[2].rect.top());
     }
 }

@@ -239,6 +239,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
                     if meta.tag_name().name() == "layout" {
                         ensure!(layout.is_none(), "duplicate layout");
                         layout = Some(Layout::parse(meta)?);
+                        styles.regions(meta);
                         continue;
                     }
                     ensure!(
@@ -462,13 +463,15 @@ fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Resu
             Kind::Seq(Vec::new())
         }
     } else if name == "smilText" {
-        let text = crate::smil_text::Text::parse(n, &context.styles)?;
+        let region = context.layout.resolve(n)?;
+        let mut text = crate::smil_text::Text::parse(n, &context.styles)?;
+        text.set_duration(dur, region.logical_size());
         if dur.is_none() && end.is_none() && text.duration() > 0 {
             dur = Some(text.duration());
         }
         Kind::Text {
             text: std::sync::Arc::new(text),
-            region: context.layout.resolve(n)?,
+            region,
             effects: context.transitions.resolve(n),
         }
     } else if media {

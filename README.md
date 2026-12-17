@@ -42,7 +42,10 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Conditional playback | `switch` selects the first matching child. Inline tests and `customTest` defaults are evaluated before scheduling and prefetch. |
 | Content delivery | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
 | Inline text | `smilText` supports timed `tev` and `clear` markers with `begin` or `next`, append and replace modes, `br`, `p`, `div`, `span`, and reusable `textStyle` declarations. Supports colors, pixel and percentage font sizes, italics, proportional and monospace fonts, wrapping, alignment, and vertical placement. |
-| Outside current coverage | Nested regions, inline transition filters, animation, moving text, linking, state, general exclusive-container arbitration, and event and syncbase timing. |
+| [Text motion](https://www.w3.org/TR/SMIL3/smil-text.html) | Left-to-right crawl, upward scroll, and line-based jump. Set `textMode`, `textRate`, and `textConceal` on the region, style, or caption. Automatic crawl and scroll fit the full text to the simple duration and ignore cue timing. Use an integer rate in canvas pixels per second for timed fragments. |
+| Outside current coverage | Nested regions, inline transition filters, animation, vertical and right-to-left writing, linking, state, general exclusive-container arbitration, and event and syncbase timing. |
+
+For predictable ticker timing, set a finite `dur` and use `textConceal="both"` to enter and leave the screen completely. Without a finite duration, automatic motion defaults to 40 canvas pixels per second. Intrinsic timing uses the final text layout and assumes a 960 × 540 canvas when no layout is declared. Jump mode uses whole rendered rows, with best-effort concealment.
 
 To check whether a playlist uses the supported syntax before putting it on a screen, run `mise exec -- cargo run --locked -- --check path/to/playlist.smil`.
 
