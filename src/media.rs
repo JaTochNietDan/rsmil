@@ -16,7 +16,8 @@ use url::Url;
 
 #[derive(Clone)]
 pub struct Engine {
-    downloads: Option<crate::downloads::Downloads>,
+    downloads: crate::downloads::Downloads,
+    stream: bool,
     display: Option<crate::display::Display>,
     wake: mpsc::SyncSender<()>,
     pub failures: Rc<Cell<usize>>,
@@ -28,12 +29,14 @@ impl Engine {
     pub fn new(
         display: Option<crate::display::Display>,
         wake: mpsc::SyncSender<()>,
-        cache: Option<crate::cache::Cache>,
+        cache: crate::cache::Cache,
+        stream: bool,
         continuous: bool,
     ) -> Result<Self> {
         gst::init().context("initializing GStreamer")?;
         Ok(Self {
-            downloads: cache.map(|cache| crate::downloads::Downloads::new(cache, wake.clone())),
+            downloads: crate::downloads::Downloads::new(cache, wake.clone()),
+            stream,
             display,
             wake,
             failures: Rc::new(Cell::new(0)),
@@ -80,17 +83,24 @@ impl Decoder for Engine {
         self.failures.set(self.failures.get().saturating_add(1));
     }
 
-    fn lookahead(&self, url: &Url) {
-        if let Some(d) = &self.downloads {
-            d.warm(url);
+    fn lookahead(&self, url: &Url, text: bool) {
+        if self.stream || url.scheme() == "file" {
+            return;
+        }
+        if text {
+            let _ = self.downloads.text(url, true, false);
+        } else {
+            self.downloads.warm(url);
         }
     }
     fn prefetch(&self, url: &Url) -> Result<Box<dyn Playback>> {
-        let ticket = self
-            .downloads
-            .as_ref()
-            .filter(|_| url.scheme() != "file")
-            .and_then(|d| d.prefetch(url));
+        let ticket = if self.stream || url.scheme() == "file" {
+            None
+        } else if crate::smil_text::text_path(url) {
+            self.downloads.text(url, true, false)
+        } else {
+            self.downloads.prefetch(url)
+        };
         Ok(Box::new(Prefetch(ticket)))
     }
     fn start(
@@ -98,13 +108,28 @@ impl Decoder for Engine {
         src: &Url,
         clip: Clip,
         media_type: MediaType,
+        text: Option<std::sync::Arc<crate::smil_text::External>>,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
-        if let Some(d) = &self.downloads
-            && src.scheme() != "file"
-        {
-            let ticket = d.request(src)?;
+        if let Some(text) = text {
+            let ticket = self
+                .downloads
+                .text(src, false, self.stream)
+                .context("too many simultaneous text downloads")?;
+            return Ok(Box::new(TextPlayback {
+                ticket: Some(ticket),
+                text,
+                clip,
+                visual,
+                display: self.display.clone(),
+                output: None,
+                deadline: self.deadline.clone(),
+                duration: Tick::MAX,
+            }));
+        }
+        if !self.stream && src.scheme() != "file" {
+            let ticket = self.downloads.request(src)?;
             return Ok(Box::new(Pending {
                 ticket,
                 engine: self.clone(),
@@ -119,6 +144,90 @@ impl Decoder for Engine {
             }));
         }
         self.open(src, clip, media_type, sound, visual)
+    }
+}
+
+struct TextPlayback {
+    ticket: Option<crate::downloads::Ticket>,
+    text: std::sync::Arc<crate::smil_text::External>,
+    clip: Clip,
+    visual: crate::transition::Visual,
+    display: Option<crate::display::Display>,
+    output: Option<crate::display::Output>,
+    deadline: Rc<Cell<Option<Instant>>>,
+    duration: Tick,
+}
+
+impl Playback for TextPlayback {
+    fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
+        if let Some((_, at)) = self.visual.paused.take() {
+            self.visual.started += at.elapsed();
+        }
+        self.visual.paused = mode.map(|m| (m, Instant::now()));
+        if let Some(out) = &self.output {
+            out.pause_visual(mode);
+        }
+        Ok(())
+    }
+    fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
+        Box::new(self.output?).freeze()
+    }
+    fn discrete(&self) -> bool {
+        self.duration == 0
+    }
+    fn remaining(&self) -> Option<Tick> {
+        (self.duration != Tick::MAX).then(|| {
+            self.duration
+                .saturating_sub(self.visual.simple_time())
+                .max(0)
+        })
+    }
+    fn finished(&mut self) -> Result<bool> {
+        if let Some(ticket) = &self.ticket {
+            let Some(asset) = ticket.poll()? else {
+                return Ok(false);
+            };
+            let crate::cache::Body::Text(data) = &asset.body else {
+                bail!("expected external text");
+            };
+            let (content, duration) = self
+                .text
+                .decode(data, self.visual.region.logical_size())
+                .context("decoding external text")?;
+            self.ticket = None;
+            let start = self.clip.start_ms();
+            self.duration = self
+                .clip
+                .duration_ms()
+                .unwrap_or(Tick::MAX)
+                .min(duration.saturating_sub(start).max(0));
+            if self.visual.natural_end && self.duration > 0 {
+                self.visual.duration = self.visual.duration.min(self.duration);
+            }
+            if let Some(display) = &self.display {
+                self.output = Some(display.inline(
+                    crate::playlist::Inline::Text(std::sync::Arc::new(content)),
+                    self.visual,
+                    start.saturating_add(self.visual.simple_offset),
+                ));
+            }
+        }
+        if self.discrete() {
+            return Ok(false);
+        }
+        if let Some(left) = self.remaining() {
+            if left == 0 {
+                if let Some(out) = &self.output {
+                    out.freeze_text();
+                }
+                return Ok(true);
+            }
+            if let Some(at) = Instant::now().checked_add(Duration::from_millis(left as u64)) {
+                self.deadline
+                    .set(Some(self.deadline.get().map_or(at, |old| old.min(at))));
+            }
+        }
+        Ok(false)
     }
 }
 

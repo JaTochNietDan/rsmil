@@ -28,7 +28,7 @@ fn fill_behavior(n: Node) -> Result<Fill> {
     let value = if value == "transition"
         && !matches!(
             n.tag_name().name(),
-            "video" | "img" | "ref" | "smilText" | "brush"
+            "video" | "img" | "ref" | "text" | "textstream" | "smilText" | "brush"
         ) {
         "auto"
     } else {
@@ -148,6 +148,7 @@ pub enum MediaType {
     Audio,
     Video,
     Image,
+    Text,
 }
 
 #[derive(Clone)]
@@ -171,6 +172,7 @@ pub enum Kind {
         src: Url,
         clip: crate::timing::Clip,
         media_type: MediaType,
+        text: Option<std::sync::Arc<crate::smil_text::External>>,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         region: Region,
         effects: crate::transition::Effects,
@@ -196,9 +198,17 @@ pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
                     | "video"
                     | "img"
                     | "ref"
+                    | "text"
+                    | "textstream"
                     | "brush"
                     | "prefetch"
             )
+        {
+            continue;
+        }
+        if matches!(node.tag_name().name(), "text" | "textstream" | "ref")
+            && a.namespace().is_none()
+            && a.name().starts_with("text")
         {
             continue;
         }
@@ -271,7 +281,14 @@ pub fn parse_scene(
             ),
         "expected SMIL document"
     );
-    attributes(root, &[])?;
+    attributes(root, &["version", "baseProfile"])?;
+    ensure!(
+        root.attribute("version")
+            .is_none_or(|v| matches!(v, "3.0" | "2.1" | "2.0" | "1.0")),
+        "unsupported SMIL version"
+    );
+    // The declared profile is metadata. The individual elements and
+    // attributes still pass through the normal feature checks.
     let mut body = None;
     let mut refresh_seconds = None;
     let mut saw_head = false;
@@ -346,7 +363,17 @@ pub fn parse_scene(
         n.is_element()
             && matches!(
                 n.tag_name().name(),
-                "img" | "video" | "audio" | "ref" | "smilText" | "brush" | "area" | "anchor" | "a"
+                "img"
+                    | "video"
+                    | "audio"
+                    | "ref"
+                    | "text"
+                    | "textstream"
+                    | "smilText"
+                    | "brush"
+                    | "area"
+                    | "anchor"
+                    | "a"
             )
     }) {
         if let Some(id) = n
@@ -682,7 +709,10 @@ fn item(
             Some(count)
         }
     };
-    let media = matches!(name, "audio" | "video" | "img" | "ref");
+    let media = matches!(
+        name,
+        "audio" | "video" | "img" | "ref" | "text" | "textstream"
+    );
     let mut cues = Vec::new();
     let kind = if name == "prefetch" {
         attributes(
@@ -816,12 +846,27 @@ fn item(
             let src = context.resources.media_url(n)?;
             let media_type = resources::media_type(n, &src)?;
             ensure!(
-                media_type != MediaType::Audio || !n.has_attribute("panZoom"),
-                "panZoom is unsupported on audio"
+                !matches!(media_type, MediaType::Audio | MediaType::Text)
+                    || !n.has_attribute("panZoom"),
+                "panZoom requires video or image media"
             );
             let clip = crate::timing::Clip::parse(n, media_type == MediaType::Image)?;
             let region = context.layout.resolve_media(n, media_type)?;
-            let sound = if media_type == MediaType::Image {
+            let text = if media_type == MediaType::Text {
+                Some(std::sync::Arc::new(crate::smil_text::External::new(
+                    n,
+                    &context.styles,
+                    dur,
+                    &src,
+                )?))
+            } else {
+                ensure!(
+                    !n.attributes().any(|a| a.name().starts_with("text")),
+                    "text styles require text media"
+                );
+                None
+            };
+            let sound = if matches!(media_type, MediaType::Image | MediaType::Text) {
                 ensure!(
                     !n.has_attribute("soundLevel") && !n.has_attribute("soundAlign"),
                     "soundLevel and soundAlign require audio or video"
@@ -831,6 +876,7 @@ fn item(
                 crate::layout::Sound::parse(n, region, clip.start_ms())?
             };
             Kind::Media {
+                text,
                 src,
                 sound,
                 clip,
@@ -1070,12 +1116,17 @@ impl Item {
             .chain(self.end.map(|t| (true, t)))
             .chain(self.extra_times.iter().copied())
     }
+    #[cfg(test)]
     pub fn first_resource(&self) -> Option<&Url> {
+        self.first_source().map(|(url, _)| url)
+    }
+    pub fn first_source(&self) -> Option<(&Url, bool)> {
         match &self.kind {
             Kind::Exclusive(..) | Kind::Priority(_) | Kind::Inline { .. } => None,
-            Kind::Media { src, .. } | Kind::Prefetch(src) => Some(src),
+            Kind::Media { src, text, .. } => Some((src, text.is_some())),
+            Kind::Prefetch(src) => Some((src, crate::smil_text::text_path(src))),
             Kind::Seq(children) | Kind::Par(children, _) => {
-                children.iter().find_map(Item::first_resource)
+                children.iter().find_map(Item::first_source)
             }
         }
     }

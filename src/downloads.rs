@@ -23,6 +23,7 @@ impl Ticket {
 }
 
 struct Job {
+    kind: Resource,
     url: Url,
     reply: Reply,
 }
@@ -34,22 +35,30 @@ const HINT_LIMIT: usize = 4;
 struct Queue {
     active: VecDeque<Job>,
     hints: VecDeque<Job>,
-    running: HashMap<Url, Reply>,
+    running: HashMap<(Url, Resource), Reply>,
     stopped: bool,
 }
 
 impl Queue {
     fn enqueue(&mut self, url: &Url, hint: bool) -> Option<Ticket> {
-        if let Some(reply) = self.running.get(url) {
+        self.enqueue_as(url, hint, Resource::Media)
+    }
+
+    fn enqueue_as(&mut self, url: &Url, hint: bool, kind: Resource) -> Option<Ticket> {
+        if let Some(reply) = self.running.get(&(url.clone(), kind)) {
             return Some(Ticket(reply.clone()));
         }
         // Prune on submission as well as on dequeue. Even if all network
         // workers stall, completed schedules cannot leave a growing backlog.
         self.active.retain(|job| Arc::strong_count(&job.reply) > 1);
-        if let Some(job) = self.active.iter().find(|j| j.url == *url) {
+        if let Some(job) = self.active.iter().find(|j| j.url == *url && j.kind == kind) {
             return Some(Ticket(job.reply.clone()));
         }
-        if let Some(index) = self.hints.iter().position(|j| j.url == *url) {
+        if let Some(index) = self
+            .hints
+            .iter()
+            .position(|j| j.url == *url && j.kind == kind)
+        {
             let ticket = Ticket(self.hints[index].reply.clone());
             if !hint && self.active.len() < ACTIVE_LIMIT {
                 self.active.push_back(self.hints.remove(index).unwrap());
@@ -69,6 +78,7 @@ impl Queue {
         };
         let reply = Reply::default();
         queue.push_back(Job {
+            kind,
             url: url.clone(),
             reply: reply.clone(),
         });
@@ -86,7 +96,8 @@ impl Queue {
                 }
             }
         };
-        self.running.insert(job.url.clone(), job.reply.clone());
+        self.running
+            .insert((job.url.clone(), job.kind), job.reply.clone());
         Some(job)
     }
 }
@@ -115,7 +126,7 @@ impl Workers {
             // No queue lock is held across network or disk I/O.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cache
-                    .fetch(&job.url, Resource::Media, false)
+                    .fetch(&job.url, job.kind, false)
                     .map(Arc::new)
                     .map_err(|e| format!("{e:#}"))
             }))
@@ -123,7 +134,11 @@ impl Workers {
             // Publish before removing the in-flight entry. Every joined ticket
             // must observe a completed result even if a worker fails.
             let _ = job.reply.set(result);
-            self.queue.lock().unwrap().running.remove(&job.url);
+            self.queue
+                .lock()
+                .unwrap()
+                .running
+                .remove(&(job.url, job.kind));
             if Arc::strong_count(&job.reply) > 1 {
                 let _ = wake.try_send(());
             }
@@ -165,6 +180,18 @@ impl Downloads {
     fn enqueue(&self, url: &Url, hint: bool) -> Option<Ticket> {
         let workers = &self.owner.0;
         let ticket = workers.queue.lock().unwrap().enqueue(url, hint)?;
+        workers.changed.notify_all();
+        Some(ticket)
+    }
+
+    pub fn text(&self, url: &Url, hint: bool, stream: bool) -> Option<Ticket> {
+        let workers = &self.owner.0;
+        let kind = if stream {
+            Resource::UncachedText
+        } else {
+            Resource::Text
+        };
+        let ticket = workers.queue.lock().unwrap().enqueue_as(url, hint, kind)?;
         workers.changed.notify_all();
         Some(ticket)
     }
@@ -229,6 +256,29 @@ mod tests {
         let _current = queue.enqueue(&url(201), false).unwrap();
         assert_eq!(queue.active.len(), ACTIVE_LIMIT);
         assert_eq!(queue.hints.len(), HINT_LIMIT);
+    }
+
+    #[test]
+    fn text_downloads_share_only_matching_resource_and_storage_modes() {
+        let mut q = Queue::default();
+        let media = q.enqueue(&url(1), false).unwrap();
+        let text = q.enqueue_as(&url(1), true, Resource::Text).unwrap();
+        let joined = q.enqueue_as(&url(1), false, Resource::Text).unwrap();
+        assert!(Arc::ptr_eq(&text.0, &joined.0));
+        assert!(!Arc::ptr_eq(&text.0, &media.0));
+        assert!(q.take(true).is_none());
+        q.take(false).unwrap();
+        q.take(false).unwrap();
+        assert!(Arc::ptr_eq(
+            &text.0,
+            &q.enqueue_as(&url(1), false, Resource::Text).unwrap().0
+        ));
+        assert!(!Arc::ptr_eq(
+            &text.0,
+            &q.enqueue_as(&url(1), false, Resource::UncachedText)
+                .unwrap()
+                .0
+        ));
     }
 
     #[test]

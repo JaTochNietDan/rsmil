@@ -16,7 +16,7 @@ pub trait Decoder {
     fn continuous(&self) -> bool {
         false
     }
-    fn lookahead(&self, _url: &Url) {}
+    fn lookahead(&self, _url: &Url, _text: bool) {}
     fn prefetch(&self, url: &Url) -> Result<Box<dyn Playback>>;
     fn inline(
         &self,
@@ -30,6 +30,7 @@ pub trait Decoder {
         src: &Url,
         clip: crate::timing::Clip,
         media_type: MediaType,
+        text: Option<std::sync::Arc<crate::smil_text::External>>,
         sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>>;
@@ -408,6 +409,7 @@ impl<'a> Active<'a> {
                     src,
                     clip,
                     media_type,
+                    text,
                     sound,
                     region,
                     effects,
@@ -423,6 +425,7 @@ impl<'a> Active<'a> {
                                 *clip,
                                 *media_type,
                                 None,
+                                None,
                                 visual,
                             )?);
                         }
@@ -433,7 +436,11 @@ impl<'a> Active<'a> {
                     } else {
                         now.saturating_sub(self.start)
                     };
-                    let range = clip.late(late);
+                    let range = if text.is_some() {
+                        *clip
+                    } else {
+                        clip.late(late)
+                    };
                     if range.expired() {
                         return Ok(
                             self.complete(self.start.saturating_add(clip.duration_ms().unwrap()))
@@ -441,7 +448,7 @@ impl<'a> Active<'a> {
                     }
                     State::Media(
                         decoder
-                            .start(src, range, *media_type, sound.clone(), visual)
+                            .start(src, range, *media_type, text.clone(), sound.clone(), visual)
                             .with_context(|| format!("opening {src}"))?,
                     )
                 }
@@ -536,10 +543,10 @@ impl<'a> Active<'a> {
                     match active.step_inner(now, decoder, pending)? {
                         Step::Wake(t) => {
                             if entering
-                                && let Some(url) =
-                                    items.get(*index + 1).and_then(Item::first_resource)
+                                && let Some((url, text)) =
+                                    items.get(*index + 1).and_then(Item::first_source)
                             {
-                                decoder.lookahead(url);
+                                decoder.lookahead(url, text);
                             }
                             let next = if self.gap.is_empty() {
                                 t

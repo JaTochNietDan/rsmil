@@ -112,7 +112,8 @@ fn main() -> Result<()> {
             let decoder = media::Engine::new(
                 display.clone(),
                 tx.clone(),
-                (!stream).then(|| cache.clone()),
+                cache.clone(),
+                stream,
                 continuous,
             )?;
             let mut document = source::load(path.as_os_str(), &cache, retry)?;

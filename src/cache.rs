@@ -16,6 +16,7 @@ use url::Url;
 
 const MEDIA_LIMIT: u64 = 256 << 20;
 pub const DEFAULT_CACHE_MIB: u32 = 1024;
+const TEXT_LIMIT: u64 = 256 << 10;
 pub const XML_LIMIT: u64 = 8 << 20;
 
 #[derive(Clone)]
@@ -26,8 +27,10 @@ pub struct Cache {
     last_warning: Arc<Mutex<Option<Instant>>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Resource {
+    Text,
+    UncachedText,
     Playlist,
     Media,
 }
@@ -51,7 +54,7 @@ pub struct Asset {
 
 pub enum Body {
     Disk { path: PathBuf, _pin: File },
-    Xml(String),
+    Text(String),
     Stream,
 }
 
@@ -67,7 +70,7 @@ impl Asset {
     pub fn document(self) -> Result<(String, Url)> {
         let xml = match self.body {
             Body::Disk { path, _pin } => fs::read_to_string(path)?,
-            Body::Xml(xml) => xml,
+            Body::Text(xml) => xml,
             Body::Stream => bail!("expected a playlist body"),
         };
         Ok((xml, self.base))
@@ -145,18 +148,52 @@ impl Cache {
     }
 
     pub fn fetch(&self, url: &Url, kind: Resource, force: bool) -> Result<Asset> {
-        let prefix = if kind == Resource::Playlist {
-            "xml"
-        } else {
-            "media"
+        if matches!(kind, Resource::Text | Resource::UncachedText) {
+            let mut asset = if url.scheme() == "file" {
+                let path = url
+                    .to_file_path()
+                    .map_err(|_| anyhow::anyhow!("invalid text path"))?;
+                ensure!(path.metadata()?.is_file(), "expected a regular text file");
+                let file = File::open(&path).context("opening external text")?;
+                Asset {
+                    media_type: None,
+                    base: url.clone(),
+                    body: Body::Disk { path, _pin: file },
+                }
+            } else {
+                self.fetch_http(url, kind, force)?
+            };
+            // Read on the download worker. Release the pin before rendering.
+            if let Body::Disk { _pin, .. } = &asset.body {
+                let mut text = String::new();
+                _pin.take(TEXT_LIMIT + 1).read_to_string(&mut text)?;
+                ensure!(
+                    text.len() as u64 <= TEXT_LIMIT,
+                    "external text exceeds 256 KiB"
+                );
+                asset.body = Body::Text(text);
+            }
+            return Ok(asset);
+        }
+        self.fetch_http(url, kind, force)
+    }
+
+    fn fetch_http(&self, url: &Url, kind: Resource, force: bool) -> Result<Asset> {
+        let prefix = match kind {
+            Resource::Playlist => "xml",
+            Resource::Media => "media",
+            Resource::Text | Resource::UncachedText => "text",
         };
         let key = format!("{:x}", Sha256::digest(format!("{prefix}:{url}").as_bytes()));
-        let guard = self.lock(&key).map_err(|err| self.warn(&err)).ok();
+        let guard = (kind != Resource::UncachedText)
+            .then(|| self.lock(&key).map_err(|err| self.warn(&err)).ok())
+            .flatten();
         let index = self.root.join(format!("{key}.json"));
         // Index replacements are atomic and the pinned blobs are immutable.
         // A fresh hit can be used even when another writer holds the shard.
-        let mut stored = fs::read(&index)
-            .ok()
+        let mut stored = (kind != Resource::UncachedText)
+            .then(|| fs::read(&index).ok())
+            .flatten()
             .and_then(|b| serde_json::from_slice::<Entry>(&b).ok())
             .and_then(|entry| self.pin(&entry).ok().map(|asset| (entry, asset)));
         if guard.is_none() && kind == Resource::Media && stored.is_none() {
@@ -345,24 +382,26 @@ impl Cache {
                     body: Body::Stream,
                 });
             }
-            let limit = if kind == Resource::Playlist {
-                XML_LIMIT
-            } else {
-                MEDIA_LIMIT
+            let limit = match kind {
+                Resource::Playlist => XML_LIMIT,
+                Resource::Media => MEDIA_LIMIT,
+                Resource::Text | Resource::UncachedText => TEXT_LIMIT,
             };
             let mut reader = response.into_reader().take(limit + 1);
             // Keep the validated XML available if a cache write fails. Video
             // bodies stay bounded to one transfer buffer, even with no space left.
-            let xml = if kind == Resource::Playlist {
+            let xml = if kind != Resource::Media {
                 let mut bytes = Vec::new();
                 reader.read_to_end(&mut bytes)?;
                 ensure!(
                     bytes.len() as u64 <= limit && length.is_none_or(|n| n == bytes.len() as u64),
-                    "incomplete or oversized playlist"
+                    "incomplete or oversized text document"
                 );
                 let xml = String::from_utf8(bytes)?;
-                crate::playlist::parse(&xml, &current, chrono::Utc::now())
-                    .context("validating downloaded playlist")?;
+                if kind == Resource::Playlist {
+                    crate::playlist::parse(&xml, &current, chrono::Utc::now())
+                        .context("validating downloaded playlist")?;
+                }
                 Some(xml)
             } else {
                 None
@@ -371,7 +410,7 @@ impl Cache {
                 Some(xml) => Asset {
                     media_type,
                     base: current.clone(),
-                    body: Body::Xml(xml),
+                    body: Body::Text(xml),
                 },
                 None => Asset {
                     media_type,
@@ -660,7 +699,7 @@ mod tests {
             ok("max-age=60", "video"),
         ]);
         let playlist = cache.fetch(&url, Resource::Playlist, false).unwrap();
-        assert!(matches!(playlist.body, Body::Xml(_)));
+        assert!(matches!(playlist.body, Body::Text(_)));
         assert_eq!(playlist.document().unwrap(), (SHOW.into(), url.clone()));
         assert!(cache.fetch(&url, Resource::Playlist, true).is_err());
         let stream = cache.fetch(&url, Resource::Media, false).unwrap();
@@ -720,7 +759,7 @@ mod tests {
             SHOW
         );
         let asset = cache.fetch(&url, Resource::Playlist, true).unwrap();
-        assert!(matches!(asset.body, Body::Xml(_)));
+        assert!(matches!(asset.body, Body::Text(_)));
         assert!(asset.document().unwrap().0.contains("brush"));
         drop(held);
         assert_eq!(server.join().unwrap().len(), 2);
@@ -749,6 +788,56 @@ mod tests {
                 .read_dir()
                 .unwrap()
                 .all(|e| e.unwrap().path().extension().unwrap() == "lock")
+        );
+    }
+
+    #[test]
+    fn external_text_obeys_storage_mode_and_http_cache_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), 1).unwrap();
+        let (url, server) = serve(vec![
+            ok("max-age=3600", "Lunch"),
+            ok("max-age=3600", "Live"),
+        ]);
+        for (kind, expected) in [
+            (Resource::Text, "Lunch"),
+            (Resource::UncachedText, "Live"),
+            (Resource::Text, "Lunch"),
+        ] {
+            let asset = cache.fetch(&url, kind, false).unwrap();
+            assert!(matches!(asset.body,Body::Text(ref value) if value==expected));
+        }
+        assert_eq!(server.join().unwrap().len(), 2);
+        let (url, server) = serve(vec![ok("no-store", "One"), ok("no-store", "Two")]);
+        for expected in ["One", "Two"] {
+            let asset = cache.fetch(&url, Resource::Text, false).unwrap();
+            assert!(matches!(asset.body,Body::Text(ref value) if value==expected));
+        }
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn external_text_rejects_oversized_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), 1).unwrap();
+        let path = dir.path().join("menu.txt");
+        let url = Url::from_file_path(&path).unwrap();
+        for bytes in [vec![b'x'; TEXT_LIMIT as usize + 1], vec![255]] {
+            fs::write(&path, bytes).unwrap();
+            assert!(cache.fetch(&url, Resource::Text, false).is_err());
+        }
+        let (url, server) = serve(vec![ok(
+            "max-age=3600",
+            &"x".repeat(TEXT_LIMIT as usize + 1),
+        )]);
+        assert!(cache.fetch(&url, Resource::Text, false).is_err());
+        server.join().unwrap();
+        assert!(
+            !dir.path().read_dir().unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|s| s == "blob"))
         );
     }
 

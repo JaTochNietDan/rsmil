@@ -61,6 +61,7 @@ impl Decoder for Fake {
         src: &Url,
         clip: timing::Clip,
         _: playlist::MediaType,
+        _: Option<std::sync::Arc<crate::smil_text::External>>,
         _: Option<std::sync::Arc<crate::layout::Sound>>,
         _: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
@@ -2231,4 +2232,33 @@ fn automatic_links_can_interrupt_exclusive_playback() {
     assert_eq!(settle(&mut a, &d, 1000), Step::Wake(1500));
     assert_eq!(settle(&mut a, &d, 1500), Step::Done(1500));
     assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn external_text_sources_use_text_decoder_and_preserve_clip_bounds() {
+    let root=parse(r#"<text src="menu.txt" dur="1s"/><textstream src="track.smil" clipBegin="0.5s" clipEnd="2s"/>
+        <ref src="menu" type="text/plain; charset=utf-8"/><ref src="menu.TXT?v=5"/>"#).unwrap();
+    assert!(root.first_source().unwrap().1);
+    let playlist::Kind::Seq(items) = root.kind else {
+        panic!()
+    };
+    for (i, item) in items.iter().enumerate() {
+        let playlist::Kind::Media {
+            media_type: playlist::MediaType::Text,
+            text: Some(_),
+            clip,
+            ..
+        } = item.kind
+        else {
+            panic!()
+        };
+        if i == 1 {
+            assert_eq!(clip.duration_ms(), Some(1500));
+        }
+    }
+    assert!(parse(r#"<text src="menu" type="text/html"/>"#).is_err());
+    assert!(parse(r#"<text src="menu" soundLevel="50%"/>"#).is_err());
+    assert!(parse(r#"<text src="menu" panZoom="0,0,20,20"/>"#).is_err());
+    assert!(parse(r#"<text src="menu" textColor="invalid"/>"#).is_err());
+    assert!(playlist::parse(r#"<smil xmlns="http://www.w3.org/ns/SMIL" version="3.0" baseProfile="Language"><body><text src="file:///local.txt"/></body></smil>"#,&Url::parse("https://example.org/list.smil").unwrap(),epoch()).is_err());
 }

@@ -94,6 +94,12 @@ pub(super) fn media_type(n: Node, src: &Url) -> Result<MediaType> {
             !subtype.is_empty() && !subtype.contains('/') && !mime.contains(char::is_whitespace),
             "invalid media type"
         );
+        if matches!(
+            mime.to_ascii_lowercase().as_str(),
+            "text/plain" | "application/smil+xml" | "application/smiltext+xml" | "text/smil"
+        ) {
+            return Ok(MediaType::Text);
+        }
         if let Some(ty) = MediaType::from_mime(mime) {
             return Ok(ty);
         }
@@ -102,6 +108,8 @@ pub(super) fn media_type(n: Node, src: &Url) -> Result<MediaType> {
         }
     }
     Ok(match name {
+        "text" | "textstream" => MediaType::Text,
+        "ref" if crate::smil_text::text_path(src) => MediaType::Text,
         "img" => MediaType::Image,
         "audio" => MediaType::Audio,
         "ref" => match src

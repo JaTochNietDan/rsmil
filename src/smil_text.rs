@@ -1,4 +1,4 @@
-//! Inline SMIL text is laid out directly in the presentation viewport.
+//! Inline and external SMIL text is laid out directly in the presentation viewport.
 //! Store each timed fragment once, even for long running caption tracks.
 use crate::{
     layout::parse_color,
@@ -253,8 +253,101 @@ pub struct Text {
     duration: Tick,
 }
 
+fn extension(src: &url::Url) -> String {
+    src.path()
+        .rsplit_once('.')
+        .map_or_else(String::new, |(_, ext)| ext.to_ascii_lowercase())
+}
+
+pub fn text_path(src: &url::Url) -> bool {
+    matches!(extension(src).as_str(), "txt" | "smiltext" | "st")
+}
+
+pub struct External {
+    style: Style,
+    timed: bool,
+    duration: Option<Tick>,
+}
+
+impl External {
+    pub fn new(n: Node, styles: &Styles, duration: Option<Tick>, src: &url::Url) -> Result<Self> {
+        let mime = n
+            .attribute("type")
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_ascii_lowercase();
+        let timed = match mime.as_str() {
+            "text/plain" => false,
+            "application/smil+xml" | "application/smiltext+xml" | "text/smil" => true,
+            _ => {
+                n.has_tag_name("textstream")
+                    || matches!(extension(src).as_str(), "smil" | "smiltext" | "st")
+            }
+        };
+        Ok(Self {
+            style: Text::style(n, styles)?,
+            timed,
+            duration,
+        })
+    }
+
+    pub fn decode(&self, data: &str, view: egui::Vec2) -> Result<(Text, Tick)> {
+        let data = data.strip_prefix('\u{feff}').unwrap_or(data);
+        let (mut text, intrinsic) = if self.timed {
+            let doc = roxmltree::Document::parse_with_options(
+                data,
+                roxmltree::ParsingOptions {
+                    nodes_limit: 16_384,
+                    ..Default::default()
+                },
+            )?;
+            let root = doc.root_element();
+            ensure!(
+                root.tag_name().name() == "smilText"
+                    && matches!(
+                        root.tag_name().namespace(),
+                        None | Some("http://www.w3.org/ns/SMIL" | "http://www.w3.org/ns/smil")
+                    ),
+                "expected standalone smilText"
+            );
+            let styles = Styles::default();
+            let style = styles.resolve(root, self.style, 0)?;
+            let mut text = Text::empty(style);
+            text.visit(root, &styles, style, 0)?;
+            let intrinsic = match root.attribute("dur") {
+                Some("indefinite") => Tick::MAX,
+                Some(value) => clock(value)?,
+                None => 0,
+            };
+            (text, intrinsic)
+        } else {
+            let style = Style {
+                preserve: true,
+                ..self.style
+            };
+            let mut text = Text::empty(style);
+            text.push(&data.replace("\r\n", "\n").replace('\r', "\n"), style);
+            (text, 0)
+        };
+        let duration = self.duration.unwrap_or(intrinsic);
+        text.duration = duration;
+        text.set_duration(Some(duration), view);
+        // The playlist controls the active interval. clipBegin only trims
+        // the source timeline, never the host's explicitly authored dur.
+        let source_end = if intrinsic == 0 && self.duration.is_some() {
+            Tick::MAX
+        } else {
+            intrinsic
+        };
+        Ok((text, source_end))
+    }
+}
+
 impl Text {
-    pub fn parse(n: Node, styles: &Styles) -> Result<Self> {
+    fn style(n: Node, styles: &Styles) -> Result<Style> {
         let base = match n
             .attribute("region")
             .and_then(|key| styles.regions.get(key))
@@ -262,13 +355,21 @@ impl Text {
             Some(node) => styles.resolve(*node, Style::default(), 0)?,
             None => Style::default(),
         };
-        let style = styles.resolve(n, base, 0)?;
-        let mut text = Self {
+        styles.resolve(n, base, 0)
+    }
+
+    fn empty(style: Style) -> Self {
+        Self {
             style,
             fragments: vec![Fragment::default()],
             at_space: true,
             duration: 0,
-        };
+        }
+    }
+
+    pub fn parse(n: Node, styles: &Styles) -> Result<Self> {
+        let style = Self::style(n, styles)?;
+        let mut text = Self::empty(style);
         text.visit(n, styles, style, 0)?;
         text.duration = text.fragments.last().unwrap().at;
         Ok(text)
@@ -581,6 +682,61 @@ mod tests {
         assert_eq!(next, Some(500));
         assert_eq!(at(3500).0.text, "Closed\nSee you tomorrow");
         assert_eq!(at(3500).1, None);
+    }
+
+    #[test]
+    fn external_plain_text_preserves_lines_and_inherits_region_style() {
+        let doc=Document::parse(r#"<root><layout><region id="menu" textColor="red" textFontSize="28px"/></layout><text region="menu" textFontSize="150%"/></root>"#).unwrap();
+        let root = doc.root_element();
+        let mut styles = Styles::default();
+        styles.regions(root.first_element_child().unwrap());
+        let external = External::new(
+            root.last_element_child().unwrap(),
+            &styles,
+            Some(5000),
+            &url::Url::parse("file:///menu.txt").unwrap(),
+        )
+        .unwrap();
+        let (text, _) = external
+            .decode(
+                "\u{feff}Soup  $4\r\n<salad> & tea\rLunch",
+                egui::vec2(800., 450.),
+            )
+            .unwrap();
+        let (job, wake) = text.job(0, 800., 1.);
+        assert_eq!(job.text, "Soup  $4\n<salad> & tea\nLunch");
+        assert_eq!(job.sections[0].format.font_id.size, 42.);
+        assert_eq!(job.sections[0].format.color, Color32::RED);
+        assert_eq!(wake, None);
+    }
+
+    #[test]
+    fn external_timed_text_preserves_intrinsic_time_and_nested_cues() {
+        let doc = Document::parse("<textstream/>").unwrap();
+        let external = External::new(
+            doc.root_element(),
+            &Styles::default(),
+            Some(8000),
+            &url::Url::parse("file:///track.smil").unwrap(),
+        )
+        .unwrap();
+        let view = egui::vec2(800., 450.);
+        let (text,end)=external.decode(r#"<smilText xmlns="http://www.w3.org/ns/SMIL" version="3.0" baseProfile="smilText" dur="4s" textMode="replace">Tea<tev next="1s"/><span textColor="blue">Soda</span><clear begin="2s"/>Water</smilText>"#,view).unwrap();
+        assert_eq!(end, 4000);
+        assert_eq!(text.job(999, 800., 1.).0.text, "Tea");
+        let (job, next) = text.job(1000, 800., 1.);
+        assert_eq!(job.text, "Soda");
+        assert_eq!(job.sections[0].format.color, Color32::BLUE);
+        assert_eq!(next, Some(1000));
+        assert_eq!(text.job(2000, 800., 1.).0.text, "Water");
+        for invalid in [
+            "<smil/>",
+            "<smilText xmlns='urn:other'/>",
+            "<smilText dur='oops'/>",
+            "<smilText><script/></smilText>",
+        ] {
+            assert!(external.decode(invalid, view).is_err());
+        }
     }
 
     #[test]
