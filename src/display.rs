@@ -1,5 +1,6 @@
 //! The presentation owns the native window. Decoders publish only their latest frame.
 mod alpha;
+mod clip;
 mod composite;
 mod input;
 #[cfg(target_os = "macos")]
@@ -650,7 +651,9 @@ impl Presentation {
             if !surface.is_positive() {
                 continue;
             }
-            for visible in draw.visible_rects(surface) {
+            let mut layer = clip::Layer::default();
+            for window in draw.windows(surface) {
+                let visible = window.bounds;
                 let mut painter = painter.with_clip_rect(visible);
 
                 let bounds = match content {
@@ -662,19 +665,21 @@ impl Presentation {
                                 shader.paint(
                                     &painter,
                                     self.textures[*slot].native,
-                                    image,
-                                    uv,
+                                    (image, uv),
+                                    window.edge,
                                     region.chroma,
                                     opacity,
                                 );
                             } else {
                                 painter.set_opacity(opacity);
-                                painter.image(
-                                    self.textures[*slot].id,
-                                    image,
-                                    uv,
-                                    egui::Color32::WHITE,
-                                );
+                                layer.paint(&painter, surface, window, || {
+                                    egui::Shape::image(
+                                        self.textures[*slot].id,
+                                        image,
+                                        uv,
+                                        egui::Color32::WHITE,
+                                    )
+                                });
                             }
                         }
                         rect
@@ -685,7 +690,9 @@ impl Presentation {
                             * media_alpha
                             * region.chroma.factor([c.r(), c.g(), c.b()]);
                         painter.set_opacity(opacity);
-                        painter.rect_filled(rect, 0., c);
+                        layer.paint(&painter, surface, window, || {
+                            egui::Shape::rect_filled(rect, 0., c)
+                        });
                         rect
                     }
                     Content::Text(text) => {
@@ -701,33 +708,35 @@ impl Presentation {
                                 region,
                             )
                         });
-                        painter.add(shape.clone());
+                        layer.paint(&painter, surface, window, || shape.clone());
                         *bounds
                     }
                 }
                 .intersect(clip);
                 if interactive && bounds.is_positive() {
                     let visible = bounds.intersect(visible);
-                    let captures = pointer.filter(|p| visible.contains(*p)).is_some_and(|pos| {
-                        region.sensitivity.captures(|| match content {
-                            Content::Brush(color) => {
-                                opacity * f32::from(brush.unwrap_or(*color).a()) / 255.
-                            }
-                            Content::Texture(slot) => {
-                                let t = &self.textures[*slot];
-                                let Some((image, uv)) = texture else {
-                                    return 0.;
-                                };
-                                opacity
-                                    * t.hit_sample.as_ref().map_or(1., |s| {
-                                        alpha::texture(s, t.size, image, uv, pos, region.chroma)
-                                    })
-                            }
-                            Content::Text(_) => caption.as_ref().map_or(0., |(_, shape)| {
-                                draw.opacity * alpha::caption(ui.ctx(), shape, pos)
-                            }),
-                        })
-                    });
+                    let captures = pointer
+                        .filter(|p| bounds.contains(*p) && window.contains(*p))
+                        .is_some_and(|pos| {
+                            region.sensitivity.captures(|| match content {
+                                Content::Brush(color) => {
+                                    opacity * f32::from(brush.unwrap_or(*color).a()) / 255.
+                                }
+                                Content::Texture(slot) => {
+                                    let t = &self.textures[*slot];
+                                    let Some((image, uv)) = texture else {
+                                        return 0.;
+                                    };
+                                    opacity
+                                        * t.hit_sample.as_ref().map_or(1., |s| {
+                                            alpha::texture(s, t.size, image, uv, pos, region.chroma)
+                                        })
+                                }
+                                Content::Text(_) => caption.as_ref().map_or(0., |(_, shape)| {
+                                    draw.opacity * alpha::caption(ui.ctx(), shape, pos)
+                                }),
+                            })
+                        });
                     hits.push(Hit {
                         node: (!matches!(visual.paused, Some((Pause::Disable, _))))
                             .then_some(visual.node),

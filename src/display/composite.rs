@@ -11,11 +11,14 @@ use std::sync::Arc;
 
 const VERTEX: &str = r#"
 uniform vec4 crop;
+uniform vec3 edge;
+out float distanceToEdge;
 out vec2 uv;
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
     gl_Position = vec4(corner.x*2.0-1.0, 1.0-corner.y*2.0, 0.0, 1.0);
     uv = mix(crop.xy, crop.zw, corner);
+    distanceToEdge = dot(edge,vec3(corner,1.0));
 }
 "#;
 
@@ -24,6 +27,7 @@ uniform sampler2D media;
 uniform vec4 key;
 uniform vec4 tolerance;
 in vec2 uv;
+in float distanceToEdge;
 out vec4 color;
 vec4 keyed(ivec2 coord, ivec2 size) {
     vec4 texel = texelFetch(media,clamp(coord,ivec2(0),size-1),0);
@@ -33,6 +37,7 @@ vec4 keyed(ivec2 coord, ivec2 size) {
     return vec4(texel.rgb*alpha,alpha);
 }
 void main() {
+    if (distanceToEdge < 0.0) discard;
     if (key.a >= 1.0) {
         vec4 texel = texture(media,uv);
         color = vec4(texel.rgb,1.0) * (texel.a*tolerance.a);
@@ -53,6 +58,7 @@ pub(super) struct Shader {
     program: glow::Program,
     vao: glow::VertexArray,
     crop: glow::UniformLocation,
+    edge: glow::UniformLocation,
     key: glow::UniformLocation,
     tolerance: glow::UniformLocation,
 }
@@ -96,6 +102,7 @@ impl Shader {
                 Ok(Self {
                     program,
                     crop: uniform("crop")?,
+                    edge: uniform("edge")?,
                     key: uniform("key")?,
                     tolerance: uniform("tolerance")?,
                     vao: gl.create_vertex_array().map_err(anyhow::Error::msg)?,
@@ -120,8 +127,8 @@ impl Shader {
         self,
         painter: &egui::Painter,
         texture: glow::Texture,
-        image: egui::Rect,
-        uv: egui::Rect,
+        (image, uv): (egui::Rect, egui::Rect),
+        edge: Option<crate::transition::Edge>,
         chroma: Chroma,
         opacity: f32,
     ) {
@@ -131,6 +138,7 @@ impl Shader {
         if !rect.is_positive() || opacity <= 0. {
             return;
         }
+        let [x, y, d] = edge.map_or([0., 0., 1.], |e| e.equation(rect));
         let coord = |p| uv.lerp_inside((p - image.min) / image.size());
         let lo = coord(rect.min);
         let hi = coord(rect.max);
@@ -148,6 +156,7 @@ impl Shader {
                     gl.bind_vertex_array(Some(self.vao));
                     gl.active_texture(glow::TEXTURE0);
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    gl.uniform_3_f32(Some(&self.edge), x, y, d);
                     gl.uniform_4_f32(Some(&self.crop), lo.x, lo.y, hi.x, hi.y);
                     gl.uniform_4_f32(Some(&self.key), r, g, b, k);
                     gl.uniform_4_f32(Some(&self.tolerance), tr, tg, tb, opacity);

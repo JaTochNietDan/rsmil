@@ -1,6 +1,7 @@
 //! SMIL transition classes and presentation-time sampling. No frame timers run
 //! outside the active effect, including for indefinitely displayed stills.
 mod matrix;
+mod sweep;
 use crate::{
     layout::Region,
     timing::{Tick, clock},
@@ -9,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Color32, Rect, vec2};
 use roxmltree::Node;
 use std::{collections::HashMap, time::Instant};
+pub use sweep::{Edge, Window};
 
 #[derive(Clone, Copy, Debug)]
 enum Effect {
@@ -19,6 +21,7 @@ enum Effect {
     Barn { vertical: bool },
     Iris,
     Matrix(&'static matrix::Matrix),
+    Sweep(sweep::Sweep),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,7 +76,9 @@ impl Transition {
                 vertical: subtype != "horizontal",
             }),
             ("irisWipe", "" | "rectangle") => Some(Effect::Iris),
-            _ => matrix::Matrix::find(kind, subtype).map(Effect::Matrix),
+            _ => matrix::Matrix::find(kind, subtype)
+                .map(Effect::Matrix)
+                .or_else(|| sweep::Sweep::parse(kind, subtype).map(Effect::Sweep)),
         };
         let duration = clock(n.attribute("dur").unwrap_or("1s"))?;
         let from = n.attribute("startProgress").unwrap_or("0").parse::<f32>()?;
@@ -169,6 +174,7 @@ pub struct Draw {
     grid: [u16; 2],
     four_box: Option<bool>,
     matrix: Option<u64>,
+    sector: Option<sweep::Sector>,
     outside: bool,
     pub opacity: f32,
     pub color: Option<Color32>,
@@ -182,6 +188,7 @@ impl Default for Draw {
             grid: [1, 1],
             four_box: None,
             matrix: None,
+            sector: None,
             outside: false,
             opacity: 1.,
             color: None,
@@ -191,7 +198,20 @@ impl Default for Draw {
 }
 
 impl Draw {
-    pub fn visible_rects(&self, bounds: Rect) -> impl Iterator<Item = Rect> {
+    pub fn windows(&self, bounds: Rect) -> impl Iterator<Item = Window> {
+        self.visible_rects(bounds).flat_map(move |tile| {
+            let count = self.sector.map_or(1, sweep::Sector::count);
+            (0..count).filter_map(move |i| match self.sector {
+                Some(sector) => sector.window(tile, i),
+                None => Some(Window {
+                    bounds: tile,
+                    edge: None,
+                }),
+            })
+        })
+    }
+
+    pub(crate) fn visible_rects(&self, bounds: Rect) -> impl Iterator<Item = Rect> {
         let [cols, rows] = self.grid;
         let quadrants = if self.four_box.is_some() { 2 } else { 1 };
         let (cols, rows) = (cols * quadrants, rows * quadrants);
@@ -322,6 +342,15 @@ impl Transition {
         draw.outside = self.reverse != out;
         let extent = if self.reverse { 1. - p } else { p };
         match self.effect {
+            Effect::Sweep(pattern) => {
+                if extent <= 0. || extent >= 1. {
+                    draw.grid = [1, 1];
+                    draw.outside ^= extent <= 0.;
+                } else {
+                    draw.sector = Some(pattern.sample(extent, draw.outside));
+                    draw.outside = false;
+                }
+            }
             Effect::Matrix(matrix) => {
                 let mask = matrix.mask(p, self.reverse, out);
                 if mask == 0 || mask == u64::MAX {
