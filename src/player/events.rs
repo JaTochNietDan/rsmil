@@ -23,42 +23,120 @@ struct Observer {
     ended: bool,
 }
 
+// Only unconsumed instances survive. Ordered sets also coalesce equivalent
+// clock values and simultaneous triggers from different sources.
 #[derive(Default)]
+struct Instances {
+    begins: BTreeSet<Tick>,
+    ends: BTreeSet<Tick>,
+    open_end: bool,
+    references: Vec<Reference>,
+}
+
+struct Reference {
+    end: bool,
+    source: usize,
+    point: Point,
+    offset: Tick,
+    published: Option<Tick>,
+}
+
+impl Instances {
+    fn insert(&mut self, end: bool, at: Tick) {
+        if end {
+            self.ends.insert(at);
+        } else {
+            self.begins.insert(at);
+        }
+    }
+
+    fn resolve(&mut self, children: &[Option<Active>]) {
+        for link in &mut self.references {
+            let Some(source) = &children[link.source] else {
+                continue;
+            };
+            if link.published == Some(source.anchor) {
+                continue;
+            }
+            if let Some(at) = source.boundary(matches!(link.point, Point::End), link.offset < 0) {
+                link.published = Some(source.anchor);
+                let times = if link.end {
+                    &mut self.ends
+                } else {
+                    &mut self.begins
+                };
+                times.insert(at.saturating_add(link.offset));
+            }
+        }
+    }
+
+    fn deadline(&self, start: Tick) -> Option<Tick> {
+        self.ends.range(start..).next().copied()
+    }
+}
+
 pub(super) struct Events {
     sources: HashMap<usize, Observer>,
-    pending: BTreeSet<(Tick, usize)>,
-    ends: Vec<(Tick, usize)>,
-    pending_ends: HashMap<usize, Tick>,
+    times: Vec<Instances>,
+    dirty: bool,
+    next: Option<Tick>,
+    limit: Tick,
 }
 
 impl Events {
-    pub fn new(items: &[Item]) -> Self {
-        let mut events = Self::default();
+    pub fn new(items: &[Item], base: Tick, limit: Tick) -> Self {
+        let mut sources = HashMap::<usize, Observer>::new();
+        let mut times = Vec::with_capacity(items.len());
         for (target, item) in items.iter().enumerate() {
-            for (end, time) in [(false, Some(item.begin)), (true, item.end)] {
-                if let Some(Time::Sync {
-                    sibling,
-                    point: Point::Event(event),
-                    offset,
-                }) = time
-                {
-                    events
-                        .sources
-                        .entry(sibling)
-                        .or_default()
-                        .listeners
-                        .push(Listener {
-                            target,
-                            event,
+            let mut instances = Instances::default();
+            for (end, time) in item.times() {
+                match time {
+                    Time::Sync {
+                        sibling,
+                        point: Point::Event(event),
+                        offset,
+                    } => {
+                        sources
+                            .entry(sibling)
+                            .or_default()
+                            .listeners
+                            .push(Listener {
+                                target,
+                                event,
+                                end,
+                                offset,
+                                once: !end && item.restart == Restart::Never,
+                                consumed: false,
+                            });
+                        instances.open_end |= end;
+                    }
+                    Time::Sync {
+                        sibling,
+                        point,
+                        offset,
+                    } => {
+                        instances.references.push(Reference {
+                            source: sibling,
+                            point,
                             end,
                             offset,
-                            once: !end && item.restart == Restart::Never,
-                            consumed: false,
+                            published: None,
                         });
+                        instances.open_end |= end;
+                    }
+                    Time::Indefinite => instances.open_end |= end,
+                    _ => instances.insert(end, time.resolve(base)),
                 }
             }
+            times.push(instances);
         }
-        events
+        Self {
+            sources,
+            times,
+            dirty: true,
+            next: None,
+            limit,
+        }
     }
 
     pub fn observe(&mut self, index: usize, child: &Active, step: &Step, now: Tick) {
@@ -92,84 +170,120 @@ impl Events {
             if fire && !l.consumed {
                 l.consumed = l.once;
                 let at = now.saturating_add(l.offset);
-                if l.end {
-                    self.ends.push((at, l.target));
-                } else {
-                    self.pending.insert((at, l.target));
-                }
+                self.times[l.target].insert(l.end, at);
+                self.dirty = true;
             }
         }
-    }
-
-    // An end event can shorten an active interval. A late end event for an
-    // already finished item must never extend the parent container.
-    pub fn apply_ends(&mut self, children: &mut [Option<Active>]) -> bool {
-        let mut changed = false;
-        for (at, index) in self.ends.drain(..) {
-            if children[index].is_none()
-                && self
-                    .pending
-                    .iter()
-                    .any(|&(start, target)| target == index && start <= at)
-            {
-                self.pending_ends
-                    .entry(index)
-                    .and_modify(|old| *old = (*old).min(at))
-                    .or_insert(at);
-            }
-            if let Some(child) = &mut children[index]
-                && at >= child.anchor
-                && !matches!(child.state, State::Done(_))
-            {
-                child.set_end(at);
-                changed = true;
-            }
-        }
-        changed
     }
 
     pub fn next(&self) -> Option<Tick> {
-        self.pending.first().map(|v| v.0)
+        self.next
     }
 
-    pub fn deliver<'a>(
+    // Re-evaluate in dependency order after an observed event, a scheduled
+    // restart, or a newly discovered media boundary.
+    pub fn bind<'a>(
         &mut self,
         children: &mut [Option<Active<'a>>],
         items: &'a [Item],
-        base: Tick,
-        limit: Tick,
+        order: &[usize],
         now: Tick,
+        boundaries_changed: bool,
     ) -> bool {
+        if !boundaries_changed && !self.dirty && self.next.is_none_or(|t| t > now) {
+            return false;
+        }
+        self.dirty = false;
+        self.next = None;
         let mut changed = false;
-        while self.next().is_some_and(|at| at <= now) {
-            let (at, index) = self.pending.pop_first().unwrap();
-            let item = &items[index];
-            if let Some(current) = &children[index] {
-                let active = at
-                    < current
-                        .boundary(true, false)
-                        .unwrap_or(current.active_end.max(current.earliest_end));
-                if item.restart == Restart::Never
-                    || (item.restart == Restart::WhenNotActive && active)
+        for &i in order {
+            let times = &mut self.times[i];
+            times.resolve(children);
+            let slot = &mut children[i];
+            let item = &items[i];
+            if let Some(child) = slot {
+                if let Some(end) = times.deadline(child.anchor)
+                    && (child.waiting_end || end.max(child.earliest_end) < child.active_end)
+                    && !matches!(child.state, State::Done(_))
                 {
-                    continue;
+                    child.set_end(end);
+                    changed = true;
+                }
+                // An event may precede a previously scheduled first start.
+                if matches!(child.state, State::New)
+                    && child.anchor > now
+                    && times.begins.first().is_some_and(|t| *t < child.anchor)
+                {
+                    times.begins.insert(child.anchor);
+                    *slot = None;
                 }
             }
-            let deadline = match item.end {
-                Some(t) => Active::sync_time(t, base, children),
-                None => Some(Tick::MAX),
-            };
-            let mut child = Active::interval(item, at, deadline.unwrap_or(Tick::MAX), limit);
-            child.waiting_end = deadline.is_none();
-            if let Some(end) = self.pending_ends.remove(&index) {
-                child.set_end(end);
+            while let Some(&at) = times.begins.first() {
+                // A clock-only end list cannot create intervals after its
+                // last end. Do not keep the parent alive for invalid starts.
+                if at >= self.limit
+                    || (item.end.is_some() && !times.open_end && times.deadline(at).is_none())
+                {
+                    times.begins.clear();
+                    break;
+                }
+                if let Some(current) = slot.as_ref() {
+                    if at <= current.anchor {
+                        times.begins.pop_first();
+                        continue;
+                    }
+                    if item.restart == Restart::Never {
+                        if current.anchor <= now {
+                            times.begins.clear();
+                        }
+                        break;
+                    }
+                    if at > now {
+                        if item.restart == Restart::Always
+                            && let Some(current) = slot.as_mut()
+                            && at < current.active_end
+                            && !matches!(current.state, State::Done(_))
+                        {
+                            current.set_end(at);
+                            changed = true;
+                        }
+                        self.next = Some(self.next.map_or(at, |v| v.min(at)));
+                        break;
+                    }
+                    let active = at
+                        < current
+                            .boundary(true, false)
+                            .unwrap_or(current.active_end.max(current.earliest_end));
+                    if item.restart == Restart::WhenNotActive && active {
+                        times.begins.pop_first();
+                        continue;
+                    }
+                    if current.boundary(true, false) == Some(at) {
+                        times.ends.remove(&at);
+                    }
+                }
+                times.begins.pop_first();
+                while times.ends.first().is_some_and(|t| *t < at) {
+                    times.ends.pop_first();
+                }
+                let end = times.deadline(at);
+                if end.is_none() && item.end.is_some() && !times.open_end {
+                    continue;
+                }
+                let mut child = Active::interval(item, at, end.unwrap_or(Tick::MAX), self.limit);
+                child.waiting_end = end.is_none() && item.end.is_some();
+                *slot = Some(child);
+                if let Some(observer) = self.sources.get_mut(&i) {
+                    observer.iteration = None;
+                    observer.ended = false;
+                }
+                changed = true;
             }
-            children[index] = Some(child);
-            if let Some(observer) = self.sources.get_mut(&index) {
-                observer.ended = false;
-                observer.iteration = None;
+            // Past end events cannot terminate a future start. The current
+            // interval already owns its resolved cutoff.
+            while times.ends.first().is_some_and(|&end| end < now) {
+                times.ends.pop_first();
             }
-            changed = true;
         }
         changed
     }

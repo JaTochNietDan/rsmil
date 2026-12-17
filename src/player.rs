@@ -1,6 +1,6 @@
 use crate::playlist::{EndSync, Fill, Item, Kind, MediaType};
 mod events;
-use crate::timing::{Point, Tick, Time};
+use crate::timing::Tick;
 use anyhow::{Context, Result};
 use url::Url;
 pub trait Decoder {
@@ -86,7 +86,13 @@ enum State<'a> {
 impl<'a> Active<'a> {
     pub fn new(item: &'a Item, base: Tick, parent_limit: Tick) -> Self {
         let start = item.begin.resolve(base);
-        let end = item.end.map_or(Tick::MAX, |end| end.resolve(base));
+        let end = item
+            .times()
+            .filter(|(end, _)| *end)
+            .map(|(_, t)| t.resolve(base))
+            .filter(|t| *t >= start)
+            .min()
+            .unwrap_or(if item.end.is_some() { start } else { Tick::MAX });
         Self::interval(item, start, end, parent_limit)
     }
 
@@ -151,25 +157,6 @@ impl<'a> Active<'a> {
         if anticipate { self.forecast } else { None }
     }
 
-    fn sync_time(time: Time, base: Tick, children: &[Option<Self>]) -> Option<Tick> {
-        match time {
-            Time::Indefinite
-            | Time::Sync {
-                point: Point::Event(_),
-                ..
-            } => None,
-            Time::Sync {
-                sibling,
-                point,
-                offset,
-            } => children[sibling]
-                .as_ref()?
-                .boundary(matches!(point, Point::End), offset < 0)
-                .map(|t| t.saturating_add(offset)),
-            _ => Some(time.resolve(base)),
-        }
-    }
-
     fn set_end(&mut self, end: Tick) {
         self.waiting_end = false;
         self.active_end = self.active_end.min(end.max(self.earliest_end));
@@ -177,38 +164,6 @@ impl<'a> Active<'a> {
         if !matches!(self.item.fill, Fill::Freeze | Fill::Hold) {
             self.visual_end = self.active_end.max(self.earliest_end);
         }
-    }
-
-    fn bind(
-        children: &mut [Option<Self>],
-        items: &'a [Item],
-        order: &[usize],
-        base: Tick,
-        limit: Tick,
-    ) -> bool {
-        let mut changed = false;
-        for &i in order {
-            if children[i].as_ref().is_some_and(|c| !c.waiting_end) {
-                continue;
-            }
-            let item = &items[i];
-            let end = match item.end {
-                Some(t) => Self::sync_time(t, base, children),
-                None => Some(Tick::MAX),
-            };
-            if let Some(child) = &mut children[i] {
-                if let Some(end) = end {
-                    child.set_end(end);
-                    changed = true;
-                }
-            } else if let Some(start) = Self::sync_time(item.begin, base, children) {
-                let mut child = Self::interval(item, start, end.unwrap_or(Tick::MAX), limit);
-                child.waiting_end = end.is_none();
-                children[i] = Some(child);
-                changed = true;
-            }
-        }
-        changed
     }
 
     pub fn step(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
@@ -379,19 +334,23 @@ impl<'a> Active<'a> {
                 },
                 Kind::Priority(_) => State::Priority(Default::default()),
                 Kind::Par(items, order) => {
-                    let children = if order.is_empty() {
-                        items
-                            .iter()
-                            .map(|i| Some(Self::new(i, self.start, self.limit)))
-                            .collect()
+                    if order.is_empty() {
+                        State::Par {
+                            children: items
+                                .iter()
+                                .map(|i| Some(Self::new(i, self.start, self.limit)))
+                                .collect(),
+                            events: None,
+                        }
                     } else {
                         let mut children: Vec<_> = items.iter().map(|_| None).collect();
-                        Self::bind(&mut children, items, order, self.start, self.limit);
-                        children
-                    };
-                    State::Par {
-                        children,
-                        events: (!order.is_empty()).then(|| Box::new(events::Events::new(items))),
+                        let mut events =
+                            Box::new(events::Events::new(items, self.start, self.limit));
+                        events.bind(&mut children, items, order, now, true);
+                        State::Par {
+                            children,
+                            events: Some(events),
+                        }
                     }
                 }
             };
@@ -505,11 +464,6 @@ impl<'a> Active<'a> {
                 let Kind::Par(items, order) = &self.item.kind else {
                     unreachable!()
                 };
-                if let Some(events) = events
-                    && events.deliver(children, items, self.start, self.limit, now)
-                {
-                    Self::bind(children, items, order, self.start, self.limit);
-                }
                 let mut wake: Option<Tick> = None;
                 let mut last = self.start;
                 let sync = if self.item.dur.is_some() || self.item.end.is_some() {
@@ -551,15 +505,7 @@ impl<'a> Active<'a> {
                     return Ok(self.complete(end.max(self.start)));
                 }
                 if let Some(events) = events
-                    && events.apply_ends(children)
-                {
-                    Self::bind(children, items, order, self.start, self.limit);
-                    return Ok(Step::Wake(now));
-                }
-                // Natural media and container ends become available at runtime.
-                // Re-enter at this timestamp so a forward reference never costs
-                // an extra timer interval or causes unrelated layers to restart.
-                if boundaries_changed && Self::bind(children, items, order, self.start, self.limit)
+                    && events.bind(children, items, order, now, boundaries_changed)
                 {
                     return Ok(Step::Wake(now));
                 }

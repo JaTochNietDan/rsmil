@@ -946,3 +946,118 @@ fn one_event_can_schedule_both_boundaries_and_never_suppresses_future_delays() {
     assert_eq!(settle(&mut a, &d, 2750), Step::Wake(3000));
     assert_eq!(settle(&mut a, &d, 3000), Step::Done(3000));
 }
+
+#[test]
+fn timing_lists_sort_deduplicate_and_pair_eligible_ends() {
+    let item =
+        parse(r#"<par><video src="ad" begin="6s; 2s; 0s; 2000ms; 4s" end="5s;1s;3s"/></par>"#)
+            .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [0, 1000, 2000, 3000, 4000] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(now + 1000));
+    }
+    assert_eq!(settle(&mut a, &d, 5000), Step::Done(5000));
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn timing_lists_preserve_a_shared_boundary_and_reinitialize_on_loop() {
+    let item =
+        parse(r#"<par dur="4s" repeatCount="2"><video src="ad" begin="0;2" end="2;4"/></par>"#)
+            .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [0, 2000, 4000, 6000] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(now + 2000));
+    }
+    assert_eq!(settle(&mut a, &d, 8000), Step::Done(8000));
+    assert_eq!(d.starts.borrow().len(), 4);
+}
+
+#[test]
+fn scheduled_restarts_apply_policy_and_seek_into_latest_valid_interval() {
+    for (policy, expected) in [("always", 500), ("whenNotActive", 1500), ("never", 1500)] {
+        let item = parse(&format!(
+            r#"<par><video src="ad" begin="0s;1s;3s" dur="2s" restart="{policy}"/></par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        settle(&mut a, &d, 1500);
+        assert_eq!(*d.starts.borrow(), [("file:///demo/ad".into(), expected)]);
+        settle(&mut a, &d, 3000);
+        assert_eq!(
+            d.starts.borrow().len(),
+            if policy == "never" { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn event_can_precede_a_wallclock_and_syncbase_start() {
+    let item=parse(r#"<par>
+        <img src="banner" begin="wallclock(2025-03-02T13:00:04Z); ad.repeat(1)+250ms; ad.end+500ms" dur="0.5s"/>
+        <video src="ad" id="ad" dur="1s" repeatCount="2"/>
+    </par>"#).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 1000),
+        (1000, 1250),
+        (1250, 1750),
+        (1750, 2000),
+        (2000, 2500),
+        (2500, 3000),
+        (3000, 4000),
+        (4000, 4500),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
+    }
+    assert_eq!(settle(&mut a, &d, 4500), Step::Done(4500));
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .filter(|(u, _)| u.ends_with("banner"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn mixed_end_list_chooses_earliest_observed_or_scheduled_end() {
+    let item = parse(
+        r#"<par><img src="label" begin="0;3s" end="5s;clip.repeat(1)+250ms;2s"/>
+        <video src="movie" id="clip" dur="1s" repeatCount="2"/></par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 1000),
+        (1000, 1250),
+        (1250, 2000),
+        (2000, 3000),
+        (3000, 5000),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next));
+    }
+    assert_eq!(settle(&mut a, &d, 5000), Step::Done(5000));
+}
+
+#[test]
+fn lists_validate_each_entry_and_keep_sequence_starts_single() {
+    for xml in [
+        r#"<par><img src="a" begin="1s;;2s"/></par>"#,
+        r#"<par><img src="a" end="1s;missing.begin"/></par>"#,
+        r#"<img src="a" begin="1s;2s"/>"#,
+        r#"<par><img src="a" id="a" begin="0;a.begin"/></par>"#,
+    ] {
+        assert!(parse(xml).is_err(), "{xml}");
+    }
+    let item = parse(r#"<img src="a" begin="1s" end="3s;0.5s;2s"/>"#).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 1000), Step::Wake(2000));
+}

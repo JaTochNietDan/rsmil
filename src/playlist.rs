@@ -123,6 +123,7 @@ pub struct Item {
     pub refresh_seconds: Option<u32>,
     pub begin: Time,
     pub end: Option<Time>,
+    extra_times: Box<[(bool, Time)]>,
     pub dur: Option<Tick>,
     pub repetitions: Option<f64>, // None means indefinite.
     pub repeat_dur: Option<Tick>,
@@ -387,6 +388,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 max: Tick::MAX,
                 begin: Time::Offset(0),
                 end: None,
+                extra_times: Box::default(),
                 dur: None,
                 repetitions: Some(1.),
                 repeat_dur: None,
@@ -423,7 +425,8 @@ fn media_url(n: Node, base: &Url) -> Result<Url> {
 // order for simultaneous starts, endsync IDs, and lookahead.
 fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
     if !items.iter().any(|i| {
-        matches!(i.begin, Time::Sync { .. } | Time::Indefinite)
+        !i.extra_times.is_empty()
+            || matches!(i.begin, Time::Sync { .. } | Time::Indefinite)
             || matches!(i.end, Some(Time::Sync { .. }))
     }) {
         return Ok(Vec::new());
@@ -432,8 +435,8 @@ fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
     let mut remaining = vec![0; items.len()];
     let mut ready = VecDeque::new();
     for (i, item) in items.iter().enumerate() {
-        for time in [Some(item.begin), item.end] {
-            if let Some(Time::Sync { sibling, .. }) = time {
+        for (_, time) in item.times() {
+            if let Time::Sync { sibling, .. } = time {
                 dependents[sibling].push(i);
                 remaining[i] += 1;
             }
@@ -471,16 +474,30 @@ fn item(
     let mut sync = EndSync::Last;
     let name = n.tag_name().name();
     ensure!(depth < 64, "timing tree exceeds 64 levels");
-    let timing = |key| {
-        n.attribute(key)
-            .map(|s| {
-                Time::scoped(s, epoch, siblings).with_context(|| format!("<{name}> {key}={s:?}"))
-            })
-            .transpose()
+    let mut extra_times = Vec::new();
+    let mut timing = |key: &str| -> Result<Option<Time>> {
+        let Some(value) = n.attribute(key) else {
+            return Ok(None);
+        };
+        let mut first = None;
+        for s in value.split(';') {
+            let time = Time::scoped(s, epoch, siblings)
+                .with_context(|| format!("<{name}> {key}={s:?}"))?;
+            if first.is_none() {
+                first = Some(time);
+            } else {
+                ensure!(
+                    key == "end" || siblings.is_some(),
+                    "multiple begin times require a parallel parent"
+                );
+                extra_times.push((key == "end", time));
+            }
+        }
+        Ok(first)
     };
     let begin = timing("begin")?.unwrap_or(Time::Offset(0));
     ensure!(
-        !sequential || matches!(begin, Time::Offset(v) if v >= 0),
+        !sequential || matches!(begin, Time::Offset(v) if v>=0),
         "a seq child needs a nonnegative offset begin; use par for wallclock begins"
     );
     let end = timing("end")?;
@@ -686,6 +703,7 @@ fn item(
         refresh_seconds: None,
         begin,
         end,
+        extra_times: extra_times.into_boxed_slice(),
         dur,
         repetitions,
         repeat_dur,
@@ -694,6 +712,11 @@ fn item(
 }
 
 impl Item {
+    pub fn times(&self) -> impl Iterator<Item = (bool, Time)> + '_ {
+        std::iter::once((false, self.begin))
+            .chain(self.end.map(|t| (true, t)))
+            .chain(self.extra_times.iter().copied())
+    }
     pub fn first_resource(&self) -> Option<&Url> {
         match &self.kind {
             Kind::Priority(_) | Kind::Text { .. } => None,
