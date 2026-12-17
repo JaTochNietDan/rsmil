@@ -51,6 +51,20 @@ fn rgba(bytes: &[u8], size: [usize; 2], uv: Pos2, key: Chroma) -> f32 {
     })
 }
 
+pub(super) fn shaped(image: &egui::ColorImage, mesh: &egui::Mesh, pos: Pos2) -> f32 {
+    let mut alpha = 0.;
+    for [a, _, _, d] in mesh.vertices.as_chunks::<4>().0 {
+        let rect = Rect::from_min_max(a.pos, d.pos);
+        if rect.is_positive() && rect.contains(pos) {
+            let uv = a.uv + (d.uv - a.uv) * ((pos - a.pos) / rect.size());
+            let point = (uv.to_vec2() * Vec2::from(image.size.map(|n| n as f32))).to_pos2();
+            let coverage = bilinear(image.size, point, |i| f32::from(image.pixels[i].a()) / 255.);
+            alpha += coverage * f32::from(a.color.a()) / 255. * (1. - alpha);
+        }
+    }
+    alpha
+}
+
 // egui emits a quad per text background and per glyph. The vertical offset
 // also determines horizontal shear for italics. UVs are in font atlas texels.
 pub(super) fn caption(ctx: &egui::Context, shape: &Shape, pos: Pos2) -> f32 {
@@ -88,6 +102,21 @@ pub(super) fn caption(ctx: &egui::Context, shape: &Shape, pos: Pos2) -> f32 {
 mod tests {
     use super::*;
     use egui::{Color32, pos2, vec2};
+
+    #[test]
+    fn shaped_caption_coverage_combines_texture_and_run_opacity() {
+        let mut image = egui::ColorImage::new([2, 1], Color32::TRANSPARENT);
+        image.pixels[1] = Color32::WHITE;
+        let mut mesh = egui::Mesh::default();
+        mesh.add_rect_with_uv(
+            Rect::from_min_size(pos2(10., 10.), vec2(20., 10.)),
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            Color32::from_white_alpha(128),
+        );
+        assert_eq!(shaped(&image, &mesh, pos2(15., 15.)), 0.);
+        assert!((shaped(&image, &mesh, pos2(20., 15.)) - 64. / 255.).abs() < 0.001);
+        assert!((shaped(&image, &mesh, pos2(25., 15.)) - 128. / 255.).abs() < 0.001);
+    }
 
     #[test]
     fn keying_precedes_alpha_interpolation_and_source_edges_clamp() {

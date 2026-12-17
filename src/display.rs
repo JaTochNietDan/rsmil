@@ -40,6 +40,7 @@ struct State {
 }
 
 struct Caption {
+    cache: Mutex<crate::smil_text::Cache>,
     content: Arc<crate::smil_text::Text>,
     offset: i64,
     frozen: std::sync::OnceLock<i64>,
@@ -166,6 +167,7 @@ impl Display {
             crate::playlist::Inline::Text(content) => Content::Text(Arc::new(Caption {
                 content,
                 offset,
+                cache: Default::default(),
                 frozen: Default::default(),
             })),
         };
@@ -751,8 +753,11 @@ impl Presentation {
                                 &painter,
                                 rect,
                                 scale,
-                                text.elapsed(visual),
-                                text.frozen.get().is_none() && visual.paused.is_none(),
+                                (
+                                    text.elapsed(visual),
+                                    text.frozen.get().is_none() && visual.paused.is_none(),
+                                ),
+                                &mut text.cache.lock().unwrap(),
                                 region,
                             )
                         });
@@ -780,8 +785,16 @@ impl Presentation {
                                             alpha::texture(s, t.size, image, uv, pos, region.chroma)
                                         })
                                 }
-                                Content::Text(_) => caption.as_ref().map_or(0., |(_, shape)| {
-                                    draw.opacity * alpha::caption(ui.ctx(), shape, pos)
+                                Content::Text(text) => caption.as_ref().map_or(0., |(_, shape)| {
+                                    draw.opacity
+                                        * match shape {
+                                            egui::Shape::Mesh(mesh) => alpha::shaped(
+                                                text.cache.lock().unwrap().image(),
+                                                mesh,
+                                                pos,
+                                            ),
+                                            _ => alpha::caption(ui.ctx(), shape, pos),
+                                        }
                                 }),
                             })
                         });

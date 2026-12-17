@@ -1,10 +1,12 @@
 //! Inline and external SMIL text is laid out directly in the presentation viewport.
 //! Store each timed fragment once, even for long running caption tracks.
+mod bidi;
 use crate::{
     layout::parse_color,
     timing::{Tick, clock},
 };
 use anyhow::{Context, Result, bail, ensure};
+pub(crate) use bidi::Cache;
 use eframe::egui::{self, Align, Color32, FontId, Painter, Rect, TextFormat, text::LayoutJob};
 use roxmltree::Node;
 use std::{collections::HashMap, time::Duration};
@@ -84,6 +86,9 @@ struct Style {
     italic: bool,
     mono: bool,
     preserve: bool,
+    rtl: bool,
+    relative: bool,
+    direction: Option<char>,
     align: Align,
     place: Align,
     wrap: bool,
@@ -101,12 +106,29 @@ impl Default for Style {
             italic: false,
             mono: false,
             preserve: false,
+            rtl: false,
+            relative: true,
+            direction: None,
             align: Align::LEFT,
             place: Align::TOP,
             wrap: true,
             mode: Mode::Append,
             conceal: Conceal::default(),
             rate: None,
+        }
+    }
+}
+
+impl Style {
+    fn alignment(self, logical: bool) -> Align {
+        if self.rtl && self.relative != logical {
+            match self.align {
+                Align::Min => Align::Max,
+                Align::Max => Align::Min,
+                Align::Center => Align::Center,
+            }
+        } else {
+            self.align
         }
     }
 }
@@ -185,7 +207,10 @@ impl<'a, 'input> Styles<'a, 'input> {
                 }
                 "textFontFamily" => style.mono = v == "monospace",
                 "textFontStyle" => style.italic = matches!(v, "italic" | "oblique"),
-                "textAlign" => style.align = align(v)?,
+                "textAlign" => {
+                    style.align = align(v)?;
+                    style.relative = matches!(v, "start" | "end");
+                }
                 "textPlace" => style.place = align(v)?,
                 "textWrapOption" => style.wrap = v != "noWrap",
                 "textMode" => {
@@ -198,7 +223,22 @@ impl<'a, 'input> Styles<'a, 'input> {
                         _ => bail!("unsupported text mode {v}"),
                     }
                 }
-                "textWritingMode" if v == "lr-tb" => {}
+                "textWritingMode" => {
+                    style.rtl = match v {
+                        "rl-tb" | "rl" => true,
+                        "lr-tb" | "lr" => false,
+                        _ => bail!("unsupported textWritingMode {v}"),
+                    }
+                }
+                "textDirection" => {
+                    style.direction = Some(match v {
+                        "rtl" => '\u{202b}',
+                        "ltr" => '\u{202a}',
+                        "rtlo" => '\u{202e}',
+                        "ltro" => '\u{202d}',
+                        _ => bail!("invalid textDirection {v}"),
+                    })
+                }
                 "textRate" => {
                     style.rate = if v == "auto" {
                         None
@@ -249,6 +289,7 @@ struct Fragment {
 pub struct Text {
     style: Style,
     fragments: Vec<Fragment>,
+    shaped: bool,
     at_space: bool,
     duration: Tick,
 }
@@ -370,6 +411,7 @@ impl Text {
         Self {
             style,
             fragments: vec![Fragment::default()],
+            shaped: style.rtl,
             at_space: true,
             duration: 0,
         }
@@ -389,7 +431,12 @@ impl Text {
 
     fn travel(&self, view: egui::Vec2, size: egui::Vec2) -> Travel {
         if self.style.mode == Mode::Crawl {
-            Travel::new(view.x, size.x, self.style.align, self.style.conceal)
+            Travel::new(
+                view.x,
+                size.x,
+                self.style.alignment(true),
+                self.style.conceal,
+            )
         } else {
             Travel::new(view.y, size.y, self.style.place, self.style.conceal)
         }
@@ -432,13 +479,17 @@ impl Text {
             return Tick::MAX;
         }
         thread_local! {static MEASURE: egui::Context = egui::Context::default();}
-        let (job, _) = self.job(Tick::MAX, view.x, 1.);
-        let size = MEASURE.with(|ctx| {
-            ctx.begin_pass(Default::default());
-            let size = ctx.fonts(|f| f.layout_job(job)).size();
-            let _ = ctx.end_pass();
-            size
-        });
+        let size = if self.shaped {
+            bidi::measure(self, view.x)
+        } else {
+            let (job, _) = self.job(Tick::MAX, view.x, 1.);
+            MEASURE.with(|ctx| {
+                ctx.begin_pass(Default::default());
+                let size = ctx.fonts(|f| f.layout_job(job)).size();
+                let _ = ctx.end_pass();
+                size
+            })
+        };
         let ms = (self.travel(view, size).distance * 1000. / rate as f32).ceil() as Tick;
         let last = self.fragments.last().unwrap();
         last.at
@@ -554,6 +605,7 @@ impl Text {
         }
         if !text.is_empty() {
             self.at_space = text.ends_with(char::is_whitespace);
+            self.shaped |= style.rtl || style.direction.is_some() || bidi::needed(&text);
             fragment.runs.push(Run { value: text, style });
         }
     }
@@ -616,23 +668,28 @@ impl Text {
         painter: &Painter,
         bounds: Rect,
         scale: f32,
-        elapsed: Tick,
-        running: bool,
+        clock: (Tick, bool),
+        cache: &mut Cache,
         region: crate::layout::Region,
     ) -> (Rect, egui::Shape) {
-        let (job, wake) = self.styled_job(elapsed, bounds.width(), scale, region);
+        let (elapsed, running) = clock;
+        let end = self.fragments.partition_point(|f| f.at <= elapsed.max(0));
+        let wake = self.fragments.get(end).map(|f| f.at - elapsed);
         if running && let Some(ms) = wake {
             painter
                 .ctx()
                 .request_repaint_after(Duration::from_millis(ms as u64));
         }
-        let galley = painter.layout_job(job);
-        let size = galley.size();
-        let align = self.style.align.to_factor();
+        let galley = (!self.shaped)
+            .then(|| painter.layout_job(self.styled_job(elapsed, bounds.width(), scale, region).0));
+        let size = match &galley {
+            Some(g) => g.size(),
+            None => cache.layout(self, end, bounds.width(), scale, painter.ctx()),
+        };
+        let align = self.style.alignment(false).to_factor();
         let mut x = align * bounds.width();
         let mut y = self.style.place.to_factor() * (bounds.height() - size.y);
         if self.style.mode.moving() {
-            let end = self.fragments.partition_point(|f| f.at <= elapsed.max(0));
             let origin = self.fragments[self.fragments[end - 1].first].at;
             let (position, moving) = self.travel(bounds.size(), size).position(
                 elapsed.saturating_sub(origin),
@@ -641,6 +698,11 @@ impl Text {
                 scale,
             );
             if self.style.mode == Mode::Crawl {
+                let position = if self.style.rtl {
+                    bounds.width() - size.x - position
+                } else {
+                    position
+                };
                 x = position + align * size.x;
             } else {
                 y = position;
@@ -656,12 +718,26 @@ impl Text {
             if step > 0 {
                 let overflow = size.y + y - bounds.height();
                 if overflow > 0. {
-                    let rows = galley.rows.partition_point(|r| r.rect.top() < overflow);
-                    let skip = rows
-                        .div_ceil(step)
-                        .saturating_mul(step)
-                        .min(galley.rows.len().saturating_sub(1));
-                    y -= galley.rows.get(skip).map_or(size.y, |r| r.rect.top());
+                    let skip = |n: usize, len: usize| {
+                        n.div_ceil(step)
+                            .saturating_mul(step)
+                            .min(len.saturating_sub(1))
+                    };
+                    y -= match &galley {
+                        Some(g) => g
+                            .rows
+                            .get(skip(
+                                g.rows.partition_point(|r| r.rect.top() < overflow),
+                                g.rows.len(),
+                            ))
+                            .map_or(size.y, |r| r.rect.top()),
+                        None => {
+                            let rows = cache.rows();
+                            rows.get(skip(rows.partition_point(|y| *y < overflow), rows.len()))
+                                .copied()
+                                .unwrap_or(size.y)
+                        }
+                    };
                 }
             }
             if self.style.conceal.trailing && elapsed >= self.duration && self.duration > 0 {
@@ -669,6 +745,10 @@ impl Text {
             }
         }
         let origin = bounds.min + egui::vec2(x, y);
+        let Some(galley) = galley else {
+            let rect = Rect::from_min_size(origin - egui::vec2(align * size.x, 0.), size);
+            return (rect, cache.paint(rect.min, bounds, region));
+        };
         let painted = galley.rect.translate(origin.to_vec2());
         (painted, egui::Shape::galley(origin, galley, self.style.fg))
     }
@@ -862,8 +942,15 @@ mod tests {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 let bounds = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 50.));
                 painter.add(
-                    text.prepare(&painter, bounds, 1., ms, true, Default::default())
-                        .1,
+                    text.prepare(
+                        &painter,
+                        bounds,
+                        1.,
+                        (ms, true),
+                        &mut Cache::default(),
+                        Default::default(),
+                    )
+                    .1,
                 );
             });
             output
