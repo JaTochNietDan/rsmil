@@ -119,6 +119,12 @@ struct Pending {
     asset: Option<crate::cache::SharedAsset>,
 }
 impl Playback for Pending {
+    fn freeze(mut self: Box<Self>) -> Option<Box<dyn Playback>> {
+        if self.media_type == MediaType::Image {
+            return Some(self);
+        }
+        self.playback.take()?.freeze()
+    }
     fn finished(&mut self) -> Result<bool> {
         if self.playback.is_none() {
             let asset = match self.ticket.try_recv() {
@@ -253,7 +259,20 @@ impl Pipeline {
     }
 }
 
+impl Playback for crate::display::Output {
+    fn finished(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
 impl Playback for Pipeline {
+    fn freeze(mut self: Box<Self>) -> Option<Box<dyn Playback>> {
+        if self.media_type == MediaType::Image {
+            // A zero-duration discrete item may still be waiting for preroll.
+            return Some(self);
+        }
+        Some(Box::new(self._output.take()?))
+    }
     fn finished(&mut self) -> Result<bool> {
         while let Ok(msg) = self.events.try_recv() {
             match msg.view() {

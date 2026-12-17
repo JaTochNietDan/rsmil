@@ -34,6 +34,8 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Structure and scheduling | Sequential `body` and `seq`, parallel `par`, and nested containers. Concurrent media share a single presentation surface. |
 | Layout | Flat named regions in a fixed-size root layout. Supports pixel and percentage placement, stacking, background colors, and centered `meet`, `slice`, `fill`, `hidden` and `meetBest` fits. |
 | Timing and synchronization | `begin`, `end`, `dur`, clock offsets, and `wallclock(...)` with local time, UTC, or a numeric offset. Put absolute starts inside a `par`. Supports `repeatDur`, fractional and indefinite `repeatCount`, and natural-duration loops. A fractional first iteration requires a known duration. |
+| Active duration | Clock-based `min` and `max`. A parallel group can end on the first child, the last child, all children, or a named child using `endsync`. |
+| Fill behavior | `fill` and inherited `fillDefault` support `auto`, `remove`, `freeze`, and `hold`. In a sequence, freeze covers the gap before the next item. Hold keeps the layer until the sequence ends. |
 | Media and clipping | `video`, `audio`, and `img` with relative or absolute sources. Supports `clipBegin` and `clipEnd` in normal play time. Late joins and clipping depend on seekable media. |
 | Daily signage schedules | An `excl` can contain ordered `priorityClass` elements with one looping sequence each. Same-day local `wallclock(R/…/P1D)` windows take priority over a final unscheduled loop. The selected sequence starts on entry. Proof-of-play metadata is ignored. |
 | Content control | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |

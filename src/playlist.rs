@@ -5,7 +5,82 @@ use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
 use url::Url;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    Remove,
+    Freeze,
+    Hold,
+}
+
+fn fill_behavior(n: Node) -> Result<Fill> {
+    let inherited = n
+        .ancestors()
+        .filter_map(|a| a.attribute("fillDefault"))
+        .find(|v| *v != "inherit")
+        .unwrap_or("auto");
+    let value = n
+        .attribute("fill")
+        .filter(|v| *v != "default")
+        .unwrap_or(inherited);
+    Ok(match value {
+        "freeze" => Fill::Freeze,
+        "hold" => Fill::Hold,
+        "remove" => Fill::Remove,
+        "auto"
+            if ["dur", "end", "repeatCount", "repeatDur"]
+                .iter()
+                .any(|a| n.has_attribute(*a)) =>
+        {
+            Fill::Remove
+        }
+        "auto" => Fill::Freeze,
+        _ => bail!("unsupported fill behavior {value}"),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EndSync {
+    #[default]
+    Last,
+    First,
+    Child(usize),
+}
+
+fn end_sync(n: Node) -> Result<EndSync> {
+    let Some(value) = n.attribute("endsync") else {
+        return Ok(EndSync::Last);
+    };
+    ensure!(
+        n.tag_name().name() == "par",
+        "endsync requires a parallel container"
+    );
+    match value {
+        "last" | "all" => Ok(EndSync::Last),
+        "first" => Ok(EndSync::First),
+        _ => {
+            let id = value
+                .strip_prefix("id(")
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(value);
+            let index = n
+                .children()
+                .filter(Node::is_element)
+                .position(|c| {
+                    c.attribute("id")
+                        .or_else(|| c.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+                        == Some(id)
+                })
+                .with_context(|| format!("endsync references unknown child {id}"))?;
+            Ok(EndSync::Child(index))
+        }
+    }
+}
+
 pub struct Item {
+    pub fill: Fill,
+    pub end_sync: EndSync,
+    pub min: Tick,
+    pub max: Tick,
     pub refresh_seconds: Option<u32>,
     pub begin: Time,
     pub end: Option<Time>,
@@ -38,6 +113,18 @@ pub enum Kind {
 
 fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
     for a in node.attributes() {
+        if matches!(a.name(), "min" | "max" | "fill" | "fillDefault")
+            && a.namespace().is_none()
+            && allowed.contains(&"dur")
+        {
+            if a.name() == "fillDefault" {
+                ensure!(
+                    matches!(a.value(), "remove" | "freeze" | "hold" | "auto" | "inherit"),
+                    "invalid fillDefault"
+                );
+            }
+            continue;
+        }
         if a.name() == "id"
             && matches!(
                 a.namespace(),
@@ -198,6 +285,10 @@ fn priority_schedule(
         classes.push(Class {
             window,
             sequence: Item {
+                fill: Fill::Remove,
+                end_sync: EndSync::Last,
+                min: 0,
+                max: Tick::MAX,
                 begin: Time::Offset(0),
                 end: None,
                 dur: None,
@@ -259,7 +350,19 @@ fn item(
             .transpose()
             .with_context(|| format!("invalid {key}"))
     };
-    let dur = duration("dur")?;
+    let dur = if n.attribute("dur") == Some("media") {
+        None
+    } else {
+        duration("dur")?
+    };
+    let bound = |key| n.attribute(key).and_then(|v| clock(v).ok());
+    let min = bound("min").unwrap_or(0);
+    let max = bound("max").filter(|m| *m > 0).unwrap_or(Tick::MAX);
+    let (min, max) = if min <= max {
+        (min, max)
+    } else {
+        (0, Tick::MAX)
+    };
     let repeat_dur = duration("repeatDur")?;
     let repetitions = match n.attribute("repeatCount").map(str::trim) {
         None if repeat_dur.is_none() => Some(1.),
@@ -366,7 +469,10 @@ fn item(
             matches!(name, "body" | "seq" | "par"),
             "unsupported element <{name}>"
         );
-        attributes(n, &["begin", "end", "dur", "repeatCount", "repeatDur"])?;
+        attributes(
+            n,
+            &["begin", "end", "dur", "repeatCount", "repeatDur", "endsync"],
+        )?;
         let mut children = Vec::new();
         for c in n.children().filter(Node::is_element) {
             ensure!(
@@ -383,6 +489,10 @@ fn item(
         }
     };
     Ok(Item {
+        min,
+        max,
+        fill: fill_behavior(n)?,
+        end_sync: end_sync(n)?,
         refresh_seconds: None,
         begin,
         end,

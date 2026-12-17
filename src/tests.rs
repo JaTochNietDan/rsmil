@@ -11,6 +11,9 @@ struct Fake {
 }
 struct Handle(Rc<Cell<bool>>);
 impl Playback for Handle {
+    fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
+        Some(self)
+    }
     fn finished(&mut self) -> Result<bool> {
         Ok(self.0.get())
     }
@@ -345,4 +348,109 @@ fn implicit_sequence_repeats_after_natural_eof() {
     assert_eq!(active.step(6000, &decoder).unwrap(), Step::Wake(7000));
     assert_eq!(active.step(7000, &decoder).unwrap(), Step::Done(7000));
     assert_eq!(decoder.starts.borrow().len(), 4);
+}
+
+#[test]
+fn parallel_group_end_rules_respect_the_selected_child_and_explicit_duration() {
+    for (rule, end) in [
+        ("first", 1000),
+        ("middle", 2000),
+        ("id(middle)", 2000),
+        ("last", 3000),
+        ("all", 3000),
+    ] {
+        let item = parse(&format!(
+            r#"<par endsync="{rule}">
+          <video src="long" dur="3s"/>
+          <img src="mid" xml:id="middle" dur="2s"/>
+          <audio src="short" dur="1s"/>
+        </par><video src="next" dur="5s"/>"#
+        ))
+        .unwrap();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        let decoder = Fake::default();
+        assert_eq!(active.step(0, &decoder).unwrap(), Step::Wake(1000));
+        assert_eq!(active.step(end, &decoder).unwrap(), Step::Wake(end + 5000));
+        assert_eq!(
+            decoder.starts.borrow().last().unwrap().0,
+            "file:///demo/next"
+        );
+    }
+    let item = parse(
+        r#"<par endsync="first" dur="4s"><img src="a" dur="1s"/><img src="b" dur="3s"/></par>"#,
+    )
+    .unwrap();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    let decoder = Fake::default();
+    assert_eq!(active.step(1000, &decoder).unwrap(), Step::Wake(3000));
+    assert_eq!(active.step(3000, &decoder).unwrap(), Step::Wake(4000));
+    assert!(parse(r#"<par endsync="missing"><img src="a"/></par>"#).is_err());
+}
+
+#[test]
+fn freeze_bridges_a_sequence_gap_and_hold_survives_the_next_start() {
+    for (fill, gap_count, next_count) in [("remove", 0, 1), ("freeze", 1, 1), ("hold", 1, 2)] {
+        let item = parse(&format!(
+            r#"<seq fillDefault="{fill}">
+            <img src="a" dur="1s"/><video src="b" begin="1s" dur="2s"/>
+        </seq>"#
+        ))
+        .unwrap();
+        let decoder = Fake::default();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        let count = || Rc::strong_count(&decoder.eof) - 1;
+        active.step(0, &decoder).unwrap();
+        assert_eq!(count(), 1);
+        assert_eq!(active.step(1000, &decoder).unwrap(), Step::Wake(2000));
+        assert_eq!(count(), gap_count);
+        active.step(2000, &decoder).unwrap();
+        assert_eq!(count(), next_count);
+        assert_eq!(active.step(4000, &decoder).unwrap(), Step::Done(4000));
+        drop(active);
+        assert_eq!(count(), 0);
+    }
+}
+
+#[test]
+fn discrete_background_fills_its_parallel_container() {
+    let item =
+        parse(r#"<par><img src="background"/><video src="motion" dur="3s"/></par>"#).unwrap();
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(active.step(0, &decoder).unwrap(), Step::Wake(3000));
+    assert_eq!(Rc::strong_count(&decoder.eof), 3);
+    assert_eq!(active.step(2000, &decoder).unwrap(), Step::Wake(3000));
+    assert_eq!(Rc::strong_count(&decoder.eof), 3);
+}
+
+#[test]
+fn active_duration_bounds_respect_repeats_and_parent_deadlines() {
+    for (attrs, boundary) in [
+        ("dur='1s' min='3s'", 3000),
+        ("dur='5s' end='1s' min='3s'", 3000),
+        ("dur='2s' repeatCount='indefinite' max='5s'", 5000),
+        ("dur='2s' min='9s' max='1s'", 2000),
+        ("dur='1s' min='20s'", 6000),
+    ] {
+        let item = parse(&format!(
+            "<par dur='6s'><seq><video src='a' {attrs}/><video src='b'/></seq></par>"
+        ))
+        .unwrap();
+        let decoder = Fake::default();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        active.step(0, &decoder).unwrap();
+        active.step(boundary - 1, &decoder).unwrap();
+        assert!(
+            decoder
+                .starts
+                .borrow()
+                .iter()
+                .all(|(url, _)| url.ends_with("/a"))
+        );
+        active.step(boundary, &decoder).unwrap();
+        assert_eq!(
+            decoder.starts.borrow().last().unwrap().0.ends_with("/b"),
+            boundary < 6000
+        );
+    }
 }

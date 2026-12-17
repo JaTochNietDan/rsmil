@@ -1,4 +1,4 @@
-use crate::playlist::{Item, Kind, MediaType};
+use crate::playlist::{EndSync, Fill, Item, Kind, MediaType};
 use crate::timing::Tick;
 use anyhow::{Context, Result};
 use url::Url;
@@ -18,6 +18,10 @@ pub trait Decoder {
 
 pub trait Playback {
     fn finished(&mut self) -> Result<bool>;
+    // Release decoding and audio resources while keeping the last visual layer.
+    fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -31,10 +35,13 @@ pub struct Active<'a> {
     item: &'a Item,
     anchor: Tick,
     active_end: Tick,
+    earliest_end: Tick,
     iteration: u64,
     start: Tick,
     limit: Tick,
     state: State<'a>,
+    held: Vec<Box<dyn Playback>>,
+    gap: Vec<Box<dyn Playback>>,
 }
 
 enum State<'a> {
@@ -67,8 +74,14 @@ impl<'a> Active<'a> {
         let repeat_end = item
             .repeat_dur
             .map_or(Tick::MAX, |d| start.saturating_add(d));
-        let active_end = parent_limit
-            .min(end.max(start))
+        let earliest_end = start.saturating_add(item.min).min(parent_limit);
+        let latest_end = if item.max == Tick::MAX {
+            parent_limit
+        } else {
+            parent_limit.min(start.saturating_add(item.max))
+        };
+        let active_end = latest_end
+            .min(end.max(earliest_end))
             .min(count_end)
             .min(repeat_end);
         let limit = active_end.min(item.dur.map_or(Tick::MAX, |d| start.saturating_add(d)));
@@ -77,44 +90,63 @@ impl<'a> Active<'a> {
             anchor: start,
             iteration: 0,
             active_end,
+            earliest_end,
             start,
             limit,
             state: State::New,
+            held: Vec::new(),
+            gap: Vec::new(),
         }
     }
 
     pub fn step(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
-        match self.advance(now, decoder) {
+        for frames in [&mut self.held, &mut self.gap] {
+            frames.retain_mut(|frame| match frame.finished() {
+                Ok(done) => !done,
+                Err(err) => {
+                    decoder.failed(err);
+                    false
+                }
+            });
+        }
+        let step = match self.advance(now, decoder) {
             Err(err) if matches!(self.item.kind, Kind::Media { .. } | Kind::Prefetch(_)) => {
                 decoder.failed(err);
+                self.state = State::Holding;
                 Ok(self.complete(now))
             }
             result => result,
-        }
+        }?;
+        // min may extend an interval after its last iteration. Already-frozen
+        // frames are retained until the extended end, without restarting media.
+        Ok(match step {
+            Step::Done(t) if now < t => Step::Wake(t),
+            other => other,
+        })
     }
 
     fn advance(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
+        if let State::Done(t) = self.state {
+            return Ok(Step::Done(t));
+        }
         if self.item.repetitions != Some(1.)
             && let Some(period) = self.item.dur
             && period > 0
             && now >= self.limit
         {
             if now >= self.active_end {
-                self.state = State::Done(self.active_end);
-                return Ok(Step::Done(self.active_end));
+                return Ok(self.finish(self.active_end));
             }
             // Compute the current iteration directly, including on a late join or resume.
             let phase = (i128::from(now) - i128::from(self.anchor)) % i128::from(period);
             self.start = now - phase as Tick;
             self.limit = self.active_end.min(self.start.saturating_add(period));
+            self.gap.clear();
+            self.held.clear();
             self.state = State::New;
         }
-        if let State::Done(t) = self.state {
-            return Ok(Step::Done(t));
-        }
         if now >= self.limit {
-            self.state = State::Done(self.limit);
-            return Ok(Step::Done(self.limit));
+            return Ok(self.finish(self.limit));
         }
         if now < self.start {
             return Ok(Step::Wake(self.start.min(self.limit)));
@@ -133,6 +165,10 @@ impl<'a> Active<'a> {
                         && self.item.dur.is_none()
                         && self.item.end.is_none()
                     {
+                        if self.item.fill != Fill::Remove {
+                            self.state =
+                                State::Media(decoder.start(src, 0, None, *media_type, *region)?);
+                        }
                         return Ok(self.complete(self.start));
                     }
                     let late = now.saturating_sub(self.start);
@@ -195,6 +231,9 @@ impl<'a> Active<'a> {
                     let entering = child.is_none();
                     let active =
                         child.get_or_insert_with(|| Box::new(Self::new(item, *cursor, self.limit)));
+                    if now >= active.start {
+                        self.gap.clear();
+                    }
                     match active.step(now, decoder)? {
                         Step::Wake(t) => {
                             if entering
@@ -206,6 +245,11 @@ impl<'a> Active<'a> {
                             return Ok(Step::Wake(t));
                         }
                         Step::Done(t) => {
+                            match item.fill {
+                                Fill::Hold => self.held.append(&mut active.held),
+                                Fill::Freeze => self.gap.append(&mut active.held),
+                                Fill::Remove => {}
+                            }
                             *cursor = t;
                             *index += 1;
                             *child = None;
@@ -223,11 +267,25 @@ impl<'a> Active<'a> {
             State::Par(children) => {
                 let mut wake: Option<Tick> = None;
                 let mut last = self.start;
-                for child in children {
+                let sync = if self.item.dur.is_some() || self.item.end.is_some() {
+                    EndSync::Last
+                } else {
+                    self.item.end_sync
+                };
+                let mut cutoff: Option<Tick> = None;
+                for (index, child) in children.iter_mut().enumerate() {
                     match child.step(now, decoder)? {
                         Step::Wake(t) => wake = Some(wake.map_or(t, |v| v.min(t))),
-                        Step::Done(t) => last = last.max(t),
+                        Step::Done(t) => {
+                            last = last.max(t);
+                            if sync == EndSync::First || sync == EndSync::Child(index) {
+                                cutoff = Some(cutoff.map_or(t, |v| v.min(t)));
+                            }
+                        }
                     }
+                }
+                if let Some(end) = cutoff {
+                    return Ok(self.complete(end.max(self.start)));
                 }
                 if let Some(t) = wake {
                     return Ok(Step::Wake(t));
@@ -238,6 +296,41 @@ impl<'a> Active<'a> {
             State::Done(_) | State::New => unreachable!(),
         };
         Ok(self.complete(natural_end))
+    }
+
+    fn finish(&mut self, end: Tick) -> Step {
+        let end = end.max(self.earliest_end);
+        if self.item.fill == Fill::Remove {
+            self.held.clear();
+        } else {
+            self.collect_frames();
+        }
+        self.gap.clear();
+        self.state = State::Done(end);
+        Step::Done(end)
+    }
+
+    fn collect_frames(&mut self) {
+        self.held.append(&mut self.gap);
+        match std::mem::replace(&mut self.state, State::Holding) {
+            State::Media(player) | State::Frozen { _player: player } => {
+                self.held.extend(player.freeze());
+            }
+            State::Seq {
+                child: Some(mut child),
+                ..
+            } => {
+                child.collect_frames();
+                self.held.append(&mut child.held);
+            }
+            State::Par(children) => {
+                for mut child in children {
+                    child.collect_frames();
+                    self.held.append(&mut child.held);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn complete(&mut self, natural_end: Tick) -> Step {
@@ -254,19 +347,19 @@ impl<'a> Active<'a> {
                         .active_end
                         .min(natural_end.saturating_add((elapsed as f64 * remaining) as Tick));
                 }
+                self.gap.clear();
+                self.held.clear();
                 self.state = State::New;
                 return Step::Wake(natural_end);
             }
-            self.state = State::Done(natural_end);
-            return Step::Done(natural_end);
+            return self.finish(natural_end);
         }
 
         if self.item.dur.is_some() || self.item.end.is_some() {
-            self.state = State::Holding;
+            self.collect_frames();
             Step::Wake(self.limit)
         } else {
-            self.state = State::Done(natural_end);
-            Step::Done(natural_end)
+            self.finish(natural_end)
         }
     }
 }
