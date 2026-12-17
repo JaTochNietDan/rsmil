@@ -78,6 +78,38 @@ impl Travel {
     }
 }
 
+// Lay text out in reading order. The first coordinate follows the line,
+// the second follows successive lines (columns for vertical writing).
+#[derive(Clone, Copy, PartialEq)]
+enum Writing {
+    LrTb,
+    RlTb,
+    TbLr,
+    TbRl,
+}
+
+impl Writing {
+    fn vertical(self) -> bool {
+        matches!(self, Self::TbLr | Self::TbRl)
+    }
+
+    fn axes(self, size: egui::Vec2) -> egui::Vec2 {
+        if self.vertical() {
+            egui::vec2(size.y, size.x)
+        } else {
+            size
+        }
+    }
+
+    fn column(self, extent: f32, offset: f32, thickness: f32) -> f32 {
+        if self == Self::TbRl {
+            extent - offset - thickness
+        } else {
+            offset
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Style {
     size: f32,
@@ -87,7 +119,7 @@ struct Style {
     family: cosmic_text::Family<'static>,
     bold: bool,
     preserve: bool,
-    rtl: bool,
+    writing: Writing,
     relative: bool,
     direction: Option<char>,
     align: Align,
@@ -108,7 +140,7 @@ impl Default for Style {
             family: cosmic_text::Family::SansSerif,
             bold: false,
             preserve: false,
-            rtl: false,
+            writing: Writing::LrTb,
             relative: true,
             direction: None,
             align: Align::LEFT,
@@ -123,7 +155,7 @@ impl Default for Style {
 
 impl Style {
     fn alignment(self, logical: bool) -> Align {
-        if self.rtl && self.relative != logical {
+        if self.writing == Writing::RlTb && self.relative != logical {
             match self.align {
                 Align::Min => Align::Max,
                 Align::Max => Align::Min,
@@ -265,9 +297,11 @@ impl<'a, 'input> Styles<'a, 'input> {
                     }
                 }
                 "textWritingMode" => {
-                    style.rtl = match v {
-                        "rl-tb" | "rl" => true,
-                        "lr-tb" | "lr" => false,
+                    style.writing = match v {
+                        "rl-tb" | "rl" => Writing::RlTb,
+                        "lr-tb" | "lr" => Writing::LrTb,
+                        "tb-lr" => Writing::TbLr,
+                        "tb-rl" => Writing::TbRl,
                         _ => bail!("unsupported textWritingMode {v}"),
                     }
                 }
@@ -452,7 +486,7 @@ impl Text {
         Self {
             style,
             fragments: vec![Fragment::default()],
-            shaped: style.rtl,
+            shaped: style.writing != Writing::LrTb,
             at_space: true,
             duration: 0,
         }
@@ -515,6 +549,7 @@ impl Text {
     }
 
     pub fn motion_duration(&self, view: egui::Vec2) -> Tick {
+        let view = self.style.writing.axes(view);
         let rate = self.style.rate.unwrap_or(40);
         if rate == 0 {
             return Tick::MAX;
@@ -651,7 +686,7 @@ impl Text {
                     style.family,
                     cosmic_text::Family::Name(_) | cosmic_text::Family::Serif
                 )
-                || style.rtl
+                || style.writing == Writing::RlTb
                 || style.direction.is_some()
                 || bidi::needed(&text);
             fragment.runs.push(Run { value: text, style });
@@ -728,26 +763,28 @@ impl Text {
                 .ctx()
                 .request_repaint_after(Duration::from_millis(ms as u64));
         }
+        let writing = self.style.writing;
+        let view = writing.axes(bounds.size());
         let galley = (!self.shaped)
-            .then(|| painter.layout_job(self.styled_job(elapsed, bounds.width(), scale, region).0));
+            .then(|| painter.layout_job(self.styled_job(elapsed, view.x, scale, region).0));
         let size = match &galley {
             Some(g) => g.size(),
-            None => cache.layout(self, end, bounds.width(), scale, painter.ctx()),
+            None => cache.layout(self, end, view.x, scale, painter.ctx()),
         };
         let align = self.style.alignment(false).to_factor();
-        let mut x = align * bounds.width();
-        let mut y = self.style.place.to_factor() * (bounds.height() - size.y);
+        let mut x = align * view.x;
+        let mut y = self.style.place.to_factor() * (view.y - size.y);
         if self.style.mode.moving() {
             let origin = self.fragments[self.fragments[end - 1].first].at;
-            let (position, moving) = self.travel(bounds.size(), size).position(
+            let (position, moving) = self.travel(view, size).position(
                 elapsed.saturating_sub(origin),
                 self.duration,
                 self.style.rate,
                 scale,
             );
             if self.style.mode == Mode::Crawl {
-                let position = if self.style.rtl {
-                    bounds.width() - size.x - position
+                let position = if self.style.writing == Writing::RlTb {
+                    view.x - size.x - position
                 } else {
                     position
                 };
@@ -761,10 +798,10 @@ impl Text {
         } else if self.style.mode == Mode::Jump {
             let step = self.style.rate.unwrap_or(1) as usize;
             if self.style.conceal.initial {
-                y = bounds.height() - size.y;
+                y = view.y - size.y;
             }
             if step > 0 {
-                let overflow = size.y + y - bounds.height();
+                let overflow = size.y + y - view.y;
                 if overflow > 0. {
                     let skip = |n: usize, len: usize| {
                         n.div_ceil(step)
@@ -792,11 +829,12 @@ impl Text {
                 y = -size.y;
             }
         }
-        let origin = bounds.min + egui::vec2(x, y);
         let Some(galley) = galley else {
-            let rect = Rect::from_min_size(origin - egui::vec2(align * size.x, 0.), size);
+            let offset = egui::vec2(x - align * size.x, writing.column(view.y, y, size.y));
+            let rect = Rect::from_min_size(bounds.min + writing.axes(offset), writing.axes(size));
             return (rect, cache.paint(rect.min, bounds, region));
         };
+        let origin = bounds.min + egui::vec2(x, y);
         let painted = galley.rect.translate(origin.to_vec2());
         (painted, egui::Shape::galley(origin, galley, self.style.fg))
     }

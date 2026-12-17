@@ -1,6 +1,6 @@
 //! Shape bidirectional captions and captions that request system typefaces. Keep the font database
 //! shared, but release glyph pixels and GPU storage with the visible caption.
-use super::{Mode, Style, Text};
+use super::{Mode, Style, Text, Writing};
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, SwashImage,
 };
@@ -178,7 +178,11 @@ fn shape(
         for line in run.value.split_inclusive('\n') {
             let part = line.trim_end_matches('\n');
             if start {
-                value.push(if s.rtl { '\u{200f}' } else { '\u{200e}' });
+                value.push(if s.writing == Writing::RlTb {
+                    '\u{200f}'
+                } else {
+                    '\u{200e}'
+                });
             }
             if let Some(c) = s.direction {
                 value.push(c);
@@ -245,9 +249,14 @@ impl Atlas {
             next: 1,
         }
     }
-    fn insert(&mut self, img: SwashImage) -> Option<Slot> {
+    fn insert(&mut self, img: SwashImage, sideways: bool) -> Option<Slot> {
         let p = img.placement;
-        let (w, h) = (p.width as usize, p.height as usize);
+        let (src_w, src_h) = (p.width as usize, p.height as usize);
+        let (w, h) = if sideways {
+            (src_h, src_w)
+        } else {
+            (src_w, src_h)
+        };
         let side = self.image.width();
         if self.x + w + 1 > side {
             self.x = 1;
@@ -275,14 +284,22 @@ impl Atlas {
                 ),
                 SwashContent::SubpixelMask => Color32::from_white_alpha(img.data[4 * i + 1]),
             };
-            self.image.pixels[(self.y + i / w) * side + self.x + i % w] = pixel;
+            // Rotate in the atlas once so clipping and pointer sampling use
+            // the same axis-aligned quads for upright and sideways glyphs.
+            let (x, y) = (i % src_w, i / src_w);
+            let (x, y) = if sideways { (src_h - 1 - y, x) } else { (x, y) };
+            self.image.pixels[(self.y + y) * side + self.x + x] = pixel;
         }
         let pixels =
             Rect::from_min_size(pos2(self.x as f32, self.y as f32), vec2(w as f32, h as f32));
         self.x += w + 1;
         Some(Slot {
             pixels,
-            offset: vec2(p.left as f32, -(p.top as f32)),
+            offset: if sideways {
+                vec2(p.top as f32 - src_h as f32, p.left as f32)
+            } else {
+                vec2(p.left as f32, -(p.top as f32))
+            },
             color,
         })
     }
@@ -303,7 +320,7 @@ impl Raster {
         fonts: &mut FontSystem,
         buffer: &Buffer,
         styles: &[Style],
-        width: f32,
+        size: Vec2,
         side: usize,
         ppp: f32,
     ) -> Option<Self> {
@@ -313,31 +330,46 @@ impl Raster {
         let mut backgrounds = vec![];
         let mut glyphs = vec![];
 
+        let writing = styles[0].writing;
         for line in buffer.layout_runs() {
+            let column = writing.column(size.y, line.line_top, line.line_height);
+            let baseline = line.line_y - line.line_top;
             let align = line
                 .glyphs
                 .first()
                 .map_or(styles[0], |g| styles[g.metadata])
                 .alignment(false);
-            let left = (width - line.line_w) * align.to_factor();
+            let left = (size.x - line.line_w) * align.to_factor();
             for g in line.glyphs {
                 let style = styles[g.metadata];
                 if style.bg.a() > 0 && g.w > 0. {
                     backgrounds.push(Quad {
                         rect: Rect::from_min_size(
-                            pos2(left + g.x, line.line_top),
-                            vec2(g.w, line.line_height),
+                            writing.axes(vec2(left + g.x, column)).to_pos2(),
+                            writing.axes(vec2(g.w, line.line_height)),
                         ),
                         pixels: Rect::from_min_max(pos2(0.5, 0.5), pos2(0.5, 0.5)),
                         tint: style.bg,
                     });
                 }
                 let glyph = g.physical((0., 0.), ppp);
-                let key = glyph.cache_key;
+                let sideways = writing.vertical()
+                    && line
+                        .text
+                        .get(g.start..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|c| {
+                            matches!(
+                                unicode_vo::char_orientation(c),
+                                unicode_vo::Orientation::Rotated
+                                    | unicode_vo::Orientation::TransformedOrRotated
+                            )
+                        });
+                let key = (glyph.cache_key, sideways);
                 if let std::collections::hash_map::Entry::Vacant(entry) = slots.entry(key) {
-                    let slot = match swash.get_image_uncached(fonts, key) {
+                    let slot = match swash.get_image_uncached(fonts, glyph.cache_key) {
                         Some(img) if img.placement.width > 0 && img.placement.height > 0 => {
-                            let slot = atlas.insert(img);
+                            let slot = atlas.insert(img, sideways);
                             if slot.is_none() && ppp > 0.03125 {
                                 return None;
                             }
@@ -348,8 +380,20 @@ impl Raster {
                     entry.insert(slot);
                 }
                 if let Some(slot) = slots[&key] {
-                    let min = pos2(left, line.line_y)
-                        + (vec2(glyph.x as f32, glyph.y as f32) + slot.offset) / ppp;
+                    let pos = vec2(glyph.x as f32, glyph.y as f32) / ppp;
+                    let anchor = if sideways {
+                        pos2(column + line.line_height - baseline - pos.y, left + pos.x)
+                    } else if writing.vertical() {
+                        // Keep East Asian glyphs upright in the column cell.
+                        let inset = (line.line_height - g.w) * 0.5;
+                        pos2(
+                            column + inset + (pos.x - g.x),
+                            left + g.x - inset + baseline + pos.y,
+                        )
+                    } else {
+                        pos2(left, line.line_y) + pos
+                    };
+                    let min = anchor + slot.offset / ppp;
                     glyphs.push(Quad {
                         rect: Rect::from_min_size(min, slot.pixels.size() / ppp),
                         pixels: slot.pixels,
@@ -412,7 +456,7 @@ impl Cache {
         let mut ppp = ctx.pixels_per_point().min(2.);
         // Bound GPU memory even with hundreds of unique, oversized glyphs.
         let raster = loop {
-            if let Some(r) = Raster::new(&mut fonts, &buffer, &styles, size.x, side, ppp) {
+            if let Some(r) = Raster::new(&mut fonts, &buffer, &styles, size, side, ppp) {
                 break r;
             }
             ppp *= 0.5;
@@ -477,6 +521,125 @@ mod tests {
             &Styles::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sideways_glyph_pixels_and_bearings_rotate_clockwise() {
+        let mut image = SwashImage::new();
+        image.placement.width = 2;
+        image.placement.height = 3;
+        image.placement.left = -1;
+        image.placement.top = 5;
+        image.data = vec![1, 2, 3, 4, 5, 6];
+        let mut atlas = Atlas::new(32);
+        let slot = atlas.insert(image, true).unwrap();
+        assert_eq!(slot.pixels.size(), vec2(3., 2.));
+        assert_eq!(slot.offset, vec2(2., -1.));
+        let x = slot.pixels.left() as usize;
+        let y = slot.pixels.top() as usize;
+        let pixels: Vec<_> = (0..6)
+            .map(|i| atlas.image[(x + i % 3, y + i / 3)].a())
+            .collect();
+        assert_eq!(pixels, [5, 3, 1, 6, 4, 2]);
+    }
+
+    fn vertical_frame(text: &Text, view: Vec2, elapsed: i64) -> (Rect, Arc<egui::Mesh>) {
+        let ctx = egui::Context::default();
+        let mut frame = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let bounds = Rect::from_min_size(pos2(10., 15.), view);
+            let (rect, shape) = text.prepare(
+                &painter,
+                bounds,
+                1.,
+                (elapsed, false),
+                &mut Cache::default(),
+                Default::default(),
+            );
+            let egui::Shape::Mesh(mesh) = shape else {
+                panic!("expected shaped vertical text")
+            };
+            frame = Some((rect, mesh));
+        });
+        frame.unwrap()
+    }
+
+    #[test]
+    fn vertical_backgrounds_follow_column_order_and_alignment() {
+        for mode in ["tb-lr", "tb-rl"] {
+            let t = parse(&format!(
+                r#"<smilText textWritingMode="{mode}" textAlign="end" textBackgroundColor="red">A<br/><span textBackgroundColor="blue">B</span></smilText>"#
+            ));
+            let (rect, mesh) = vertical_frame(&t, vec2(300., 180.), 0);
+            let cell = |color| {
+                mesh.vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .find(|q| q[0].color == color)
+                    .map(|[a, _, _, d]| Rect::from_min_max(a.pos, d.pos))
+                    .unwrap()
+            };
+            let a = cell(Color32::RED);
+            let b = cell(Color32::BLUE);
+            assert_eq!(a.left() < b.left(), mode == "tb-lr");
+            if mode == "tb-lr" {
+                assert_eq!(rect.left(), 10.);
+            } else {
+                assert_eq!(rect.right(), 310.);
+            }
+            assert!((a.bottom() - 195.).abs() < 0.01);
+            assert!((b.bottom() - 195.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn vertical_wrap_uses_region_height_and_jump_moves_whole_columns() {
+        let t = parse(
+            r#"<smilText textWritingMode="tb-rl">one two three four five six seven</smilText>"#,
+        );
+        let (short, _) = vertical_frame(&t, vec2(600., 72.), 0);
+        let (tall, _) = vertical_frame(&t, vec2(600., 900.), 0);
+        assert!(short.width() > tall.width());
+        assert!(short.height() <= 72.01);
+        let jump = parse(
+            r#"<smilText textWritingMode="tb-rl" textMode="jump">A<br/>B<tev begin="1s"/><br/>C</smilText>"#,
+        );
+        let (two, _) = vertical_frame(&jump, vec2(50., 100.), 999);
+        let (three, _) = vertical_frame(&jump, vec2(50., 100.), 1000);
+        assert_eq!(two.right(), 60.);
+        assert_eq!(three.right(), 85.);
+        assert_eq!(three.left(), two.left());
+    }
+
+    #[test]
+    fn vertical_crawl_scroll_and_duration_use_the_same_axes() {
+        for mode in ["tb-lr", "tb-rl"] {
+            for motion in ["crawl", "scroll"] {
+                let t = parse(&format!(
+                    r#"<smilText textWritingMode="{mode}" textMode="{motion}" textRate="50" textConceal="both">AB</smilText>"#
+                ));
+                let view = vec2(300., 120.);
+                let (start, _) = vertical_frame(&t, view, 0);
+                let (later, _) = vertical_frame(&t, view, 1000);
+                let seconds = if motion == "crawl" {
+                    assert_eq!(start.top(), 135.);
+                    assert_eq!(later.top(), 85.);
+                    (view.y + start.height()) / 50.
+                } else {
+                    if mode == "tb-rl" {
+                        assert_eq!(start.right(), 10.);
+                        assert_eq!(later.right(), 60.);
+                    } else {
+                        assert_eq!(start.left(), 310.);
+                        assert_eq!(later.left(), 260.);
+                    }
+                    (view.x + start.width()) / 50.
+                };
+                assert!((t.motion_duration(view) as f32 - seconds * 1000.).abs() <= 1.);
+            }
+        }
     }
 
     #[test]
