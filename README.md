@@ -13,7 +13,17 @@ mise install
 mise exec -- cargo run --release --locked
 ```
 
-Choose **Local file → Browse** or **Network URL**, select your SMIL playlist, and click **Play**. For unattended playback, pass the file path or URL directly on the command line.
+Drop a playlist into the launcher, browse for a file, or enter a network URL. Choose **Windowed** or **Full-screen takeover**. Press **Esc** in the presentation or **Stop** in the launcher to finish.
+
+RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover hides the cursor and fills the display. A waiting message appears when there is no visual content.
+
+For unattended playback, pass a file or URL directly to the player.
+
+```sh
+mise exec -- cargo run --release --locked -- --fullscreen path/to/playlist.smil
+```
+
+The player honors the document's timing and repeats. When a finite presentation finishes, the graphical player starts it again as a signage policy. Use `--once` for a single windowed run. Headless playback ends after a finite document unless playlist polling is active. When an initial playlist load fails, continuous mode keeps the screen open and retries every five seconds.
 
 ## SMIL 3.0 compatibility
 
@@ -21,12 +31,13 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 
 | Area | Current support |
 | --- | --- |
-| Structure and scheduling | Sequential `body` and `seq`, parallel `par`, and nested containers. Concurrent visuals use separate windows. A single full-canvas layout region is supported. |
-| Timing and synchronization | `begin`, `end`, `dur`, clock offsets, and `wallclock(...)` with local time, UTC, or a numeric offset. Put absolute starts inside a `par`. Integer and indefinite `repeatCount` require an explicit positive duration. |
+| Structure and scheduling | Sequential `body` and `seq`, parallel `par`, and nested containers. Concurrent media share a single presentation surface. |
+| Layout | Flat named regions in a fixed-size root layout. Supports pixel and percentage placement, stacking, background colors, and centered `meet`, `slice`, `fill`, `hidden` and `meetBest` fits. |
+| Timing and synchronization | `begin`, `end`, `dur`, clock offsets, and `wallclock(...)` with local time, UTC, or a numeric offset. Put absolute starts inside a `par`. Supports `repeatDur`, fractional and indefinite `repeatCount`, and natural-duration loops. A fractional first iteration requires a known duration. |
 | Media and clipping | `video`, `audio`, and `img` with relative or absolute sources. Supports `clipBegin` and `clipEnd` in normal play time. Late joins and clipping depend on seekable media. |
 | Daily signage schedules | An `excl` can contain ordered `priorityClass` elements with one looping sequence each. Same-day local `wallclock(R/…/P1D)` windows take priority over a final unscheduled loop. The selected sequence starts on entry. Proof-of-play metadata is ignored. |
 | Content control | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
-| Outside current coverage | Multi-region layouts, transitions, animation, smilText, linking, state, conditional selection, general exclusive-container arbitration, event and syncbase timing, and fractional repeats. |
+| Outside current coverage | Nested regions, transitions, animation, smilText, linking, state, conditional selection, general exclusive-container arbitration, and event and syncbase timing. |
 
 To check whether a playlist uses the supported syntax before putting it on a screen, run `mise exec -- cargo run --locked -- --check path/to/playlist.smil`.
 

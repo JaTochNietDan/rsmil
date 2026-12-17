@@ -13,7 +13,7 @@ use std::{
 pub fn open() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([550., 390.])
+            .with_inner_size([560., 515.])
             .with_min_inner_size([430., 300.]),
         ..Default::default()
     };
@@ -21,7 +21,15 @@ pub fn open() -> Result<()> {
         "RSMIL Player",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            let mut visuals = egui::Visuals::dark();
+            visuals.selection.bg_fill = Color32::from_rgb(32, 94, 83);
+            visuals.widgets.inactive.bg_fill = Color32::from_rgb(46, 56, 63);
+            cc.egui_ctx.set_visuals(visuals);
+            cc.egui_ctx.style_mut(|style| {
+                style.spacing.item_spacing = egui::vec2(10., 8.);
+                style.spacing.button_padding = egui::vec2(12., 6.);
+                style.spacing.interact_size.y = 28.;
+            });
             Ok(Box::new(Window {
                 cache_size: crate::cache::DEFAULT_CACHE_MIB,
                 ..Default::default()
@@ -33,6 +41,7 @@ pub fn open() -> Result<()> {
 
 enum Event {
     Ready,
+    Retry(String),
     End(String),
 }
 
@@ -46,6 +55,7 @@ impl Session {
     fn start(
         source: OsString,
         refresh: Option<u32>,
+        fullscreen: bool,
         stream: bool,
         cache_size: u32,
         cache_dir: Option<&Path>,
@@ -57,6 +67,9 @@ impl Session {
         }
         if let Some(seconds) = refresh {
             command.arg("--refresh-seconds").arg(seconds.to_string());
+        }
+        if fullscreen {
+            command.arg("--fullscreen");
         }
         if stream {
             command.arg("--stream-media");
@@ -76,6 +89,8 @@ impl Session {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                 if line == "RSMIL_READY" {
                     let _ = sender.send(Event::Ready);
+                } else if let Some(message) = line.strip_prefix("RSMIL_RETRY ") {
+                    let _ = sender.send(Event::Retry(message.to_owned()));
                 } else if !line.trim().is_empty() {
                     detail.push_str(&line);
                     detail.push('\n');
@@ -117,6 +132,7 @@ struct Window {
     stream: bool,
     cache_size: u32,
     cache_dir: Option<PathBuf>,
+    fullscreen: bool,
     network: bool,
     file: Option<PathBuf>,
     url: String,
@@ -143,6 +159,7 @@ impl Window {
                 Refresh::Interval => Some(self.seconds.max(1)),
                 Refresh::Off => Some(0),
             },
+            self.fullscreen,
             self.stream,
             self.cache_size,
             self.cache_dir.as_deref(),
@@ -157,7 +174,14 @@ impl Window {
         };
         for event in session.events.try_iter() {
             match event {
-                Event::Ready => self.status = "Playing".into(),
+                Event::Ready => {
+                    self.error = false;
+                    self.status = "Playing · Esc to stop".into();
+                }
+                Event::Retry(message) => {
+                    self.error = true;
+                    self.status = format!("Retrying in 5 seconds · {message}");
+                }
                 Event::End(text) => session.diagnostics = Some(text),
             }
         }
@@ -198,7 +222,17 @@ impl eframe::App for Window {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading(RichText::new("Open a playlist").size(27.).strong());
+                    ui.heading(RichText::new("RSMIL Player").size(26.).strong());
+                    if !active
+                        && let Some(path) =
+                            ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+                    {
+                        self.network = false;
+                        self.file = Some(path);
+                        self.status.clear();
+                        self.error = false;
+                    }
+                    let mut submit = false;
                     ui.add_space(16.);
                     ui.add_enabled_ui(!active, |ui| {
                         ui.horizontal(|ui| {
@@ -208,11 +242,13 @@ impl eframe::App for Window {
                         ui.add_space(14.);
                         if self.network {
                             ui.label("Playlist URL");
-                            ui.add(
+                            let input = ui.add(
                                 egui::TextEdit::singleline(&mut self.url)
                                     .desired_width(f32::INFINITY)
                                     .hint_text("https://example.com/playlist.smil"),
                             );
+                            submit =
+                                input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         } else {
                             ui.label("Playlist file");
                             ui.horizontal(|ui| {
@@ -230,12 +266,17 @@ impl eframe::App for Window {
                                     .file
                                     .as_ref()
                                     .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| "No file selected".into());
+                                    .unwrap_or_else(|| "Or drop a playlist here".into());
                                 ui.add(egui::Label::new(&name).truncate())
                                     .on_hover_text(&name);
                             });
                         }
                         ui.add_space(8.);
+                        ui.horizontal(|ui| {
+                            ui.label("Display");
+                            ui.selectable_value(&mut self.fullscreen, false, "Windowed");
+                            ui.selectable_value(&mut self.fullscreen, true, "Full-screen takeover");
+                        });
                         ui.horizontal(|ui| {
                             ui.label("Playlist refresh");
                             egui::ComboBox::from_id_salt("refresh")
@@ -271,34 +312,36 @@ impl eframe::App for Window {
                                 );
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label("Disk cache target");
-                            ui.add(
-                                egui::DragValue::new(&mut self.cache_size)
-                                    .range(1..=u32::MAX)
-                                    .suffix(" MiB"),
-                            );
+                        ui.collapsing("Storage and streaming", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Disk cache target");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.cache_size)
+                                        .range(1..=u32::MAX)
+                                        .suffix(" MiB"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Cache folder…").clicked()
+                                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    self.cache_dir = Some(path);
+                                }
+                                if self.cache_dir.is_some() && ui.button("Reset").clicked() {
+                                    self.cache_dir = None;
+                                }
+                                let folder = self.cache_dir.clone().or_else(|| {
+                                    std::env::var_os("RSMIL_CACHE_DIR").map(PathBuf::from)
+                                });
+                                let label = folder
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "System cache folder".into());
+                                ui.add(egui::Label::new(&label).truncate())
+                                    .on_hover_text(label);
+                            });
+
+                            ui.checkbox(&mut self.stream, "Stream media without caching");
                         });
-                        ui.horizontal(|ui| {
-                            if ui.button("Cache folder…").clicked()
-                                && let Some(path) = rfd::FileDialog::new().pick_folder()
-                            {
-                                self.cache_dir = Some(path);
-                            }
-                            if self.cache_dir.is_some() && ui.button("Reset").clicked() {
-                                self.cache_dir = None;
-                            }
-                            let folder = self
-                                .cache_dir
-                                .clone()
-                                .or_else(|| std::env::var_os("RSMIL_CACHE_DIR").map(PathBuf::from));
-                            let label = folder
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "System cache folder".into());
-                            ui.add(egui::Label::new(&label).truncate())
-                                .on_hover_text(label);
-                        });
-                        ui.checkbox(&mut self.stream, "Stream media without caching");
                     });
                     ui.add_space(20.);
                     ui.separator();
@@ -313,12 +356,19 @@ impl eframe::App for Window {
                             .add_enabled(
                                 !active && ready,
                                 egui::Button::new(
-                                    RichText::new("Play").strong().color(Color32::BLACK),
+                                    RichText::new(if self.fullscreen {
+                                        "Start takeover"
+                                    } else {
+                                        "Play"
+                                    })
+                                    .strong()
+                                    .color(Color32::BLACK),
                                 )
                                 .fill(accent)
                                 .min_size([76., 32.].into()),
                             )
                             .clicked()
+                            || (submit && ready && !active)
                         {
                             self.error = false;
                             if let Err(e) = self.play() {
@@ -345,7 +395,11 @@ impl eframe::App for Window {
                         } else {
                             Color32::LIGHT_GRAY
                         },
-                        &self.status,
+                        if self.status.is_empty() {
+                            "Playlists loop until you press Esc or Stop."
+                        } else {
+                            &self.status
+                        },
                     );
                 });
             });

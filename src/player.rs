@@ -12,6 +12,7 @@ pub trait Decoder {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
+        region: crate::layout::Region,
     ) -> Result<Box<dyn Playback>>;
 }
 
@@ -30,6 +31,7 @@ pub struct Active<'a> {
     item: &'a Item,
     anchor: Tick,
     active_end: Tick,
+    iteration: u64,
     start: Tick,
     limit: Tick,
     state: State<'a>,
@@ -56,15 +58,24 @@ impl<'a> Active<'a> {
     pub fn new(item: &'a Item, base: Tick, parent_limit: Tick) -> Self {
         let start = item.begin.resolve(base);
         let end = item.end.map_or(Tick::MAX, |end| end.resolve(base));
-        let duration_end = match (item.dur, item.repetitions) {
-            (Some(d), Some(count)) => start.saturating_add(d.saturating_mul(i64::from(count))),
+        let count_end = match (item.dur, item.repetitions) {
+            (Some(d), Some(count)) if d != Tick::MAX => {
+                start.saturating_add((d as f64 * count) as Tick)
+            }
             _ => Tick::MAX,
         };
-        let active_end = parent_limit.min(end.max(start)).min(duration_end);
+        let repeat_end = item
+            .repeat_dur
+            .map_or(Tick::MAX, |d| start.saturating_add(d));
+        let active_end = parent_limit
+            .min(end.max(start))
+            .min(count_end)
+            .min(repeat_end);
         let limit = active_end.min(item.dur.map_or(Tick::MAX, |d| start.saturating_add(d)));
         Self {
             item,
             anchor: start,
+            iteration: 0,
             active_end,
             start,
             limit,
@@ -83,13 +94,16 @@ impl<'a> Active<'a> {
     }
 
     fn advance(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
-        if self.item.repetitions != Some(1) && now >= self.limit {
+        if self.item.repetitions != Some(1.)
+            && let Some(period) = self.item.dur
+            && period > 0
+            && now >= self.limit
+        {
             if now >= self.active_end {
                 self.state = State::Done(self.active_end);
                 return Ok(Step::Done(self.active_end));
             }
             // Compute the current iteration directly, including on a late join or resume.
-            let period = self.item.dur.expect("validated repeat period");
             let phase = (i128::from(now) - i128::from(self.anchor)) % i128::from(period);
             self.start = now - phase as Tick;
             self.limit = self.active_end.min(self.start.saturating_add(period));
@@ -113,6 +127,7 @@ impl<'a> Active<'a> {
                     clip,
                     clip_end,
                     media_type,
+                    region,
                 } => {
                     if *media_type == MediaType::Image
                         && self.item.dur.is_none()
@@ -134,7 +149,7 @@ impl<'a> Active<'a> {
                     }
                     State::Media(
                         decoder
-                            .start(src, seek, *clip_end, *media_type)
+                            .start(src, seek, *clip_end, *media_type, *region)
                             .with_context(|| format!("opening {src}"))?,
                     )
                 }
@@ -157,7 +172,9 @@ impl<'a> Active<'a> {
                 if !player.finished()? {
                     return Ok(Step::Wake(self.limit));
                 }
-                if self.item.dur.is_some() || self.item.end.is_some() {
+                if self.item.dur.is_some()
+                    || (self.item.end.is_some() && self.item.repetitions == Some(1.))
+                {
                     if let State::Media(player) = std::mem::replace(&mut self.state, State::Holding)
                     {
                         self.state = State::Frozen { _player: player };
@@ -224,6 +241,26 @@ impl<'a> Active<'a> {
     }
 
     fn complete(&mut self, natural_end: Tick) -> Step {
+        // A sequence or stream may only reveal its duration at EOF. Advance from
+        // that boundary and allow the next iteration to have its own duration.
+        if self.item.dur.is_none() && self.item.repetitions != Some(1.) {
+            let elapsed = natural_end.saturating_sub(self.start);
+            self.iteration += 1;
+            let remaining = self.item.repetitions.unwrap_or(f64::INFINITY) - self.iteration as f64;
+            if remaining > 0. && elapsed > 0 && natural_end < self.active_end {
+                self.start = natural_end;
+                if remaining < 1. {
+                    self.limit = self
+                        .active_end
+                        .min(natural_end.saturating_add((elapsed as f64 * remaining) as Tick));
+                }
+                self.state = State::New;
+                return Step::Wake(natural_end);
+            }
+            self.state = State::Done(natural_end);
+            return Step::Done(natural_end);
+        }
+
         if self.item.dur.is_some() || self.item.end.is_some() {
             self.state = State::Holding;
             Step::Wake(self.limit)

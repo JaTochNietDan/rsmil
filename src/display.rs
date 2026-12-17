@@ -1,187 +1,319 @@
-//! A display pipeline has a longer lifetime than the decoders feeding it.
-use anyhow::{Context, Result, bail};
+//! The presentation owns the native window. Decoders publish only their latest frame.
+use anyhow::{Context, Result, ensure};
+use eframe::{
+    egui,
+    glow::{self, HasContext},
+};
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as app;
-use std::{cell::RefCell, rc::Rc, sync::mpsc};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
-#[derive(Clone, Default)]
-pub struct Displays(Rc<RefCell<Vec<Display>>>);
+#[derive(Clone)]
+pub struct Display {
+    ctx: egui::Context,
+    layers: Arc<Mutex<Vec<Weak<Layer>>>>,
+}
 
-impl Displays {
-    pub fn reserve(&self) -> Option<Output> {
-        self.0.borrow_mut().pop().map(|display| Output {
-            display: Some(display),
-            pool: self.clone(),
-        })
+#[derive(Default)]
+struct Layer {
+    region: crate::layout::Region,
+    frame: Mutex<Option<gst::Sample>>,
+}
+
+pub struct Output {
+    layer: Option<Arc<Layer>>,
+    ctx: egui::Context,
+}
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.layer.take();
+        self.ctx.request_repaint();
     }
-    pub fn attach(&self, playbin: &gst::Element, wake: mpsc::SyncSender<()>) -> Result<Output> {
-        let display = match self.0.borrow_mut().pop() {
-            Some(display) => display,
-            None => Display::new(wake)?,
+}
+
+impl Display {
+    pub fn attach(&self, playbin: &gst::Element, region: crate::layout::Region) -> Output {
+        let layer = Arc::new(Layer {
+            region,
+            ..Default::default()
+        });
+        self.layers.lock().unwrap().push(Arc::downgrade(&layer));
+        let target = Arc::downgrade(&layer);
+        let ctx = self.ctx.clone();
+        let publish = move |sample: gst::Sample| {
+            let target = target.upgrade().ok_or(gst::FlowError::Flushing)?;
+            *target.frame.lock().unwrap() = Some(sample);
+            ctx.request_repaint();
+            Ok(gst::FlowSuccess::Ok)
         };
-        let frames = display.source.clone();
-        let still = frames.clone();
-        // The decoder schedules delivery. The persistent display timestamps frames on arrival.
+        let still = publish.clone();
         let sink = app::AppSink::builder()
-            .caps(&gst::Caps::builder("video/x-raw").build())
+            .caps(
+                &gst::Caps::builder("video/x-raw")
+                    .field("format", "RGBA")
+                    .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+                    .build(),
+            )
             .max_buffers(1)
             .enable_last_sample(false)
             .callbacks(
                 app::AppSinkCallbacks::builder()
-                    .new_sample(move |s| {
-                        forward_frame(&frames, s.pull_sample().map_err(|_| gst::FlowError::Eos)?)
-                    })
-                    .new_preroll(move |s| {
-                        forward_frame(&still, s.pull_preroll().map_err(|_| gst::FlowError::Eos)?)
-                    })
+                    .new_preroll(move |s| still(s.pull_preroll().map_err(|_| gst::FlowError::Eos)?))
+                    .new_sample(move |s| publish(s.pull_sample().map_err(|_| gst::FlowError::Eos)?))
                     .build(),
             )
             .build();
         playbin.set_property("video-sink", sink);
-        Ok(Output {
-            display: Some(display),
-            pool: self.clone(),
+        Output {
+            layer: Some(layer),
+            ctx: self.ctx.clone(),
+        }
+    }
+}
+
+struct Texture {
+    native: glow::Texture,
+    id: egui::TextureId,
+    size: [i32; 2],
+    owner: Weak<Layer>,
+}
+
+impl Texture {
+    fn new(frame: &mut eframe::Frame) -> Result<Self> {
+        let gl = frame.gl().context("OpenGL unavailable")?;
+        // The UI thread owns the current context. eframe takes ownership of the texture.
+        let native = unsafe {
+            let texture = gl.create_texture().map_err(anyhow::Error::msg)?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, filter, glow::LINEAR as i32);
+            }
+            for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            texture
+        };
+        Ok(Self {
+            native,
+            id: frame.register_native_glow_texture(native),
+            size: [0, 0],
+            owner: Weak::new(),
         })
     }
 
-    // Called after all simultaneous stops and starts have been processed. Windows that
-    // found no successor should disappear (e.g. during a scheduled blank interval).
-    pub fn close_unused(&self) {
-        self.0.borrow_mut().clear();
-    }
-}
-
-fn forward_frame(
-    source: &app::AppSrc,
-    mut sample: gst::Sample,
-) -> Result<gst::FlowSuccess, gst::FlowError> {
-    // PTS and DTS belong to the clip, including any seek offset. A new buffer
-    // header retains the decoded pixel memory without changing the decoder's copy.
-    let mut buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
-    let header = buffer.make_mut();
-    header.set_pts(None);
-    header.set_dts(None);
-    sample.make_mut().set_buffer(Some(&buffer));
-    source.push_sample(&sample)
-}
-
-pub struct Output {
-    display: Option<Display>,
-    pool: Displays,
-}
-
-impl Output {
-    pub fn check(&mut self) -> Result<()> {
-        if let Some(d) = &self.display
-            && let Ok(message) = d.errors.try_recv()
-        {
-            self.display.take();
-            bail!("presentation window: {message}");
+    fn upload(&mut self, gl: &glow::Context, sample: &gst::Sample) -> Result<()> {
+        let caps = sample
+            .caps()
+            .and_then(|c| c.structure(0))
+            .context("missing frame caps")?;
+        let w = caps.get::<i32>("width")?;
+        let h = caps.get::<i32>("height")?;
+        let pixels = sample
+            .buffer()
+            .context("missing video buffer")?
+            .map_readable()?;
+        ensure!(
+            w > 0 && h > 0 && pixels.len() == w as usize * h as usize * 4,
+            "invalid packed RGBA frame"
+        );
+        // A tightly packed GStreamer RGBA buffer stays mapped throughout the upload.
+        // Reuse GPU storage for all frames of the same size, including across clips.
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.native));
+            let data = glow::PixelUnpackData::Slice(Some(pixels.as_slice()));
+            if self.size != [w, h] {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    w,
+                    h,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    data,
+                );
+                self.size = [w, h];
+            } else {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    data,
+                );
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
         }
         Ok(())
     }
 }
 
-impl Drop for Output {
-    fn drop(&mut self) {
-        if let Some(display) = self.display.take() {
-            self.pool.0.borrow_mut().push(display);
-        }
-    }
+struct Presentation {
+    display: Display,
+    textures: Vec<Texture>,
+    previous: Vec<(usize, crate::layout::Region)>,
+    blank_since: Option<Instant>,
+    fullscreen: bool,
+    finished: std::sync::mpsc::Receiver<Result<()>>,
 }
 
-struct Display {
-    pipeline: gst::Pipeline,
-    source: app::AppSrc,
-    errors: mpsc::Receiver<String>,
-}
-
-impl Display {
-    fn new(wake: mpsc::SyncSender<()>) -> Result<Self> {
-        let pipeline = gst::Pipeline::new();
-        let source = app::AppSrc::builder()
-            .format(gst::Format::Time)
-            .is_live(true)
-            .do_timestamp(true)
-            .max_buffers(2)
-            .max_bytes(0)
-            .leaky_type(app::AppLeakyType::Downstream)
-            .build();
-        let convert = gst::ElementFactory::make("videoconvert").build()?;
-        let sink = gst::ElementFactory::make("autovideosink")
-            .property("sync", false)
-            .build()?;
-        pipeline.add_many([source.upcast_ref(), &convert, &sink])?;
-        gst::Element::link_many([source.upcast_ref(), &convert, &sink])?;
-        let (sender, errors) = mpsc::channel();
-        pipeline
-            .bus()
-            .context("missing presentation bus")?
-            .set_sync_handler(move |_, msg| {
-                if let gst::MessageView::Error(err) = msg.view() {
-                    let _ = sender.send(err.error().to_string());
-                    let _ = wake.try_send(());
-                }
-                gst::BusSyncReply::Drop
-            });
-        let display = Self {
-            pipeline,
-            source,
-            errors,
+impl Presentation {
+    fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) -> Result<()> {
+        let mut layers: Vec<_> = {
+            let mut layers = self.display.layers.lock().unwrap();
+            layers.retain(|l| l.strong_count() > 0);
+            layers.iter().filter_map(Weak::upgrade).collect()
         };
-        display.pipeline.set_state(gst::State::Playing)?;
-        Ok(display)
-    }
-}
-
-impl Drop for Display {
-    fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn consecutive_clips_render_on_one_display_timeline() {
-        gst::init().unwrap();
-        let pipeline = gst::Pipeline::new();
-        let source = app::AppSrc::builder()
-            .format(gst::Format::Time)
-            .is_live(true)
-            .do_timestamp(true)
-            .build();
-        let sink = app::AppSink::builder().sync(false).build();
-        pipeline
-            .add_many([source.upcast_ref::<gst::Element>(), sink.upcast_ref()])
-            .unwrap();
-        source.link(&sink).unwrap();
-        pipeline.set_state(gst::State::Playing).unwrap();
-        let caps = gst::Caps::builder("video/x-raw")
-            .field("format", "RGBA")
-            .field("width", 1)
-            .field("height", 1)
-            .field("framerate", gst::Fraction::new(24, 1))
-            .build();
-        let mut previous = None;
-        for clip_time in [10, 0, 1] {
-            let timestamp = gst::ClockTime::from_seconds(clip_time);
-            let mut buffer = gst::Buffer::with_size(4).unwrap();
-            buffer.get_mut().unwrap().set_pts(timestamp);
-            buffer.get_mut().unwrap().set_dts(timestamp);
-            let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
-            forward_frame(&source, sample).unwrap();
-            let shown = sink
-                .try_pull_sample(gst::ClockTime::from_seconds(2))
-                .expect("frame reached display");
-            let pts = shown.buffer().unwrap().pts().unwrap();
-            assert!(previous.is_none_or(|last| pts >= last));
-            assert_eq!(buffer.pts(), Some(timestamp));
-            previous = Some(pts);
+        let screen = ui.max_rect();
+        layers.sort_by_key(|layer| layer.region.z);
+        let mut ready = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let owner = Arc::downgrade(&layer);
+            let slot = self
+                .textures
+                .iter()
+                .position(|t| t.owner.ptr_eq(&owner))
+                .or_else(|| {
+                    self.textures
+                        .iter()
+                        .position(|t| t.owner.strong_count() == 0)
+                })
+                .unwrap_or(self.textures.len());
+            let sample = layer.frame.lock().unwrap().take();
+            if slot == self.textures.len() {
+                if sample.is_none() {
+                    continue;
+                }
+                self.textures.push(Texture::new(frame)?);
+            }
+            let texture = &mut self.textures[slot];
+            if let Some(sample) = sample {
+                texture.upload(frame.gl().unwrap(), &sample)?;
+                texture.owner = owner;
+            } else if !texture.owner.ptr_eq(&owner) {
+                continue;
+            }
+            ready.push((slot, layer.region));
         }
-        pipeline.set_state(gst::State::Null).unwrap();
+        // Bridge short decoder handoffs with the last frame. A scheduled gap must
+        // still clear a previous creative even if the decoder sends no more events.
+        if ready.is_empty() && !self.previous.is_empty() {
+            let elapsed = self.blank_since.get_or_insert_with(Instant::now).elapsed();
+            let grace = Duration::from_millis(120);
+            if elapsed < grace {
+                ui.ctx().request_repaint_after(grace - elapsed);
+            } else {
+                self.previous.clear();
+            }
+        } else {
+            self.blank_since = None;
+            self.previous = ready;
+        }
+        if let Some((_, region)) = self.previous.first()
+            && let Some(color) = region.backdrop
+        {
+            ui.painter().rect_filled(region.canvas(screen), 0., color);
+        }
+        for &(slot, region) in &self.previous {
+            let texture = &self.textures[slot];
+            let [w, h] = texture.size;
+            let (clip, rect) = region.rects(screen, egui::vec2(w as f32, h as f32));
+            let painter = ui.painter().with_clip_rect(clip);
+            if let Some(color) = region.background {
+                painter.rect_filled(clip, 0., color);
+            }
+            painter.image(
+                texture.id,
+                rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                egui::Color32::WHITE,
+            );
+        }
+        if self.previous.is_empty() {
+            ui.painter().text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Waiting for content",
+                egui::FontId::proportional(18.),
+                egui::Color32::from_gray(138),
+            );
+        }
+        Ok(())
     }
+}
+
+impl eframe::App for Presentation {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0., 0., 0., 1.]
+    }
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.fullscreen {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        if let Ok(result) = self.finished.try_recv() {
+            if let Err(err) = result {
+                eprintln!("{err:#}");
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+            .show(ctx, |ui| {
+                if let Err(err) = self.draw(ui, frame) {
+                    eprintln!("Presentation: {err:#}");
+                }
+            });
+    }
+}
+
+pub fn run(
+    fullscreen: bool,
+    play: impl FnOnce(Display) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([960., 540.])
+        .with_resizable(!fullscreen)
+        .with_decorations(!fullscreen)
+        .with_fullscreen(fullscreen);
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RSMIL Presentation",
+        options,
+        Box::new(move |cc| {
+            let display = Display {
+                ctx: cc.egui_ctx.clone(),
+                layers: Default::default(),
+            };
+            let output = display.clone();
+            let ctx = display.ctx.clone();
+            let (send, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(play(output));
+                ctx.request_repaint();
+            });
+            Ok(Box::new(Presentation {
+                display,
+                textures: Vec::new(),
+                previous: Vec::new(),
+                blank_since: None,
+                fullscreen,
+                finished,
+            }))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("opening presentation: {err}"))
 }

@@ -1,3 +1,4 @@
+use crate::layout::{Layout, Region};
 use crate::timing::{Tick, Time, clock};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -9,7 +10,8 @@ pub struct Item {
     pub begin: Time,
     pub end: Option<Time>,
     pub dur: Option<Tick>,
-    pub repetitions: Option<u32>, // None means indefinite.
+    pub repetitions: Option<f64>, // None means indefinite.
+    pub repeat_dur: Option<Tick>,
     pub kind: Kind,
 }
 
@@ -30,6 +32,7 @@ pub enum Kind {
         clip: Tick,
         clip_end: Option<Tick>,
         media_type: MediaType,
+        region: Region,
     },
 }
 
@@ -83,7 +86,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
     let mut body = None;
     let mut refresh_seconds = None;
     let mut saw_head = false;
-    let mut saw_layout = false;
+    let mut layout = None;
     for n in root.children().filter(Node::is_element) {
         ensure!(
             n.tag_name().namespace() == root.tag_name().namespace(),
@@ -99,9 +102,8 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
                         "unexpected head namespace"
                     );
                     if meta.tag_name().name() == "layout" {
-                        ensure!(!saw_layout, "duplicate layout");
-                        single_region(meta, root)?;
-                        saw_layout = true;
+                        ensure!(layout.is_none(), "duplicate layout");
+                        layout = Some(Layout::parse(meta)?);
                         continue;
                     }
                     ensure!(
@@ -133,47 +135,25 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
             name => bail!("unsupported or duplicate <{name}>"),
         }
     }
-    ensure!(
-        saw_layout || !root.descendants().any(|n| n.attribute("region").is_some()),
-        "media region requires a declared layout"
-    );
-    let mut root = item(body.context("missing body")?, base, epoch, false, 0)?;
+    let mut root = item(
+        body.context("missing body")?,
+        base,
+        epoch,
+        false,
+        0,
+        &layout.unwrap_or_default(),
+    )?;
     root.refresh_seconds = refresh_seconds;
     Ok(root)
 }
 
-fn single_region(layout: Node, root: Node) -> Result<()> {
-    let elements: Vec<_> = layout.children().filter(Node::is_element).collect();
-    let [canvas, region] = elements.as_slice() else {
-        bail!("only one full-canvas region is supported")
-    };
-    ensure!(
-        canvas.has_tag_name("root-layout")
-            && region.has_tag_name("region")
-            && canvas.attribute("width").is_some()
-            && canvas.attribute("height").is_some()
-            && ["width", "height"]
-                .iter()
-                .all(|k| canvas.attribute(*k) == region.attribute(*k))
-            && ["left", "top"]
-                .iter()
-                .all(|k| region.attribute(*k).unwrap_or("0") == "0"),
-        "expected one full-canvas region"
-    );
-    let name = region
-        .attribute("regionName")
-        .or_else(|| region.attribute("id"))
-        .context("missing region name")?;
-    ensure!(
-        root.descendants()
-            .filter_map(|n| n.attribute("region"))
-            .all(|r| r == name),
-        "unknown media region"
-    );
-    Ok(())
-}
-
-fn priority_schedule(n: Node, base: &Url, epoch: DateTime<Utc>, depth: usize) -> Result<Kind> {
+fn priority_schedule(
+    n: Node,
+    base: &Url,
+    epoch: DateTime<Utc>,
+    depth: usize,
+    layout: &Layout,
+) -> Result<Kind> {
     use crate::priority::{Class, Schedule, Window};
     let mut classes = Vec::new();
     let mut fallback = false;
@@ -212,7 +192,7 @@ fn priority_schedule(n: Node, base: &Url, epoch: DateTime<Utc>, depth: usize) ->
                 child.tag_name().namespace() == n.tag_name().namespace(),
                 "unexpected priority child namespace"
             );
-            children.push(item(child, base, epoch, true, depth + 3)?);
+            children.push(item(child, base, epoch, true, depth + 3, layout)?);
         }
         ensure!(!children.is_empty(), "empty looping priority sequence");
         classes.push(Class {
@@ -221,7 +201,8 @@ fn priority_schedule(n: Node, base: &Url, epoch: DateTime<Utc>, depth: usize) ->
                 begin: Time::Offset(0),
                 end: None,
                 dur: None,
-                repetitions: Some(1),
+                repetitions: Some(1.),
+                repeat_dur: None,
                 refresh_seconds: None,
                 kind: Kind::Seq(children),
             },
@@ -248,7 +229,14 @@ fn media_url(n: Node, base: &Url) -> Result<Url> {
     Ok(src)
 }
 
-fn item(n: Node, base: &Url, epoch: DateTime<Utc>, sequential: bool, depth: usize) -> Result<Item> {
+fn item(
+    n: Node,
+    base: &Url,
+    epoch: DateTime<Utc>,
+    sequential: bool,
+    depth: usize,
+    layout: &Layout,
+) -> Result<Item> {
     let name = n.tag_name().name();
     ensure!(depth < 64, "timing tree exceeds 64 levels");
     let timing = |key| {
@@ -262,33 +250,31 @@ fn item(n: Node, base: &Url, epoch: DateTime<Utc>, sequential: bool, depth: usiz
         "a seq child needs a nonnegative offset begin; use par for wallclock begins"
     );
     let end = timing("end")?;
-    let dur = n
-        .attribute("dur")
-        .map(|v| {
-            if v == "indefinite" && name == "par" {
-                Ok(Tick::MAX)
-            } else {
-                clock(v)
-            }
-        })
-        .transpose()
-        .context("invalid dur")?;
+    let duration = |key| {
+        n.attribute(key)
+            .map(|v| match v.trim() {
+                "indefinite" => Ok(Tick::MAX),
+                value => clock(value),
+            })
+            .transpose()
+            .with_context(|| format!("invalid {key}"))
+    };
+    let dur = duration("dur")?;
+    let repeat_dur = duration("repeatDur")?;
     let repetitions = match n.attribute("repeatCount").map(str::trim) {
-        None => Some(1),
+        None if repeat_dur.is_none() => Some(1.),
+        None | Some("indefinite") => None,
         Some(value) => {
             ensure!(
-                dur.is_some_and(|d| d > 0),
-                "repeatCount requires an explicit positive dur in this profile"
+                value.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
+                "invalid repeatCount"
             );
-            if value == "indefinite" {
-                None
-            } else {
-                let count = value
-                    .parse::<u32>()
-                    .context("repeatCount must be a positive integer or indefinite")?;
-                ensure!(count > 0, "repeatCount must be positive");
-                Some(count)
-            }
+            let count = value.parse::<f64>()?;
+            ensure!(
+                count.is_finite() && count > 0.,
+                "repeatCount must be positive"
+            );
+            Some(count)
         }
     };
     let media = matches!(name, "audio" | "video" | "img");
@@ -329,10 +315,12 @@ fn item(n: Node, base: &Url, epoch: DateTime<Utc>, sequential: bool, depth: usiz
                 "end",
                 "dur",
                 "repeatCount",
+                "repeatDur",
                 "src",
                 "clipBegin",
                 "clipEnd",
                 "region",
+                "fit",
                 "popName",
                 "popFileName",
                 "popTags",
@@ -363,6 +351,7 @@ fn item(n: Node, base: &Url, epoch: DateTime<Utc>, sequential: bool, depth: usiz
             src,
             clip,
             clip_end,
+            region: layout.resolve(n)?,
             media_type: match name {
                 "audio" => MediaType::Audio,
                 "img" => MediaType::Image,
@@ -371,13 +360,13 @@ fn item(n: Node, base: &Url, epoch: DateTime<Utc>, sequential: bool, depth: usiz
         }
     } else if name == "excl" {
         attributes(n, &["begin", "end", "dur"])?;
-        priority_schedule(n, base, epoch, depth)?
+        priority_schedule(n, base, epoch, depth, layout)?
     } else {
         ensure!(
             matches!(name, "body" | "seq" | "par"),
             "unsupported element <{name}>"
         );
-        attributes(n, &["begin", "end", "dur", "repeatCount"])?;
+        attributes(n, &["begin", "end", "dur", "repeatCount", "repeatDur"])?;
         let mut children = Vec::new();
         for c in n.children().filter(Node::is_element) {
             ensure!(
@@ -385,7 +374,7 @@ fn item(n: Node, base: &Url, epoch: DateTime<Utc>, sequential: bool, depth: usiz
                     && c.tag_name().name() != "body",
                 "unexpected child of <{name}>"
             );
-            children.push(item(c, base, epoch, name != "par", depth + 1)?);
+            children.push(item(c, base, epoch, name != "par", depth + 1, layout)?);
         }
         if name == "par" {
             Kind::Par(children)
@@ -399,6 +388,7 @@ fn item(n: Node, base: &Url, epoch: DateTime<Utc>, sequential: bool, depth: usiz
         end,
         dur,
         repetitions,
+        repeat_dur,
         kind,
     })
 }

@@ -12,25 +12,23 @@ use url::Url;
 #[derive(Clone)]
 pub struct Engine {
     downloads: Option<crate::downloads::Downloads>,
-    headless: bool,
+    display: Option<crate::display::Display>,
     wake: mpsc::SyncSender<()>,
     pub failures: Rc<Cell<usize>>,
-    pub displays: crate::display::Displays,
 }
 
 impl Engine {
     pub fn new(
-        headless: bool,
+        display: Option<crate::display::Display>,
         wake: mpsc::SyncSender<()>,
         cache: Option<crate::cache::Cache>,
     ) -> Result<Self> {
         gst::init().context("initializing GStreamer")?;
         Ok(Self {
             downloads: cache.map(|cache| crate::downloads::Downloads::new(cache, wake.clone())),
-            headless,
+            display,
             wake,
             failures: Rc::new(Cell::new(0)),
-            displays: Default::default(),
         })
     }
 }
@@ -44,7 +42,7 @@ struct Pipeline {
     seek: Tick,
     stop: Option<Tick>,
     live: bool,
-    output: Option<crate::display::Output>,
+    _output: Option<crate::display::Output>,
 }
 
 impl Decoder for Engine {
@@ -72,6 +70,7 @@ impl Decoder for Engine {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
+        region: crate::layout::Region,
     ) -> Result<Box<dyn Playback>> {
         if let Some(d) = &self.downloads
             && src.scheme() != "file"
@@ -81,19 +80,15 @@ impl Decoder for Engine {
                 ticket,
                 engine: self.clone(),
                 media_type,
+                region,
                 seek,
                 stop,
                 started: Instant::now(),
                 playback: None,
                 asset: None,
-                reserved: if !self.headless && media_type != MediaType::Audio {
-                    self.displays.reserve()
-                } else {
-                    None
-                },
             }));
         }
-        self.open(src, seek, stop, media_type)
+        self.open(src, seek, stop, media_type, region)
     }
 }
 
@@ -118,10 +113,10 @@ struct Pending {
     media_type: MediaType,
     seek: Tick,
     stop: Option<Tick>,
+    region: crate::layout::Region,
     started: Instant,
     playback: Option<Box<dyn Playback>>,
     asset: Option<crate::cache::SharedAsset>,
-    reserved: Option<crate::display::Output>,
 }
 impl Playback for Pending {
     fn finished(&mut self) -> Result<bool> {
@@ -140,12 +135,13 @@ impl Playback for Pending {
             if self.stop.is_some_and(|end| seek >= end) {
                 return Ok(true);
             }
-            drop(self.reserved.take());
-            self.playback =
-                Some(
-                    self.engine
-                        .open(&asset.playback_url()?, seek, self.stop, self.media_type)?,
-                );
+            self.playback = Some(self.engine.open(
+                &asset.playback_url()?,
+                seek,
+                self.stop,
+                self.media_type,
+                self.region,
+            )?);
             self.asset = Some(asset);
         }
         self.playback.as_mut().unwrap().finished()
@@ -159,6 +155,7 @@ impl Engine {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
+        region: crate::layout::Region,
     ) -> Result<Box<dyn Playback>> {
         let element = gst::ElementFactory::make("playbin3")
             .property("uri", src.as_str())
@@ -166,7 +163,7 @@ impl Engine {
         if media_type == MediaType::Audio {
             element.set_property_from_str("flags", "audio+soft-volume");
         }
-        if self.headless {
+        if self.display.is_none() {
             for name in ["video-sink", "audio-sink"] {
                 let sink = gst::ElementFactory::make("fakesink")
                     .property("sync", true)
@@ -174,11 +171,11 @@ impl Engine {
                 element.set_property(name, sink);
             }
         }
-        let output = if !self.headless && media_type != MediaType::Audio {
-            Some(self.displays.attach(&element, self.wake.clone())?)
-        } else {
-            None
-        };
+        let output = self
+            .display
+            .as_ref()
+            .filter(|_| media_type != MediaType::Audio)
+            .map(|display| display.attach(&element, region));
         let (sender, events) = mpsc::channel();
         let wake = self.wake.clone();
         element
@@ -206,7 +203,7 @@ impl Engine {
             seek,
             stop,
             live: false,
-            output,
+            _output: output,
         };
         if pipeline.element.set_state(gst::State::Paused)? == gst::StateChangeSuccess::NoPreroll {
             pipeline.live = true;
@@ -258,9 +255,6 @@ impl Pipeline {
 
 impl Playback for Pipeline {
     fn finished(&mut self) -> Result<bool> {
-        if let Some(output) = &mut self.output {
-            output.check()?;
-        }
         while let Ok(msg) = self.events.try_recv() {
             match msg.view() {
                 gst::MessageView::Error(err) => bail!(

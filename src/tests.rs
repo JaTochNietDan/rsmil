@@ -28,6 +28,7 @@ impl Decoder for Fake {
         seek: Tick,
         _: Option<Tick>,
         _: playlist::MediaType,
+        _: crate::layout::Region,
     ) -> Result<Box<dyn Playback>> {
         self.starts.borrow_mut().push((src.to_string(), seek));
         Ok(Box::new(Handle(self.eof.clone())))
@@ -123,7 +124,7 @@ fn parent_deadline_cancels_future_and_active_children() {
 #[test]
 fn rejects_unimplemented_timing() {
     for s in [
-        r#"<video src="a" repeatCount="2"/>"#,
+        r#"<video src="a" repeatCount="0"/>"#,
         r#"<video src="a" begin="wallclock(09:00)"/>"#,
         r#"<video src="a" end="other.end"/>"#,
     ] {
@@ -267,4 +268,81 @@ fn daily_priority_windows_interrupt_and_release_the_fallback() {
     decoder.eof.set(false);
     active.step(86409000, &decoder).unwrap();
     assert_eq!(decoder.starts.borrow().len(), 5);
+}
+
+#[test]
+fn parallel_regions_scale_inside_a_stable_window() {
+    use eframe::egui::{Rect, pos2, vec2};
+    let xml = r#"<smil xmlns="http://www.w3.org/ns/SMIL">
+      <head><layout><root-layout width="1000px" height="500"/>
+        <region xml:id="left" width="50%" fit="meet"/>
+        <region id="right" right="0" width="500px" z-index="2" fit="slice"/>
+      </layout></head>
+      <body><par><img region="left" dur="5s" src="a"/><video region="right" src="b"/></par></body>
+    </smil>"#;
+    let base = Url::parse("file:///show.smil").unwrap();
+    let root = playlist::parse(xml, &base, epoch()).unwrap();
+    let playlist::Kind::Seq(body) = root.kind else {
+        panic!()
+    };
+    let playlist::Kind::Par(children) = &body[0].kind else {
+        panic!()
+    };
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 800.));
+    let media = vec2(800., 400.);
+    let region = |index: usize| {
+        let playlist::Kind::Media { region, .. } = children[index].kind else {
+            panic!()
+        };
+        region
+    };
+    let (left, content) = region(0).rects(screen, media);
+    assert_eq!(left, Rect::from_min_max(pos2(0., 200.), pos2(400., 600.)));
+    assert_eq!(content.size(), vec2(400., 200.));
+    let (right, cropped) = region(1).rects(screen, media);
+    assert_eq!(right.left(), left.right());
+    assert_eq!(cropped.size(), vec2(800., 400.));
+    assert!(region(1).z > region(0).z);
+    assert!(
+        playlist::parse(
+            &xml.replace("region=\"right\"", "region=\"missing\""),
+            &base,
+            epoch()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn fractional_repeats_and_repeat_duration_bound_the_final_iteration() {
+    for attr in [
+        r#"repeatCount="2.5""#,
+        r#"repeatCount="5" repeatDur="5s""#,
+        r#"repeatDur="5s""#,
+    ] {
+        let item = parse(&format!(r#"<video src="a" dur="2s" {attr}/>"#)).unwrap();
+        let decoder = Fake::default();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        assert_eq!(active.step(4500, &decoder).unwrap(), Step::Wake(5000));
+        assert_eq!(decoder.starts.borrow()[0].1, 500);
+        assert_eq!(active.step(5000, &decoder).unwrap(), Step::Done(5000));
+    }
+}
+
+#[test]
+fn implicit_sequence_repeats_after_natural_eof() {
+    let item =
+        parse(r#"<seq repeatCount="2"><video src="a"/><img src="b" dur="1s"/></seq>"#).unwrap();
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    active.step(0, &decoder).unwrap();
+    decoder.eof.set(true);
+    assert_eq!(active.step(2000, &decoder).unwrap(), Step::Wake(3000));
+    decoder.eof.set(false);
+    assert_eq!(active.step(3000, &decoder).unwrap(), Step::Wake(3000));
+    active.step(3000, &decoder).unwrap();
+    decoder.eof.set(true);
+    assert_eq!(active.step(6000, &decoder).unwrap(), Step::Wake(7000));
+    assert_eq!(active.step(7000, &decoder).unwrap(), Step::Done(7000));
+    assert_eq!(decoder.starts.borrow().len(), 4);
 }
