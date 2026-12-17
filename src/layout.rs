@@ -1,5 +1,6 @@
 //! Resolve SMIL layout coordinates independently of the native window size.
 mod alignment;
+mod animation;
 mod pan_zoom;
 use alignment::{Alignment, Points};
 use anyhow::{Context, Result, bail, ensure};
@@ -106,6 +107,7 @@ struct Plane {
 
 pub struct Scene {
     planes: Vec<Plane>,
+    animations: HashMap<roxmltree::NodeId, animation::Styles>,
     crops: HashMap<roxmltree::NodeId, pan_zoom::PanZoom>,
 }
 
@@ -114,6 +116,7 @@ impl Default for Scene {
         Self {
             planes: vec![Plane::default()],
             crops: HashMap::new(),
+            animations: HashMap::new(),
         }
     }
 }
@@ -132,6 +135,17 @@ pub enum Paint {
 }
 
 impl Scene {
+    pub fn animate(
+        &self,
+        visual: &mut crate::transition::Visual,
+    ) -> (Option<Color32>, Option<crate::timing::Tick>) {
+        if let Some(styles) = self.animations.get(&visual.node) {
+            styles.sample(visual.simple_time(), &mut visual.region.media_opacity)
+        } else {
+            (None, None)
+        }
+    }
+
     pub fn project(
         &self,
         visual: crate::transition::Visual,
@@ -205,13 +219,19 @@ fn opacity(node: Node, name: &str) -> Result<Option<f32>> {
     let Some(value) = node.attribute(name).map(str::trim) else {
         return Ok(None);
     };
+    Ok(Some(
+        parse_opacity(value).with_context(|| format!("invalid {name}"))?,
+    ))
+}
+
+fn parse_opacity(value: &str) -> Result<f32> {
     let level = if let Some(percent) = value.strip_suffix('%') {
         percent.parse::<f32>()? / 100.
     } else {
         value.parse::<f32>()?
     };
-    ensure!((0.0..=1.).contains(&level), "invalid {name} {value}");
-    Ok(Some(level))
+    ensure!((0.0..=1.).contains(&level), "invalid opacity {value}");
+    Ok(level)
 }
 
 fn color(node: Node) -> Result<Option<Color32>> {
@@ -460,6 +480,9 @@ impl Layout {
             && let Some(crop) = pan_zoom::PanZoom::parse(n, self.scene.planes[index].crop)?
         {
             self.scene.crops.insert(n.id(), crop);
+        }
+        if let Some(styles) = animation::Styles::parse(n)? {
+            self.scene.animations.insert(n.id(), styles);
         }
         region.media_opacity = opacity(n, "mediaOpacity")?.or(region.media_opacity);
         region.alignment = self.points.resolve(n, region.alignment)?;

@@ -1,8 +1,9 @@
 //! SMIL 3 MediaPanZoom. Resolve the source window before layout, then
 //! trim the destination and texture coordinates together for transparent edges.
 use super::Region;
-use crate::timing::{Tick, clock};
-use anyhow::{Context, Result, bail, ensure};
+use super::animation::Track;
+use crate::timing::Tick;
+use anyhow::{Context, Result, ensure};
 use eframe::egui::{Rect, Vec2, pos2, vec2};
 use roxmltree::Node;
 
@@ -60,169 +61,7 @@ impl Area {
 
 pub(super) struct PanZoom {
     base: Area,
-    motion: Option<Motion>,
-}
-
-struct Motion {
-    begin: Tick,
-    dur: Tick,
-    count: f64,
-    freeze: bool,
-    discrete: bool,
-    frames: Vec<(f64, Area)>,
-}
-
-impl Motion {
-    fn parse(n: Node, base: Area) -> Result<Self> {
-        ensure!(
-            n.has_tag_name("animate")
-                && n.tag_name().namespace() == n.parent_element().unwrap().tag_name().namespace()
-                && n.attribute("attributeName") == Some("panZoom")
-                && !n.children().any(|c| c.is_element()),
-            "expected animate targeting panZoom"
-        );
-        crate::playlist::attributes(
-            n,
-            &[
-                "attributeName",
-                "values",
-                "from",
-                "to",
-                "begin",
-                "dur",
-                "repeatCount",
-                "fill",
-                "calcMode",
-                "keyTimes",
-            ],
-        )?;
-        for attr in ["min", "max", "fillDefault", "restart", "restartDefault"] {
-            ensure!(
-                !n.has_attribute(attr),
-                "unsupported panZoom animation attribute {attr}"
-            );
-        }
-        let begin = clock(n.attribute("begin").unwrap_or("0"))?;
-        let dur = clock(
-            n.attribute("dur")
-                .context("panZoom animation requires dur")?,
-        )?;
-        ensure!(dur > 0, "invalid panZoom animation duration");
-        let count = match n.attribute("repeatCount").unwrap_or("1") {
-            "indefinite" => f64::INFINITY,
-            v => {
-                let c = v.parse::<f64>()?;
-                ensure!(c.is_finite() && c > 0., "invalid animation repeatCount");
-                c
-            }
-        };
-        let discrete = match n.attribute("calcMode").unwrap_or("linear") {
-            "linear" => false,
-            "discrete" => true,
-            v => bail!("unsupported panZoom calcMode {v}"),
-        };
-        let freeze = match n.attribute("fill").unwrap_or("remove") {
-            "remove" => false,
-            "freeze" | "hold" => true,
-            v => bail!("unsupported panZoom animation fill {v}"),
-        };
-        let areas = if let Some(list) = n.attribute("values") {
-            list.trim()
-                .trim_end_matches(';')
-                .split(';')
-                .map(Area::parse)
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            vec![
-                n.attribute("from")
-                    .map(Area::parse)
-                    .transpose()?
-                    .unwrap_or(base),
-                Area::parse(
-                    n.attribute("to")
-                        .context("panZoom animation requires values or to")?,
-                )?,
-            ]
-        };
-        let times = if let Some(keys) = n.attribute("keyTimes") {
-            let times = keys
-                .trim()
-                .trim_end_matches(';')
-                .split(';')
-                .map(|s| s.trim().parse::<f64>())
-                .collect::<Result<Vec<_>, _>>()?;
-            ensure!(
-                times.len() == areas.len()
-                    && times.first() == Some(&0.)
-                    && times.windows(2).all(|w| w[0] <= w[1] && w[1] <= 1.)
-                    && (discrete || times.last() == Some(&1.)),
-                "invalid panZoom keyTimes"
-            );
-            times
-        } else {
-            let segments = if discrete {
-                areas.len()
-            } else {
-                (areas.len() - 1).max(1)
-            };
-            (0..areas.len())
-                .map(|i| i as f64 / segments as f64)
-                .collect()
-        };
-        Ok(Self {
-            begin,
-            dur,
-            count,
-            freeze,
-            discrete,
-            frames: times.into_iter().zip(areas).collect(),
-        })
-    }
-
-    fn sample(&self, time: Tick, size: Vec2, base: Area) -> ([f32; 4], Option<Tick>) {
-        if time < self.begin {
-            return (base.resolve(size), Some(self.begin - time));
-        }
-        let elapsed = time - self.begin;
-        let cycles = elapsed as f64 / self.dur as f64;
-        let done = cycles >= self.count;
-        if done && !self.freeze {
-            return (base.resolve(size), None);
-        }
-        let phase = if done {
-            if self.count.fract() == 0. {
-                1.
-            } else {
-                self.count.fract()
-            }
-        } else {
-            (elapsed % self.dur) as f64 / self.dur as f64
-        };
-        let next = self.frames.partition_point(|(t, _)| *t <= phase);
-        let (start, a) = self.frames[next - 1];
-        let mut result = a.resolve(size);
-        let mut wake = None;
-        if !done {
-            let until = self.frames.get(next).map_or(1., |p| p.0) - phase;
-            wake = Some(
-                (until.min(self.count - cycles) * self.dur as f64)
-                    .ceil()
-                    .max(1.) as Tick,
-            );
-        }
-        if !self.discrete
-            && let Some((end, b)) = self.frames.get(next)
-        {
-            let progress = ((phase - start) / (end - start)) as f32;
-            for (x, y) in result.iter_mut().zip(b.resolve(size)) {
-                *x += (y - *x) * progress;
-            }
-            if !done {
-                wake = Some(0);
-            }
-        }
-        (result, wake)
-    }
+    motion: Vec<Track<Area>>,
 }
 
 impl PanZoom {
@@ -232,17 +71,16 @@ impl PanZoom {
             .map(Area::parse)
             .transpose()?
             .or(default);
-        let mut children = n.children().filter(Node::is_element);
-        let child = children.next();
-        if child.is_none() && area.is_none() {
+        let mut motion = n
+            .children()
+            .filter(|c| c.is_element() && c.attribute("attributeName") == Some("panZoom"))
+            .map(|c| Track::parse(c, Area::parse))
+            .collect::<Result<Vec<_>>>()?;
+        if motion.is_empty() && area.is_none() {
             return Ok(None);
         }
-        ensure!(
-            children.next().is_none(),
-            "only one panZoom animation is supported per media object"
-        );
+        Track::sort(&mut motion);
         let base = area.unwrap_or(Area::FULL);
-        let motion = child.map(|c| Motion::parse(c, base)).transpose()?;
         Ok(Some(Self { base, motion }))
     }
 }
@@ -272,10 +110,9 @@ pub(super) fn project(
             wake: None,
         };
     };
-    let ([x, y, w, h], wake) = match &crop.motion {
-        Some(m) => m.sample(time, size, crop.base),
-        None => (crop.base.resolve(size), None),
-    };
+    let ([x, y, w, h], wake) = Track::stack(&crop.motion, time, crop.base.resolve(size), |v| {
+        v.resolve(size)
+    });
     let empty = Projection {
         bounds: Rect::NOTHING,
         image: Rect::NOTHING,
@@ -352,10 +189,12 @@ mod tests {
     fn interpolation_resolves_units_at_source_size_and_freezes_fractional_repeat() {
         let crop=parse(r#"<img panZoom="0,0,100%,100%"><animate attributeName="panZoom" begin="1s" dur="2s" values="0,0,100%,100%;50%,0,100,50;100,50,50%,50%" keyTimes="0;0.25;1" repeatCount="1.25" fill="freeze"/></img>"#).unwrap();
         let sample = |time| {
-            crop.motion
-                .as_ref()
-                .unwrap()
-                .sample(time, vec2(200., 100.), crop.base)
+            Track::stack(
+                &crop.motion,
+                time,
+                crop.base.resolve(vec2(200., 100.)),
+                |v| v.resolve(vec2(200., 100.)),
+            )
         };
         assert_eq!(sample(250), ([0., 0., 200., 100.], Some(750)));
         assert_eq!(sample(1250), ([50., 0., 150., 75.], Some(0)));
@@ -368,10 +207,12 @@ mod tests {
     fn discrete_motion_sleeps_to_next_change_then_removes() {
         let crop=parse(r#"<img><animate attributeName="panZoom" dur="2s" from="0,0,10,10" to="20,20,10,10" calcMode="discrete"/></img>"#).unwrap();
         let sample = |time| {
-            crop.motion
-                .as_ref()
-                .unwrap()
-                .sample(time, vec2(200., 100.), crop.base)
+            Track::stack(
+                &crop.motion,
+                time,
+                crop.base.resolve(vec2(200., 100.)),
+                |v| v.resolve(vec2(200., 100.)),
+            )
         };
         assert_eq!(sample(500), ([0., 0., 10., 10.], Some(500)));
         assert_eq!(sample(1000), ([20., 20., 10., 10.], Some(1000)));

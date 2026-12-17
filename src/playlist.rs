@@ -635,9 +635,9 @@ fn item(
             ],
         )?;
         ensure!(
-            !n.children().any(|c| c.is_element()
-                || c.is_text() && !c.text().unwrap_or_default().trim().is_empty()),
-            "brush must be empty"
+            !n.children()
+                .any(|c| c.is_text() && !c.text().unwrap_or_default().trim().is_empty()),
+            "unexpected text inside brush"
         );
         let color = crate::layout::parse_color(n.attribute("color").unwrap_or("transparent"))?
             .unwrap_or(eframe::egui::Color32::TRANSPARENT);

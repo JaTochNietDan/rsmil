@@ -408,6 +408,18 @@ impl Presentation {
                 }
                 Paint::Media(index) => &self.previous[index],
             };
+            let mut visual = *visual;
+            let (brush, wake) = self.scene.animate(&mut visual);
+            let schedule = |wake: Option<i64>| {
+                if visual.paused.is_none()
+                    && visual.frozen_time.is_none()
+                    && let Some(ms) = wake
+                {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_millis(ms as u64));
+                }
+            };
+            schedule(wake);
             let region = visual.region;
             let clip = region.clip(screen);
             let mut texture = None;
@@ -416,14 +428,8 @@ impl Presentation {
                     let [w, h] = self.textures[*slot].size;
                     let projection =
                         self.scene
-                            .project(*visual, screen, egui::vec2(w as f32, h as f32));
-                    if visual.paused.is_none()
-                        && visual.frozen_time.is_none()
-                        && let Some(ms) = projection.wake
-                    {
-                        ui.ctx()
-                            .request_repaint_after(Duration::from_millis(ms as u64));
-                    }
+                            .project(visual, screen, egui::vec2(w as f32, h as f32));
+                    schedule(projection.wake);
                     texture = Some((projection.image, projection.uv));
                     projection.bounds
                 }
@@ -458,7 +464,7 @@ impl Presentation {
                         rect
                     }
                     Content::Brush(color) => {
-                        painter.rect_filled(rect, 0., *color);
+                        painter.rect_filled(rect, 0., brush.unwrap_or(*color));
                         rect
                     }
                     Content::Text(text) => {
@@ -467,7 +473,7 @@ impl Presentation {
                             &painter,
                             rect,
                             scale,
-                            text.elapsed(*visual),
+                            text.elapsed(visual),
                             text.frozen.get().is_none() && visual.paused.is_none(),
                         )
                     }

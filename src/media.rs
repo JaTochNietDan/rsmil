@@ -346,6 +346,7 @@ impl Playback for crate::display::Output {
     }
 
     fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
+        self.freeze_motion();
         self.freeze_text();
         Some(self)
     }

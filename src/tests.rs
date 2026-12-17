@@ -1389,3 +1389,18 @@ fn pan_zoom_uses_region_defaults_and_per_item_overrides() {
     assert_eq!(draw(1, 500).uv.min, pos2(0.25, 0.));
     assert_eq!(draw(1, 1000).bounds.min, pos2(0., 0.));
 }
+
+#[test]
+fn nested_animation_targets_are_validated_in_context() {
+    parse(r#"<par><video src="v"><set attributeName="panZoom" to="0,0,50%,50%"/><animate attributeName="mediaOpacity" from="0" to="100%" dur="1s"/></video><smilText>Text<set attributeName="mediaOpacity" to="25%"/></smilText></par>"#).unwrap();
+    for body in [
+        r#"<img src="a"><animateColor attributeName="mediaOpacity" to="1" dur="1s"/></img>"#,
+        r#"<brush><animate attributeName="color" dur="1s" to="unknown"/></brush>"#,
+        r#"<brush><set attributeName="color" from="blue" to="red"/></brush>"#,
+        r#"<brush><animate attributeName="mediaOpacity" to="150%" dur="1s"/></brush>"#,
+        r#"<brush><animate attributeName="mediaOpacity" to="0" dur="1s" calcMode="spline" keySplines="0 1 2 3"/></brush>"#,
+        r#"<brush><set attributeName="mediaOpacity" to="1" begin="2s" end="1s"/></brush>"#,
+    ] {
+        assert!(parse(body).is_err(), "{body}");
+    }
+}
