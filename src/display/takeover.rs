@@ -26,6 +26,9 @@ impl Takeover {
         let app = NSApplication::sharedApplication(main);
         let original = app.presentationOptions();
         app.setPresentationOptions(Options::HideDock | Options::HideMenuBar);
+        // A background launch can leave the compositor partway through
+        // its opening zoom even when AppKit reports the full screen frame.
+        window.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
         window.setMovable(false);
         window.setFrame_display(screen.frame(), true);
         Some(Self {

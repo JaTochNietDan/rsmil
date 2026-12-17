@@ -154,4 +154,6 @@ Graphical playback reads the monitor size in pixels on the first frame. Resizing
 
 **macOS** is the packaged and tested platform. Run `mise run bundle-macos` to build a relocatable app for your Mac’s architecture. The package includes GStreamer and selected plugins for H.264, WebM/VP8, PNG, and PCM WAV. Linux and Windows playback and packaging remain unverified.
 
+To verify takeover on a Mac with a desktop session, run `mise exec -- python tests/macos_window.py /path/to/rsmil` using the executable in the package directory. The check opens fullscreen and windowed presentations. It samples the window ID and bounds during replay, gaps and playlist reloads, and checks fullscreen coverage against the display bounds.
+
 The macOS bundle records native dependencies and plugin licenses. Commercial distributors should review the licenses and codec rights applicable to their build. [GStreamer licensing](https://gstreamer.freedesktop.org/documentation/frequently-asked-questions/licensing.html)
