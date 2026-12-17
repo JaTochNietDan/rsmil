@@ -32,7 +32,7 @@ use std::{
 #[cfg(test)]
 use url::Url;
 
-const USAGE: &str = "Usage: rsmil [--check | --headless | --fullscreen] [--once] [--blank-idle] [--refresh-seconds N] [--stream-media] [--cache-size-mib N] [--cache-dir PATH] [PLAYLIST.smil | URL]\n  With no arguments, open the playlist window.\n  --fullscreen         Take over the screen until Esc or Stop\n  --blank-idle         Hide the waiting message during gaps\n  --once               Exit after one presentation (default in headless mode)\n  --check      Validate the SMIL profile without opening media\n  --headless   Decode with synchronized headless sinks\n  --refresh-seconds N   Recheck the playlist periodically (0 disables)\n  --stream-media        Bypass media caching and prefetch\n  --cache-size-mib N    Target disk cache size in MiB (default 1024)\n  --cache-dir PATH      Use this cache directory (overrides RSMIL_CACHE_DIR)";
+const USAGE: &str = "Usage: rsmil [--check | --fullscreen | --headless [--once] | --once] [--blank-idle] [--refresh-seconds N] [--stream-media] [--cache-size-mib N] [--cache-dir PATH] [PLAYLIST.smil | URL]\n  With no arguments, open the playlist window.\n  --fullscreen         Take over the screen until Esc or Stop\n  --blank-idle         Hide the waiting message during gaps\n  --once               Exit after one presentation in windowed or headless mode\n  --check      Validate the SMIL profile without opening media\n  --headless   Decode with synchronized headless sinks\n  --refresh-seconds N   Recheck the playlist periodically (0 disables)\n  --stream-media        Bypass media caching and prefetch\n  --cache-size-mib N    Target disk cache size in MiB (default 1024)\n  --cache-dir PATH      Use this cache directory (overrides RSMIL_CACHE_DIR)";
 
 // F5 in the presentation and the launcher's private stdin pipe share one
 // pending check. Decoder wakes can neither lose the request nor cause one.
@@ -117,7 +117,11 @@ fn main() -> Result<()> {
         }
     }
     ensure!(
-        !(check && headless || fullscreen && (check || headless || once)),
+        !(fullscreen && once),
+        "Full-screen takeover stays open until you stop it. Remove --once for takeover or remove --fullscreen to play once in a window."
+    );
+    ensure!(
+        !(check && headless || fullscreen && (check || headless)),
         "{USAGE}"
     );
     let path = path.context(USAGE)?;
