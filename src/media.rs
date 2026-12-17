@@ -289,7 +289,9 @@ impl Engine {
 impl Pipeline {
     fn ready(&mut self, opened: Instant) -> Result<bool> {
         if self.media_type == MediaType::Image {
-            // A paused video sink displays the preroll buffer until the SMIL interval ends.
+            // The sink has already published the preroll sample to the display.
+            // Its owned buffer survives pipeline shutdown, including a late upload.
+            self.element.set_state(gst::State::Null)?;
             return Ok(false);
         }
         let seeking = self.seek > 0 || self.stop.is_some();
@@ -362,6 +364,9 @@ impl Playback for Pipeline {
     fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
         if let Some(out) = &self.output {
             out.pause_visual(mode);
+        }
+        if self.media_type == MediaType::Image && self.preroll.is_none() {
+            return Ok(());
         }
         if mode.is_some() {
             self.paused.get_or_insert_with(Instant::now);
@@ -569,6 +574,38 @@ fn automate<T: Into<f64> + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paused_still_does_not_restart_decoder_after_preroll() -> Result<()> {
+        gst::init()?;
+        let element = gst::ElementFactory::make("fakesink")
+            .property("async", false)
+            .build()?;
+        element.set_state(gst::State::Paused)?;
+        let mut image = Pipeline {
+            element,
+            events: mpsc::channel().1,
+            src: Url::parse("file:///image.png")?,
+            media_type: MediaType::Image,
+            paused: None,
+            preroll: None,
+            expected_end: None,
+            buffering: None,
+            deadline: Default::default(),
+            seek: 0,
+            stop: None,
+            live: false,
+            output: None,
+        };
+        assert!(!image.ready(Instant::now())?);
+        assert_eq!(image.element.current_state(), gst::State::Null);
+        image.pause(Some(Pause::Hide))?;
+        assert_eq!(image.element.current_state(), gst::State::Null);
+        image.pause(None)?;
+        assert_eq!(image.element.current_state(), gst::State::Null);
+        assert!(!image.finished()?);
+        Ok(())
+    }
+
     #[test]
     fn progress_timeout_uses_earliest_decoder_deadline_and_expires_without_bus_events() {
         let now = Instant::now();

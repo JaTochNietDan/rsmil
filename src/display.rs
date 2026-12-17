@@ -207,6 +207,14 @@ struct Texture {
     id: egui::TextureId,
     size: [i32; 2],
     owner: Weak<Layer>,
+    idle_since: Option<Instant>,
+}
+
+fn reuse_delay(idle_since: &mut Option<Instant>, now: Instant) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(*idle_since.get_or_insert(now));
+    Duration::from_secs(1)
+        .checked_sub(elapsed)
+        .filter(|wait| !wait.is_zero())
 }
 
 impl Texture {
@@ -230,7 +238,38 @@ impl Texture {
             id: frame.register_native_glow_texture(native),
             size: [0, 0],
             owner: Weak::new(),
+            idle_since: None,
         })
+    }
+
+    // eframe owns registered texture names for the life of the window. Give
+    // storage back to GL after a short reuse period without invalidating the ID.
+    fn trim(&mut self, gl: &glow::Context, now: Instant) -> Option<Duration> {
+        if self.size == [0, 0] || self.owner.strong_count() != 0 {
+            return None;
+        }
+        if let Some(wait) = reuse_delay(&mut self.idle_since, now) {
+            return Some(wait);
+        }
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.native));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                0,
+                0,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        self.size = [0, 0];
+        self.owner = Weak::new();
+        self.idle_since = None;
+        None
     }
 
     fn upload(&mut self, gl: &glow::Context, sample: &gst::Sample) -> Result<()> {
@@ -339,7 +378,9 @@ impl Presentation {
         };
         let screen = ui.max_rect();
         let mut ready = Vec::with_capacity(layers.len());
-        for layer in layers {
+        // Pin the entire snapshot until painting finishes. A scheduler handoff
+        // must not let another layer reuse a slot referenced by this frame.
+        for layer in &layers {
             let mut visual = *layer.visual.lock().unwrap();
             if matches!(visual.paused, Some((Pause::Hide, _))) {
                 continue;
@@ -348,7 +389,7 @@ impl Presentation {
                 ready.push((content.clone(), visual));
                 continue;
             }
-            let owner = Arc::downgrade(&layer);
+            let owner = Arc::downgrade(layer);
             let slot = self
                 .textures
                 .iter()
@@ -370,6 +411,7 @@ impl Presentation {
             if let Some(sample) = sample {
                 texture.upload(frame.gl().unwrap(), &sample)?;
                 texture.owner = owner;
+                texture.idle_since = None;
             } else if !texture.owner.ptr_eq(&owner) {
                 continue;
             }
@@ -386,11 +428,26 @@ impl Presentation {
             if elapsed < grace {
                 ui.ctx().request_repaint_after(grace - elapsed);
             } else {
+                self.blank_since = None;
                 self.present(scene, ready);
             }
         } else {
             self.blank_since = None;
             self.present(scene, ready);
+        }
+        // During handoff the previous plan may still reference a retired layer.
+        if self.blank_since.is_none()
+            && let Some(gl) = frame.gl()
+        {
+            let now = Instant::now();
+            if let Some(delay) = self
+                .textures
+                .iter_mut()
+                .filter_map(|t| t.trim(gl, now))
+                .min()
+            {
+                ui.ctx().request_repaint_after(delay);
+            }
         }
         let mut hits = Vec::new();
         for op in &self.plan {
@@ -611,4 +668,22 @@ pub fn run(
     .map_err(|err| anyhow::anyhow!("opening presentation: {err}"))?;
     // A user closing the window can precede worker completion.
     result.try_recv().unwrap_or(Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_reuse_deadline_does_not_slide_on_each_repaint() {
+        let mut idle = None;
+        let start = Instant::now();
+        assert_eq!(reuse_delay(&mut idle, start), Some(Duration::from_secs(1)));
+        assert_eq!(
+            reuse_delay(&mut idle, start + Duration::from_millis(900)),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(reuse_delay(&mut idle, start + Duration::from_secs(1)), None);
+        assert_eq!(reuse_delay(&mut idle, start + Duration::from_secs(2)), None);
+    }
 }
