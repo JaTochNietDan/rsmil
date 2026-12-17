@@ -14,6 +14,7 @@ use std::{
 };
 use url::Url;
 mod fade;
+mod progress;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -48,6 +49,7 @@ impl Engine {
 }
 
 struct Pipeline {
+    progress: Option<std::sync::Arc<progress::Progress>>,
     audio_end: Option<fade::NaturalEnd>,
     element: gst::Element,
     events: mpsc::Receiver<gst::Message>,
@@ -56,7 +58,7 @@ struct Pipeline {
     paused: Option<Instant>,
     preroll: Option<Instant>,
     expected_end: Option<Instant>,
-    buffering: Option<(i32, Instant)>,
+    buffering: bool,
     deadline: Rc<Cell<Option<Instant>>>,
     clip: Clip,
     live: bool,
@@ -353,6 +355,8 @@ impl Engine {
                 },
             )
             .build()?;
+        let progress =
+            (media_type != MediaType::Image).then(|| progress::Progress::attach(&element));
         if let Some(bytes) = image {
             let bytes = std::sync::Mutex::new(Some(bytes));
             element.connect("source-setup", false, move |args| {
@@ -397,6 +401,7 @@ impl Engine {
                 gst::BusSyncReply::Drop
             });
         let mut pipeline = Pipeline {
+            progress,
             audio_end,
             events,
             element,
@@ -405,7 +410,7 @@ impl Engine {
             paused: None,
             preroll: Some(Instant::now()),
             expected_end: None,
-            buffering: None,
+            buffering: false,
             deadline: self.deadline.clone(),
             clip,
             live: false,
@@ -467,6 +472,9 @@ impl Pipeline {
                 )
                 .with_context(|| format!("seeking {}", self.src))?;
         }
+        if let Some(progress) = &self.progress {
+            progress.started();
+        }
         self.element.set_state(gst::State::Playing)?;
         Ok(false)
     }
@@ -504,14 +512,11 @@ impl Playback for Pipeline {
             if let Some(opened) = &mut self.preroll {
                 *opened += delay;
             }
-            if let Some((_, since)) = &mut self.buffering {
-                *since += delay;
+            if let Some(progress) = &self.progress {
+                progress.unpause(at, Instant::now());
             }
             self.expected_end = self.expected_end.and_then(|end| end.checked_add(delay));
-            if self.media_type != MediaType::Image
-                && self.preroll.is_none()
-                && self.buffering.is_none()
-            {
+            if self.media_type != MediaType::Image && self.preroll.is_none() && !self.buffering {
                 self.element.set_state(gst::State::Playing)?;
             }
         }
@@ -557,31 +562,40 @@ impl Playback for Pipeline {
                         && self.preroll.is_none()
                         && self.media_type != MediaType::Image =>
                 {
-                    let percent = b.percent();
-                    if percent == 100 {
-                        self.buffering = None;
-                    } else if self.buffering.is_none_or(|(high, _)| percent > high) {
-                        self.buffering = Some((percent, Instant::now()));
+                    // A trickle of bytes can slowly increase the buffering
+                    // percentage forever without delivering a playable frame.
+                    let buffering = b.percent() < 100;
+                    if buffering != self.buffering {
+                        self.buffering = buffering;
+                        if self.paused.is_none() {
+                            self.element.set_state(if buffering {
+                                gst::State::Paused
+                            } else {
+                                gst::State::Playing
+                            })?;
+                        }
                     }
-                    self.element.set_state(if percent == 100 {
-                        gst::State::Playing
-                    } else {
-                        gst::State::Paused
-                    })?;
                 }
                 _ => {}
             }
         }
-        if let Some(since) = self.preroll.or(self.buffering.map(|(_, since)| since)) {
+        if self.paused.is_some() {
+            return Ok(false);
+        }
+        if let Some(since) = self.preroll {
             watch_progress(&self.deadline, since, Instant::now())
                 .with_context(|| format!("waiting for {}", self.src))?;
+        } else if let Some(progress) = &self.progress {
+            progress
+                .check(&self.deadline, Instant::now())
+                .with_context(|| format!("stalled playback of {}", self.src))?;
         }
         Ok(false)
     }
 }
 
 // Schedule one wake at the earliest pending timeout across all active pipelines.
-// Normal playback and static images never need a polling timer.
+// Sink progress moves this deadline without polling frames or querying position.
 fn watch_progress(deadline: &Cell<Option<Instant>>, since: Instant, now: Instant) -> Result<()> {
     let expires = since + Duration::from_secs(30);
     if now >= expires {
@@ -721,28 +735,51 @@ fn automate<T: Into<f64> + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn paused_still_does_not_restart_decoder_after_preroll() -> Result<()> {
+    fn test_pipeline(media_type: MediaType) -> Result<(Pipeline, mpsc::Sender<gst::Message>)> {
         gst::init()?;
         let element = gst::ElementFactory::make("fakesink")
             .property("async", false)
             .build()?;
         element.set_state(gst::State::Paused)?;
-        let mut image = Pipeline {
+        let (tx, events) = mpsc::channel();
+        let pipeline = Pipeline {
+            progress: None,
             audio_end: None,
             element,
-            events: mpsc::channel().1,
-            src: Url::parse("file:///image.png")?,
-            media_type: MediaType::Image,
+            events,
+            src: Url::parse("file:///test")?,
+            media_type,
             paused: None,
             preroll: None,
             expected_end: None,
-            buffering: None,
+            buffering: false,
             deadline: Default::default(),
             clip: Default::default(),
             live: false,
             output: None,
         };
+        Ok((pipeline, tx))
+    }
+
+    #[test]
+    fn network_buffering_percentages_cannot_mask_a_stalled_sink() -> Result<()> {
+        for last in [45, 100] {
+            let (mut pipeline, tx) = test_pipeline(MediaType::Video)?;
+            pipeline.progress = Some(std::sync::Arc::new(progress::Progress::new(
+                Instant::now() - Duration::from_secs(31),
+            )));
+            for percent in [0, 12, 30, last] {
+                tx.send(gst::message::Buffering::new(percent)).unwrap();
+            }
+            let error = pipeline.finished().unwrap_err();
+            assert!(format!("{error:#}").contains("decoder made no progress"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paused_still_does_not_restart_decoder_after_preroll() -> Result<()> {
+        let (mut image, _) = test_pipeline(MediaType::Image)?;
         assert!(!image.ready(Instant::now())?);
         assert_eq!(image.element.current_state(), gst::State::Null);
         image.pause(Some(Pause::Hide))?;
