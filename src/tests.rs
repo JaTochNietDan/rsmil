@@ -3051,11 +3051,119 @@ fn hotspot_events_are_resolvable_and_links_validate_their_destination() {
     for body in [
         r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next" begin="indefinite"/><img src="c" xml:id="next" begin="indefinite"/></par>"##,
         r##"<par><img src="a"><area href="#missing"/></img></par>"##,
-        r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next"/></par>"##,
-        r##"<img src="a"><area href="#next"/></img><img src="b" id="next"/>"##,
+        r##"<video src="unknown"/><img src="a"><area href="#next"/></img><img src="b" id="next"/>"##,
     ] {
         assert!(parse(body).is_err());
     }
+}
+
+#[test]
+fn local_seek_repositions_parallel_tracks_and_preserves_elapsed_deadlines() {
+    let xml = r##"<smil><body><par dur="15s">
+      <video src="background" dur="15s" clipBegin="1s"/>
+      <seq begin="1s">
+        <a href="#second"><img id="first" src="intro" dur="4s"/></a>
+        <brush dur="2s"/>
+        <video xml:id="second" src="menu" begin="500ms" dur="3s"><area href="#first"/></video>
+      </seq>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    let mut links: Vec<_> = scene.areas.values().flatten().map(|a| a.node).collect();
+    links.sort_by_key(|n| n.get());
+    let [forward, back] = [0, 1].map(|i| timing::Input::Activate(links[i]));
+    assert!(inputs.contains(&forward) && inputs.contains(&back));
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 1000), Step::Wake(5000));
+    a.input(forward, 1500);
+    assert_eq!(settle(&mut a, &d, 1500), Step::Wake(4500));
+    assert_eq!(
+        &d.starts.borrow()[2..],
+        &[
+            ("file:///background".into(), 8500),
+            ("file:///menu".into(), 0)
+        ]
+    );
+    a.input(back, 2200);
+    assert_eq!(settle(&mut a, &d, 2200), Step::Wake(6200));
+    assert_eq!(
+        &d.starts.borrow()[4..],
+        &[
+            ("file:///background".into(), 2000),
+            ("file:///intro".into(), 0)
+        ]
+    );
+    assert_eq!(settle(&mut a, &d, 16200), Step::Done(16200));
+}
+
+#[test]
+fn automatic_seek_skips_intervening_media_and_cannot_loop_during_reconstruction() {
+    let item = parse(
+        r##"<par dur="12s">
+        <video src="base" dur="12s"><area begin="500ms" href="#menu" actuate="onLoad"/></video>
+        <img src="skip" begin="2s" dur="2s"/>
+        <img src="menu" id="menu" begin="6s" dur="1s"/>
+    </par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(500));
+    assert_eq!(settle(&mut a, &d, 500), Step::Wake(1500));
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/base".into(), 0),
+            ("file:///demo/base".into(), 6000),
+            ("file:///demo/menu".into(), 0)
+        ]
+    );
+}
+
+#[test]
+fn computed_seek_keeps_absolute_dates_and_adjusts_completion() {
+    let xml = r##"<smil><head><state id="db"><data><pick>menu</pick></data></state></head>
+    <body><par dur="15s">
+        <brush dur="1s"><area begin="500ms" href="#{pick}" actuate="onLoad"/></brush>
+        <img src="menu" id="menu" begin="6s" dur="4s"/>
+        <img src="clock" begin="wallclock(2025-03-02T13:00:02Z)" dur="500ms"/>
+    </par></body></smil>"##;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 500),
+        (500, 2000),
+        (2000, 2500),
+        (2500, 4500),
+        (4500, 9500),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next));
+    }
+    assert_eq!(
+        *d.starts.borrow(),
+        [("file:///menu".into(), 0), ("file:///clock".into(), 0)]
+    );
+    assert_eq!(settle(&mut a, &d, 9500), Step::Done(9500));
+}
+
+#[test]
+fn automatic_navigation_rearms_after_the_timeline_advances() {
+    let item = parse(
+        r##"<par dur="4s"><img src="again" id="opening" dur="1s"/>
+        <brush begin="1s" dur="1s"><area href="#opening" actuate="onLoad"/></brush>
+    </par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [0, 1000, 2000, 3000] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(now + 1000));
+    }
+    assert_eq!(d.starts.borrow().len(), 4);
 }
 
 #[test]

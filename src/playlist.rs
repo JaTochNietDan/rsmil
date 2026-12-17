@@ -523,18 +523,18 @@ pub fn parse_with_state(
             plan.add(link, &context.schema)?;
         }
     }
-    if !links.is_empty() || !plan.is_empty() {
+    if !links.is_empty() || plan.has_templates() {
         let mut seen = std::collections::HashSet::new();
         for n in crate::metadata::elements(body) {
             if let Some(id) = n
                 .attribute("id")
                 .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
-                && (!plan.is_empty() || links.contains_key(id))
+                && (plan.has_templates() || links.contains_key(id))
             {
                 ensure!(seen.insert(id), "ambiguous local link target {id}");
             }
         }
-        root.bind_links(&doc, &mut links, &mut plan, false)?;
+        root.bind_links(&doc, &mut links, &mut plan, false, Some(0))?;
         ensure!(links.is_empty(), "missing or inactive link target");
     }
     if context.cross {
@@ -545,10 +545,12 @@ pub fn parse_with_state(
             .link_sources
             .extend(context.cued.iter().map(|(&link, &source)| (link, source)));
         check_traversals(&doc, &context.link_sources)?;
-        if !plan.is_empty() {
-            root.initial.as_mut().context("missing link state")?.links =
-                Some(plan.finish(&doc, &context.link_sources)?);
-        }
+    }
+    if plan.has_templates() || !plan.seeks.is_empty() {
+        let model = root
+            .initial
+            .get_or_insert_with(|| Box::new(crate::state::Model::empty()));
+        model.links = Some(plan.finish(&doc, &context.link_sources)?);
     }
     Ok((root, context.layout.scene))
 }
@@ -1578,38 +1580,61 @@ impl Item {
         links: &mut HashMap<&str, Vec<crate::timing::Input>>,
         plan: &mut crate::state::links::Plan,
         concurrent: bool,
+        base: Option<Tick>,
     ) -> Result<()> {
+        // A resolved local fragment seeks the entire timeline. A waiting
+        // destination instead receives a new begin instance at activation.
+        let start = match self.begin {
+            Time::Offset(offset)
+                if self.guard.is_none() && self.extra_times.iter().all(|(end, _)| *end) =>
+            {
+                base.and_then(|t| t.checked_add(offset))
+                    .filter(|t| *t >= 0 && *t < Tick::MAX)
+            }
+            _ => None,
+        };
+        let waiting = concurrent && matches!(self.begin, Time::Indefinite);
         let n = doc
             .get_node(self.node)
             .context("unknown playlist element")?;
         if let Some(id) = n
             .attribute("id")
             .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
-            && (links.contains_key(id)
-                || (!plan.is_empty() && concurrent && matches!(self.begin, Time::Indefinite)))
+            && (links.contains_key(id) || (plan.has_templates() && (waiting || start.is_some())))
         {
             let mut actions = links.remove(id).unwrap_or_default();
-            if !plan.is_empty() {
+            if plan.has_templates() {
                 plan.targets.insert(id.to_owned(), self.node);
                 actions.push(crate::timing::Input::Traverse(self.node));
             }
-            ensure!(
-                concurrent && matches!(self.begin, Time::Indefinite),
-                "link target {id} must await a start in par or excl"
-            );
-            let mut times = std::mem::take(&mut self.extra_times).into_vec();
-            times.extend(
-                actions
-                    .into_iter()
-                    .map(|input| (false, Time::Input(input, 0))),
-            );
-            self.extra_times = times.into_boxed_slice();
+            if let Some(at) = start {
+                plan.seeks
+                    .extend(actions.into_iter().map(|input| (input, at)));
+            } else {
+                ensure!(
+                    waiting,
+                    "link target {id} has no resolved start or waiting interval"
+                );
+                let mut times = std::mem::take(&mut self.extra_times).into_vec();
+                times.extend(
+                    actions
+                        .into_iter()
+                        .map(|input| (false, Time::Input(input, 0))),
+                );
+                self.extra_times = times.into_boxed_slice();
+            }
         }
         if let Kind::Priority(schedule) = &mut self.kind {
             for class in &mut schedule.classes {
-                class.sequence.bind_links(doc, links, plan, false)?;
+                class.sequence.bind_links(doc, links, plan, false, None)?;
             }
         }
+        let sequence = matches!(self.kind, Kind::Seq(_));
+        let mut cursor = if sequence || matches!(self.kind, Kind::Par(..)) {
+            start
+        } else {
+            None
+        };
         let concurrent = matches!(self.kind, Kind::Par(..) | Kind::Exclusive(..));
         if let Kind::Par(items, _)
         | Kind::Exclusive(items, _)
@@ -1617,7 +1642,10 @@ impl Item {
         | Kind::Seq(items) = &mut self.kind
         {
             for child in items {
-                child.bind_links(doc, links, plan, concurrent)?;
+                child.bind_links(doc, links, plan, concurrent, cursor)?;
+                if sequence {
+                    cursor = cursor.and_then(|t| t.checked_add(child.fixed_end()?));
+                }
             }
         }
         Ok(())

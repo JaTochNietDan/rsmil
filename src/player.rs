@@ -359,15 +359,46 @@ impl<'a> Active<'a> {
         Ok(())
     }
 
-    pub fn input(&mut self, input: Input, now: Tick) {
-        if let Input::Activate(node) = input
-            && let Some(target) = self
+    fn shift(&self) -> Tick {
+        self.model
+            .as_ref()
+            .and_then(|m| m.links.as_ref())
+            .map_or(0, |r| r.shift)
+    }
+
+    fn seek(&mut self, input: Input, elapsed: Tick, automatic: bool) -> bool {
+        let Some(routes) = self.model.as_mut().and_then(|m| m.links.as_mut()) else {
+            return false;
+        };
+        let Some(target) = routes.seek(input, automatic) else {
+            return false;
+        };
+        routes.shift = target.saturating_sub(elapsed);
+        // Drop all old decoders before sampling the new document position.
+        // Keep the state model and the presentation surface across the jump.
+        let model = self.model.take();
+        *self = Self::new(self.item, 0, Tick::MAX);
+        self.model = model;
+        true
+    }
+
+    pub fn input(&mut self, input: Input, elapsed: Tick) {
+        let now = elapsed.saturating_add(self.shift());
+        if let Input::Activate(node) = input {
+            if self.seek(input, elapsed, false) {
+                return;
+            }
+            if let Some(target) = self
                 .model
                 .as_ref()
                 .and_then(|m| m.links.as_ref())
                 .and_then(|links| links.destination(node))
-        {
-            self.dispatch(Signal::User(Input::Traverse(target)), now);
+            {
+                if self.seek(Input::Traverse(target), elapsed, false) {
+                    return;
+                }
+                self.dispatch(Signal::User(Input::Traverse(target)), now);
+            }
         }
         self.dispatch(Signal::User(input), now)
     }
@@ -424,24 +455,51 @@ impl<'a> Active<'a> {
         }
     }
 
-    pub fn step(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
+    pub fn step(&mut self, elapsed: Tick, decoder: &dyn Decoder) -> Result<Step> {
+        let shift = self.shift();
+        let now = elapsed.saturating_add(shift);
         // Deliver only after the full tree has advanced. A target that precedes
         // its source in document order must see the same activation as one after it.
         // Move this run's model through one complete scheduling pass. Sibling
         // updates are visible in document order without shared mutable state.
         let mut pending = Traversals {
-            document_now: now,
+            document_now: elapsed,
             link_offset: 0,
             signals: Default::default(),
             model: self.model.take().or_else(|| self.item.initial.clone()),
         };
         let step = self.step_inner(now, decoder, &mut pending)?;
         self.model = pending.model.take();
-        if pending.signals.is_empty() || matches!(step, Step::Done(_)) {
-            return Ok(step);
+        if !pending.signals.is_empty() && !matches!(step, Step::Done(_)) {
+            let mut links: Vec<_> = pending
+                .signals
+                .keys()
+                .filter_map(|k| match k {
+                    Input::Traverse(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            links.sort_unstable_by_key(|id| id.get());
+            if !links
+                .into_iter()
+                .any(|id| self.seek(Input::Traverse(id), elapsed, true))
+            {
+                self.dispatch(Signal::Automatic(&pending), now);
+            }
+            return Ok(Step::Wake(elapsed));
         }
-        self.dispatch(Signal::Automatic(&pending), now);
-        Ok(Step::Wake(now))
+        // Re-arm automatic navigation once the seek has settled. A later
+        // repetition can legitimately cross the same link again.
+        if matches!(step, Step::Wake(t) if t > now)
+            && let Some(routes) = self.model.as_mut().and_then(|m| m.links.as_mut())
+        {
+            routes.settled();
+        }
+        Ok(match step {
+            Step::Wake(Tick::MAX) => step,
+            Step::Wake(at) => Step::Wake(at.saturating_sub(shift)),
+            Step::Done(at) => Step::Done(at.saturating_sub(shift)),
+        })
     }
 
     pub(crate) fn step_inner(

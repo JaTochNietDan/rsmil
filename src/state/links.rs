@@ -1,7 +1,7 @@
 //! StateInterpolation for local links. Share the immutable routing table
 //! across runs, but keep resolved destinations local to each presentation.
 use super::{Model, Schema, template::Template};
-use crate::timing::Input;
+use crate::timing::{Input, Tick};
 use anyhow::{Context, Result};
 use roxmltree::{Document, Node, NodeId};
 use std::{
@@ -11,6 +11,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Plan {
+    pub seeks: HashMap<Input, Tick>,
     templates: HashMap<NodeId, Template>,
     manual: HashSet<NodeId>,
     pub targets: HashMap<String, NodeId>,
@@ -22,11 +23,14 @@ pub struct Plan {
 pub struct Routes {
     plan: Arc<Plan>,
     selected: HashMap<NodeId, NodeId>,
+    pub shift: Tick,
+    // Reconstructing a timeline can enter the same onLoad link again.
+    followed: HashSet<Input>,
 }
 
 impl Plan {
-    pub fn is_empty(&self) -> bool {
-        self.templates.is_empty()
+    pub fn has_templates(&self) -> bool {
+        !self.templates.is_empty()
     }
 
     pub fn add(&mut self, link: Node, schema: &Schema) -> Result<()> {
@@ -46,7 +50,7 @@ impl Plan {
     ) -> Result<Box<Routes>> {
         let targets: HashSet<_> = self.targets.values().copied().collect();
         for &(link, source) in sources {
-            if self.manual.contains(&link) {
+            if self.templates.is_empty() || self.manual.contains(&link) {
                 continue;
             }
             if let Some(id) = crate::area::destination(doc.get_node(link).unwrap())? {
@@ -67,14 +71,38 @@ impl Plan {
         Ok(Box::new(Routes {
             plan: Arc::new(self),
             selected: HashMap::new(),
+            followed: HashSet::new(),
+            shift: 0,
         }))
     }
 }
 
 impl Routes {
     pub fn inputs(&self) -> impl Iterator<Item = Input> + '_ {
-        self.plan.manual.iter().copied().map(Input::Activate)
+        self.plan.manual.iter().copied().map(Input::Activate).chain(
+            self.plan
+                .seeks
+                .keys()
+                .copied()
+                .filter(|k| matches!(k, Input::Activate(_))),
+        )
     }
+
+    pub fn seek(&mut self, input: Input, automatic: bool) -> Option<Tick> {
+        let at = *self.plan.seeks.get(&input)?;
+        if automatic {
+            if !self.followed.insert(input) {
+                return None;
+            }
+        } else {
+            self.followed.clear();
+        }
+        Some(at)
+    }
+    pub fn settled(&mut self) {
+        self.followed.clear();
+    }
+
     pub fn destination(&self, link: NodeId) -> Option<NodeId> {
         self.selected.get(&link).copied()
     }
