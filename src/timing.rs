@@ -110,7 +110,10 @@ pub enum Time {
     Input(Input, Tick),
     Indefinite,
     Offset(Tick),
-    Document(Tick),
+    Document {
+        at: Tick,
+        local: bool,
+    },
     Sync {
         sibling: usize,
         point: Point,
@@ -145,8 +148,11 @@ impl Time {
             .strip_prefix("wallclock(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            let date = wallclock(inner.trim(), epoch)?;
-            return Ok(Self::Document(deadline(date - epoch)));
+            let (date, local) = wallclock(inner.trim(), epoch)?;
+            return Ok(Self::Document {
+                at: deadline(date - epoch),
+                local,
+            });
         }
         let n = clock(s.trim_start_matches(['+', '-']))?;
         ensure!(
@@ -238,7 +244,7 @@ impl Time {
     pub fn resolve(self, base: Tick) -> Tick {
         match self {
             Self::Offset(n) => base.saturating_add(n),
-            Self::Document(n) => n,
+            Self::Document { at, .. } => at,
             Self::Indefinite | Self::Input(..) => Tick::MAX,
             Self::Sync { .. } => {
                 unreachable!("resolve sibling references in the parallel container")
@@ -286,7 +292,7 @@ pub fn local_datetime(s: &str) -> Result<NaiveDateTime> {
     Ok(calendar_date(date)?.and_time(wall_time(time)?))
 }
 
-fn wallclock(s: &str, epoch: DateTime<Utc>) -> Result<DateTime<Utc>> {
+fn wallclock(s: &str, epoch: DateTime<Utc>) -> Result<(DateTime<Utc>, bool)> {
     let local_date = epoch.with_timezone(&Local).date_naive();
     let (date, time) = if let Some((date, time)) = s.split_once('T') {
         (calendar_date(date)?, time)
@@ -306,12 +312,15 @@ fn wallclock(s: &str, epoch: DateTime<Utc>) -> Result<DateTime<Utc>> {
         (time, None)
     };
     let datetime = date.and_time(wall_time(time)?);
-    match zone {
+    let instant = match zone {
         Some(z) => Ok(z.from_local_datetime(&datetime).single().unwrap().to_utc()),
         None => Local
             .from_local_datetime(&datetime)
             .single()
             .map(|t| t.to_utc())
             .context("local time is ambiguous or nonexistent; specify Z or an explicit UTC offset"),
-    }
+    }?;
+    // An undated wall time uses the document's local calendar date, even
+    // when the author supplied a zone for the time itself.
+    Ok((instant, zone.is_none() || !s.contains('T')))
 }

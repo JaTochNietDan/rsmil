@@ -15,7 +15,7 @@ mise exec -- cargo run --release --locked
 
 Drop a playlist into the launcher, browse for a file, or enter a network URL. Choose **Windowed** or **Full-screen takeover**. Press **Esc** in the presentation or **Stop** in the launcher to finish.
 
-RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover fills the display and hides the cursor except over interactive targets. During gaps the launcher shows that the schedule is waiting for visuals. To leave only the playlist background or black on screen, select **Hide waiting message during gaps** or pass `--blank-idle`. Play, Stop and the status line stay visible while you scroll through settings.
+RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover fills the display and hides the cursor except over interactive targets. On macOS, takeover uses a fixed borderless window sized to the entire screen, with the Dock and menu bar hidden while the app is active. During gaps the launcher shows that the schedule is waiting for visuals. To leave only the playlist background or black on screen, select **Hide waiting message during gaps** or pass `--blank-idle`. Play, Stop and the status line stay visible while you scroll through settings.
 
 For unattended playback, pass a file or URL directly to the player.
 
@@ -26,6 +26,7 @@ mise exec -- cargo run --release --locked -- --fullscreen path/to/playlist.smil
 The player honors the document's timing and repeats. When a finite presentation finishes, the graphical player starts it again as a signage policy. Use `--once` for a single windowed run. Headless playback ends after a finite document unless playlist polling is active.
 ### Recovery during unattended playback
 
+- **Clock recovery.** Continuous graphical playback checks wall-clock schedules once a second. A clock correction of at least 500 ms, a change in the local UTC offset applicable to the document start, or a scheduler timer that wakes at least two seconds late triggers a fresh start from the in-memory playlist. Absolute cues rejoin the current slot. Relative layers and interactive state in the same document restart. Purely relative playlists, `--once` and headless runs keep their original time base. This recovery policy is specific to RSMIL.
 - The presentation stays open while the player retries startup and schedule errors every five seconds. If an update fails validation, the last valid playlist keeps running.
 - A decoder waiting for its first ready signal has 30 seconds. Buffering after startup times out after 30 seconds without an increase in the reported percentage. These limits apply to the decoder. Separate network timeouts apply while downloading to the cache.
 - A failed clip with a finite duration keeps its scheduled slot. A failed source with `dur="indefinite"` retries every five seconds in continuous mode. An item with only a natural duration gives way to the next item.

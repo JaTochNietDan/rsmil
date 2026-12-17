@@ -2,6 +2,8 @@
 mod alpha;
 mod composite;
 mod input;
+#[cfg(target_os = "macos")]
+mod takeover;
 use crate::player::exclusive::Pause;
 use crate::{
     layout::{Paint, Scene},
@@ -384,6 +386,8 @@ impl Texture {
 }
 
 struct Presentation {
+    #[cfg(target_os = "macos")]
+    takeover: Option<takeover::Takeover>,
     display: Display,
     textures: Vec<Texture>,
     shader: Option<Shader>,
@@ -805,6 +809,10 @@ impl eframe::App for Presentation {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(takeover) = &mut self.takeover {
+            takeover.update(ctx);
+        }
         if self.fullscreen {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
@@ -830,7 +838,7 @@ pub fn run(
         .with_inner_size([960., 540.])
         .with_resizable(!fullscreen)
         .with_decorations(!fullscreen)
-        .with_fullscreen(fullscreen);
+        .with_fullscreen(fullscreen && !cfg!(target_os = "macos"));
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -840,6 +848,13 @@ pub fn run(
         "RSMIL Presentation",
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "macos")]
+            let takeover = fullscreen.then(|| takeover::Takeover::start(cc)).flatten();
+            #[cfg(target_os = "macos")]
+            if fullscreen && takeover.is_none() {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
             if let Some(size) = cc.egui_ctx.input(|i| i.viewport().monitor_size) {
                 let pixels = size * cc.egui_ctx.pixels_per_point();
                 let _ =
@@ -858,6 +873,8 @@ pub fn run(
                 ctx.request_repaint();
             });
             Ok(Box::new(Presentation {
+                #[cfg(target_os = "macos")]
+                takeover,
                 display,
                 textures: Vec::new(),
                 shader: cc.gl.as_ref().and_then(|gl| {

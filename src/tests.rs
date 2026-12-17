@@ -2262,3 +2262,27 @@ fn external_text_sources_use_text_decoder_and_preserve_clip_bounds() {
     assert!(parse(r#"<text src="menu" textColor="invalid"/>"#).is_err());
     assert!(playlist::parse(r#"<smil xmlns="http://www.w3.org/ns/SMIL" version="3.0" baseProfile="Language"><body><text src="file:///local.txt"/></body></smil>"#,&Url::parse("https://example.org/list.smil").unwrap(),epoch()).is_err());
 }
+
+#[test]
+fn rejoining_after_clock_correction_selects_current_clip_and_phase() {
+    let xml = r#"<smil><body><par><seq begin="wallclock(2025-03-02T13:00:00Z)" dur="60s" repeatCount="indefinite">
+        <video src="ad" dur="40s" clipBegin="3s"/><video src="menu" dur="20s"/>
+    </seq></par></body></smil>"#;
+    let url = Url::parse("file:///show.smil").unwrap();
+    let decoder = Fake::default();
+    for (seconds, clip, seek, wake) in [
+        (10, "ad", 13000, 30000),
+        (3653, "menu", 13000, 7000),
+        (2, "ad", 5000, 38000),
+    ] {
+        let item =
+            playlist::parse(xml, &url, epoch() + chrono::TimeDelta::seconds(seconds)).unwrap();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        assert_eq!(settle(&mut active, &decoder, 0), Step::Wake(wake));
+        assert_eq!(
+            decoder.starts.borrow().last(),
+            Some(&(format!("file:///{clip}"), seek))
+        );
+    }
+    assert_eq!(decoder.starts.borrow().len(), 3);
+}

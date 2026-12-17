@@ -1,5 +1,6 @@
 mod area;
 mod cache;
+mod clock_watch;
 mod content;
 mod display;
 mod downloads;
@@ -126,8 +127,9 @@ fn main() -> Result<()> {
             'document: loop {
                 let failures_at_start = decoder.failures.get();
                 let origin = Instant::now();
-                let (playlist, scene) =
-                    playlist::parse_scene(&document.0, &document.1, Utc::now())?;
+                let epoch = Utc::now();
+                let (playlist, scene) = playlist::parse_scene(&document.0, &document.1, epoch)?;
+                let mut watch = clock_watch::Watch::new(&playlist, continuous, origin, epoch);
                 let inputs = display
                     .as_ref()
                     .map(|view| view.install(scene, &playlist, tx.clone()));
@@ -237,10 +239,13 @@ fn main() -> Result<()> {
                         )
                         .chain(refresh_at.map(|t| t.saturating_duration_since(Instant::now())))
                         .min();
-                    if let Some(wait) = wait {
-                        let _ = rx.recv_timeout(wait);
-                    } else {
-                        let _ = rx.recv();
+                    if clock_watch::wait(&rx, wait, watch.as_mut()) {
+                        // Rejoin the validated in-memory document. Preserve the
+                        // window, cache, in-flight refresh and polling deadline.
+                        if controller {
+                            eprintln!("RSMIL_REALIGNED");
+                        }
+                        continue 'document;
                     }
                 }
             }
