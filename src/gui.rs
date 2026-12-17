@@ -2,13 +2,27 @@ use anyhow::{Context, Result};
 use eframe::egui::{self, Color32, RichText};
 use std::{
     ffi::OsString,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
+
+pub(crate) fn check_shortcut(input: &egui::InputState) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: egui::Key::F5,
+                pressed: true,
+                repeat: false,
+                ..
+            }
+        )
+    })
+}
 
 pub fn open() -> Result<()> {
     let options = eframe::NativeOptions {
@@ -56,13 +70,49 @@ struct PlaybackStatus {
     failure: Option<String>,
     media_warning: Option<std::time::Instant>,
     cache_warning: Option<std::time::Instant>,
-    diagnostics: Option<String>,
+    checking: bool,
+    last_check: Option<String>,
+    poll: Option<u32>,
+    diagnostics: String,
+    closed: bool,
 }
 
 impl PlaybackStatus {
+    fn record(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        let keep = line.ceil_char_boundary(line.len().saturating_sub(4096));
+        self.diagnostics.push_str(&line[keep..]);
+        self.diagnostics.push('\n');
+        let keep = self
+            .diagnostics
+            .ceil_char_boundary(self.diagnostics.len().saturating_sub(4096));
+        self.diagnostics.drain(..keep);
+    }
+
+    fn checked(&mut self, message: &str) {
+        self.checking = false;
+        self.last_check = Some(format!(
+            "{} · {message}",
+            chrono::Local::now().format("%H:%M:%S")
+        ));
+    }
+
     fn receive(&mut self, line: &str) -> bool {
         match line {
+            "RSMIL_CHECKING" => self.checking = true,
+            "RSMIL_UPDATED" | "RSMIL_UNCHANGED" => {
+                self.checked(if line == "RSMIL_UPDATED" {
+                    "Playlist updated"
+                } else {
+                    "Up to date"
+                });
+                self.failure = None;
+            }
+            "RSMIL_REALIGNED" => self.record("Rejoined the wall-clock schedule."),
             "RSMIL_READY" => {
+                self.checking = false;
                 self.loaded = true;
                 self.state_fallback = false;
                 self.failure = None;
@@ -71,11 +121,19 @@ impl PlaybackStatus {
             "RSMIL_VISIBLE" => self.visible = true,
             "RSMIL_IDLE" => self.visible = false,
             "RSMIL_STALE" => {
+                self.checked("Check failed");
                 self.failure = Some("Refresh failed · Continuing the previous playlist".into())
             }
             "RSMIL_CACHE_BYPASS" => self.cache_warning = Some(std::time::Instant::now()),
             "RSMIL_MEDIA_ERROR" => self.media_warning = Some(std::time::Instant::now()),
             _ => {
+                if let Some(seconds) = line
+                    .strip_prefix("RSMIL_POLL ")
+                    .and_then(|s| s.parse().ok())
+                {
+                    self.poll = Some(seconds);
+                    return true;
+                }
                 if let Some(json) = line.strip_prefix("RSMIL_INFO ") {
                     let Ok(info) = serde_json::from_str(json) else {
                         return false;
@@ -86,7 +144,13 @@ impl PlaybackStatus {
                 let Some(message) = line.strip_prefix("RSMIL_RETRY ") else {
                     return false;
                 };
-                self.failure = Some(format!("Retrying in 5 seconds · {message}"));
+                self.record(message);
+                self.checking = false;
+                self.failure = Some(if message.contains("://") || message.len() > 60 {
+                    "Playlist unavailable · Retrying every 5 seconds".into()
+                } else {
+                    format!("Retrying every 5 seconds · {message}")
+                });
                 self.loaded = false;
                 self.media_warning = None;
             }
@@ -95,6 +159,9 @@ impl PlaybackStatus {
     }
 
     fn message(&self, now: std::time::Instant) -> (&str, bool, Option<Duration>) {
+        if self.checking && !self.loaded {
+            return ("Retrying playlist…", false, None);
+        }
         if let Some(text) = &self.failure {
             return (text, true, None);
         }
@@ -165,8 +232,8 @@ impl Session {
         let mut child = command
             .arg("--")
             .arg(source)
-            .env("RSMIL_CONTROLLER", "1")
-            .stdin(Stdio::null())
+            .env("RSMIL_CONTROLLER", "pipe")
+            .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("starting playback")?;
@@ -174,25 +241,38 @@ impl Session {
         let status = Arc::new(Mutex::new(PlaybackStatus::default()));
         let latest = status.clone();
         thread::spawn(move || {
-            let mut detail = String::new();
             for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
                 let line = String::from_utf8_lossy(&line);
                 let line = line.trim_end();
-                if latest.lock().unwrap().receive(line) {
-                    ctx.request_repaint();
-                } else if !line.is_empty() {
-                    detail.push_str(line);
-                    detail.push('\n');
-                    if detail.len() > 4096 {
-                        let keep = detail.ceil_char_boundary(detail.len() - 4096);
-                        detail.drain(..keep);
-                    }
+                let mut state = latest.lock().unwrap();
+                if !state.receive(line) {
+                    state.record(line);
                 }
+                drop(state);
+                ctx.request_repaint();
             }
-            latest.lock().unwrap().diagnostics = Some(detail.trim().to_owned());
+            latest.lock().unwrap().closed = true;
             ctx.request_repaint();
         });
         Ok(Self { child, status })
+    }
+
+    fn check(&mut self) {
+        let mut state = self.status.lock().unwrap();
+        if state.checking || state.closed {
+            return;
+        }
+        // At most one byte outstanding until the child reports the result.
+        if self
+            .child
+            .stdin
+            .as_mut()
+            .is_some_and(|pipe| pipe.write_all(b"R").is_ok())
+        {
+            state.checking = true;
+        } else {
+            state.failure = Some("Could not reach the presentation window".into());
+        }
     }
 }
 
@@ -244,12 +324,177 @@ impl Window {
         Ok(())
     }
 
+    fn source_label(&self) -> String {
+        if self.network {
+            let Ok(url) = crate::source::network_url(&self.url) else {
+                return "Network playlist".into();
+            };
+            // Never show credentials, query strings or fragments in the live summary.
+            return format!("{}{}", url.origin().ascii_serialization(), url.path());
+        }
+        self.file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    }
+
+    fn summary(&self, ui: &mut egui::Ui, status: &PlaybackStatus, accent: Color32) {
+        ui.add_space(6.);
+        let source = self.source_label();
+        let title = status.info.byline();
+        let refresh = match status.poll {
+            Some(0) => "Manual only".to_owned(),
+            Some(1) => "Every second".to_owned(),
+            Some(n) => format!("Every {n} seconds"),
+            None => "Waiting for playlist".to_owned(),
+        };
+        let mode = if self.fullscreen {
+            "Full-screen takeover"
+        } else {
+            "Windowed"
+        };
+        let storage = if self.stream {
+            "Stream media directly".to_owned()
+        } else {
+            format!("{} MiB cache target", self.cache_size)
+        };
+        egui::Frame::new()
+            .fill(Color32::from_rgb(32, 41, 46))
+            .corner_radius(8.)
+            .inner_margin(16)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(if self.network {
+                        "Network playlist"
+                    } else {
+                        "Local playlist"
+                    })
+                    .size(12.)
+                    .color(accent),
+                );
+                if !title.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(title).size(18.).strong()).truncate())
+                        .on_hover_text(status.info.summary());
+                }
+                ui.add(egui::Label::new(&source).truncate())
+                    .on_hover_text(&source);
+                if !status.info.description.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&status.info.description)
+                                .color(Color32::from_rgb(151, 171, 181)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&status.info.description);
+                }
+                ui.add_space(4.);
+                ui.separator();
+                ui.add_space(4.);
+                egui::Grid::new("live summary")
+                    .min_col_width(110.)
+                    .spacing([16., 10.])
+                    .show(ui, |ui| {
+                        for (name, value) in [
+                            ("Display", mode),
+                            ("Refresh", refresh.as_str()),
+                            ("Media", storage.as_str()),
+                        ] {
+                            ui.label(RichText::new(name).color(Color32::from_rgb(151, 171, 181)));
+                            ui.label(value);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        playback: Option<&PlaybackStatus>,
+        accent: Color32,
+    ) {
+        let active = self.session.is_some();
+        ui.horizontal(|ui| {
+            let ready = if self.network {
+                !self.url.trim().is_empty()
+            } else {
+                self.file.is_some()
+            };
+            let checking = playback.is_some_and(|s| s.checking);
+            let label = if active {
+                if checking {
+                    "Checking…"
+                } else if playback.is_some_and(|s| !s.loaded && s.failure.is_none()) {
+                    "Opening…"
+                } else if playback.is_some_and(|s| !s.loaded) {
+                    "Retry now"
+                } else {
+                    "Check now"
+                }
+            } else if self.fullscreen {
+                "Start takeover"
+            } else {
+                "Play"
+            };
+            let enabled = if active {
+                playback
+                    .is_some_and(|s| !s.closed && !s.checking && (s.loaded || s.failure.is_some()))
+            } else {
+                ready
+            };
+            let action = ui.add_enabled(
+                enabled,
+                egui::Button::new(RichText::new(label).strong().color(Color32::BLACK))
+                    .fill(accent)
+                    .min_size([if active { 110. } else { 76. }, 32.].into()),
+            );
+            let clicked = action.clicked();
+            if active {
+                action.on_hover_text(
+                    "Check the playlist and external data now. F5 also works in the presentation.",
+                );
+                if enabled
+                    && (clicked || ui.input(check_shortcut))
+                    && let Some(session) = &mut self.session
+                {
+                    session.check();
+                    ctx.request_repaint();
+                }
+            } else if clicked {
+                self.start(ctx);
+            }
+            if ui
+                .add_enabled(
+                    active,
+                    egui::Button::new("Stop").min_size([64., 32.].into()),
+                )
+                .clicked()
+            {
+                self.session = None;
+                ctx.request_repaint();
+                self.error = false;
+                self.status = "Stopped".into();
+            }
+            if let Some(status) = playback {
+                if checking {
+                    ui.spinner();
+                } else if let Some(last) = &status.last_check {
+                    ui.add(egui::Label::new(RichText::new(last).size(12.)).truncate());
+                }
+            }
+        });
+    }
+
     fn playback_status(&mut self, ctx: &egui::Context) -> Result<Option<PlaybackStatus>> {
         let Some(session) = &mut self.session else {
             return Ok(None);
         };
         let status = session.status.lock().unwrap().clone();
-        if let Some(message) = &status.diagnostics {
+        if status.closed {
+            let message = status.diagnostics.trim();
             if let Some(exit) = session.child.try_wait()? {
                 self.error = !exit.success();
                 self.status = if exit.success() {
@@ -257,7 +502,7 @@ impl Window {
                 } else if message.is_empty() {
                     format!("Player exited with {exit}")
                 } else {
-                    message.clone()
+                    message.to_owned()
                 };
                 self.session = None;
                 return Ok(None);
@@ -295,44 +540,7 @@ impl eframe::App for Window {
                     .inner_margin(egui::Margin::symmetric(24, 14)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let ready = if self.network {
-                        !self.url.trim().is_empty()
-                    } else {
-                        self.file.is_some()
-                    };
-                    if ui
-                        .add_enabled(
-                            !active && ready,
-                            egui::Button::new(
-                                RichText::new(if self.fullscreen {
-                                    "Start takeover"
-                                } else {
-                                    "Play"
-                                })
-                                .strong()
-                                .color(Color32::BLACK),
-                            )
-                            .fill(accent)
-                            .min_size([76., 32.].into()),
-                        )
-                        .clicked()
-                    {
-                        self.start(ctx);
-                    }
-                    if ui
-                        .add_enabled(
-                            active,
-                            egui::Button::new("Stop").min_size([64., 32.].into()),
-                        )
-                        .clicked()
-                    {
-                        self.session = None;
-                        ctx.request_repaint();
-                        self.error = false;
-                        self.status = "Stopped".into();
-                    }
-                });
+                self.controls(ui, ctx, playback.as_ref(), accent);
 
                 let (message, warning, wake) = if self.session.is_some() {
                     playback
@@ -368,20 +576,44 @@ impl eframe::App for Window {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading(RichText::new("RSMIL Player").size(26.).strong());
                     if let Some(status) = playback.as_ref() {
-                        let byline = status.info.byline();
-                        let line = if byline.is_empty() {
-                            &status.info.description
-                        } else {
-                            &byline
-                        };
-                        if !line.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(line).color(accent)).truncate())
-                                .on_hover_text(status.info.summary());
+                        self.summary(ui, status, accent);
+                        let detail = status.diagnostics.trim();
+                        if !detail.is_empty() {
+                            ui.collapsing("Playback details", |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy details").clicked() {
+                                        ui.ctx().copy_text(detail.to_owned());
+                                    }
+                                    ui.label(
+                                        RichText::new("May include URLs and file paths").size(12.),
+                                    );
+                                });
+                                egui::ScrollArea::vertical()
+                                    .id_salt("diagnostics")
+                                    .max_height(100.)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(detail).monospace().size(12.),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+                            });
                         }
+                        ui.add_space(6.);
+                        ui.label(
+                            RichText::new(
+                                "F5 checks for updates. Stop playback to change settings.",
+                            )
+                            .color(Color32::from_rgb(151, 171, 181)),
+                        );
+                        return;
                     }
-                    if !active
-                        && let Some(path) =
-                            ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
+                    if let Some(path) =
+                        ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
                     {
                         self.network = false;
                         self.file = Some(path);
@@ -521,6 +753,76 @@ impl eframe::App for Window {
 mod tests {
     use super::*;
     use std::time::Instant;
+    #[test]
+    fn only_the_initial_f5_press_requests_a_check() {
+        let mut input = egui::InputState::default();
+        for (key, pressed, repeat, expected) in [
+            (egui::Key::F5, true, false, true),
+            (egui::Key::F5, true, true, false),
+            (egui::Key::F5, false, false, false),
+            (egui::Key::F4, true, false, false),
+        ] {
+            input.events = vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: Default::default(),
+            }];
+            assert_eq!(check_shortcut(&input), expected);
+        }
+    }
+
+    #[test]
+    fn summary_omits_network_credentials_and_tokens() {
+        let window = Window {
+            network: true,
+            url: "https://user:pass@example.com:8443/playlist.smil?access=secret#id".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            window.source_label(),
+            "https://example.com:8443/playlist.smil"
+        );
+        let mut status = PlaybackStatus::default();
+        assert!(status.receive("RSMIL_POLL 90"));
+        assert_eq!(status.poll, Some(90));
+    }
+
+    #[test]
+    fn refresh_reports_are_independent_of_visible_frames() {
+        let mut s = PlaybackStatus::default();
+        for line in [
+            "RSMIL_READY",
+            "RSMIL_VISIBLE",
+            "RSMIL_CHECKING",
+            "RSMIL_STALE",
+        ] {
+            assert!(s.receive(line));
+        }
+        assert!(s.visible && s.loaded && !s.checking && s.failure.is_some());
+        assert!(s.last_check.as_ref().unwrap().ends_with("Check failed"));
+        for (event, label) in [
+            ("RSMIL_UNCHANGED", "Up to date"),
+            ("RSMIL_UPDATED", "Playlist updated"),
+        ] {
+            s.receive("RSMIL_CHECKING");
+            assert!(s.checking);
+            s.receive(event);
+            assert!(s.visible && !s.checking && s.failure.is_none());
+            assert!(s.last_check.as_ref().unwrap().ends_with(label));
+        }
+    }
+
+    #[test]
+    fn diagnostic_history_stays_bounded_and_keeps_recent_unicode_errors() {
+        let mut s = PlaybackStatus::default();
+        s.record(&"🖥".repeat(5000));
+        s.record("latest error");
+        assert!(s.diagnostics.len() <= 4096);
+        assert!(s.diagnostics.ends_with("latest error\n"));
+    }
+
     #[test]
     fn external_state_fallback_survives_frame_changes_and_clears_on_recovery() {
         let mut status = PlaybackStatus::default();

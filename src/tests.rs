@@ -640,20 +640,32 @@ fn supervision_recovers_from_worker_errors_and_propagates_once_errors() {
     let (_tx, rx) = mpsc::sync_channel(1);
     let stop = AtomicBool::new(false);
     let mut calls = 0;
-    supervise(true, &stop, &rx, Duration::ZERO, |retry| {
-        calls += 1;
-        assert_eq!(retry, calls != 1);
-        match calls {
-            1 => bail!("startup failure"),
-            2 => panic!("test worker fault"),
-            _ => Ok(()),
-        }
-    })
+    supervise(
+        true,
+        &stop,
+        &rx,
+        &AtomicBool::new(false),
+        Duration::ZERO,
+        |retry| {
+            calls += 1;
+            assert_eq!(retry, calls != 1);
+            match calls {
+                1 => bail!("startup failure"),
+                2 => panic!("test worker fault"),
+                _ => Ok(()),
+            }
+        },
+    )
     .unwrap();
     assert_eq!(calls, 3);
-    let error = supervise(false, &stop, &rx, Duration::ZERO, |_| {
-        bail!("invalid playlist")
-    })
+    let error = supervise(
+        false,
+        &stop,
+        &rx,
+        &AtomicBool::new(false),
+        Duration::ZERO,
+        |_| bail!("invalid playlist"),
+    )
     .unwrap_err();
     assert_eq!(error.to_string(), "invalid playlist");
 }
@@ -663,12 +675,19 @@ fn stop_during_failed_startup_prevents_retry() {
     let (tx, rx) = mpsc::sync_channel(1);
     let stop = AtomicBool::new(false);
     let mut calls = 0;
-    supervise(true, &stop, &rx, Duration::from_secs(5), |_| {
-        calls += 1;
-        stop.store(true, Ordering::Relaxed);
-        tx.try_send(()).unwrap();
-        bail!("unavailable")
-    })
+    supervise(
+        true,
+        &stop,
+        &rx,
+        &AtomicBool::new(false),
+        Duration::from_secs(5),
+        |_| {
+            calls += 1;
+            stop.store(true, Ordering::Relaxed);
+            tx.try_send(()).unwrap();
+            bail!("unavailable")
+        },
+    )
     .unwrap();
     assert_eq!(calls, 1);
 }
@@ -3931,4 +3950,22 @@ fn unknown_media_end_waits_for_measurement_and_freezes_at_fractional_progress() 
         assert_eq!(frame.region.media_opacity, Some(opacity));
         assert_eq!(draw.opacity, fade);
     }
+}
+
+#[test]
+fn manual_checks_coalesce_and_wake_a_waiting_scheduler() {
+    let (wake, rx) = std::sync::mpsc::sync_channel(1);
+    let reload = Reload {
+        pending: AtomicBool::new(false),
+        wake,
+    };
+    reload.listen(&b"ignored"[..]);
+    assert!(rx.try_recv().is_err());
+    reload.listen(&b"RRR"[..]);
+    reload.request();
+    assert_eq!(rx.try_iter().count(), 1);
+    assert!(reload.pending.swap(false, Ordering::AcqRel));
+    reload.wake.try_send(()).unwrap();
+    reload.request();
+    assert!(reload.pending.load(Ordering::Acquire));
 }

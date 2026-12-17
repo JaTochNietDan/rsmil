@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Display {
     ctx: egui::Context,
+    reload: Option<Arc<crate::Reload>>,
     state: Arc<Mutex<State>>,
 }
 
@@ -835,6 +836,11 @@ impl eframe::App for Presentation {
         [0., 0., 0., 1.]
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(reload) = &self.display.reload
+            && ctx.input(crate::gui::check_shortcut)
+        {
+            reload.request();
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -871,6 +877,7 @@ impl eframe::App for Presentation {
 pub fn run(
     fullscreen: bool,
     blank_idle: bool,
+    reload: Option<Arc<crate::Reload>>,
     play: impl FnOnce(Display) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let viewport = egui::ViewportBuilder::default()
@@ -895,6 +902,7 @@ pub fn run(
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
             let display = Display {
+                reload,
                 ctx: cc.egui_ctx.clone(),
                 state: Default::default(),
             };
@@ -947,6 +955,7 @@ mod tests {
             r#"<smil><body><par><brush dur="1s"/><brush begin="accesskey(x)" dur="1s"/></par></body></smil>"#,
             &url::Url::parse("file:///test.smil").unwrap(),chrono::Utc::now()).unwrap();
         let display = Display {
+            reload: None,
             ctx: Default::default(),
             state: Default::default(),
         };

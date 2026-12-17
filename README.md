@@ -17,6 +17,8 @@ Drop a playlist into the launcher, browse for a file, or enter a network URL. Ch
 
 RSMIL keeps one presentation window open through media changes, scheduled gaps, and playlist updates. Windowed playback keeps the size you choose. Full-screen takeover fills the display and hides the cursor except over interactive targets. On macOS, takeover uses a fixed borderless window sized to the entire screen, with the Dock and menu bar hidden while the app is active. During gaps the launcher shows that the schedule is waiting for visuals. To leave only the playlist background or black on screen, select **Hide waiting message during gaps** or pass `--blank-idle`. Play, Stop and the status line stay visible while you scroll through settings.
 
+Use **Check now** in the launcher or press **F5** in a continuous presentation to check the playlist and external state, even with polling off. Unchanged content keeps its place. If an update fails, open **Playback details** in the launcher to inspect the latest diagnostics. They may contain private URLs or file paths. During startup recovery, **Retry now** or **F5** skips the five-second wait.
+
 For unattended playback, pass a file or URL directly to the player.
 
 ```sh
