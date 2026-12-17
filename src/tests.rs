@@ -319,7 +319,7 @@ fn parallel_regions_scale_inside_a_stable_window() {
         <region xml:id="left" width="50%" fit="meet"/>
         <region id="right" right="0" width="500px" z-index="2" fit="slice"/>
       </layout></head>
-      <body><par><img region="left" dur="5s" src="a"/><video region="right" src="b"/></par></body>
+      <body><par><img region="left" dur="5s" src="a"/><video region="right" src="b" mediaAlign="midRight"/></par></body>
     </smil>"#;
     let base = Url::parse("file:///show.smil").unwrap();
     let root = playlist::parse(xml, &base, epoch()).unwrap();
@@ -341,6 +341,8 @@ fn parallel_regions_scale_inside_a_stable_window() {
     assert_eq!(left, Rect::from_min_max(pos2(0., 200.), pos2(400., 600.)));
     assert_eq!(content.size(), vec2(400., 200.));
     let (right, cropped) = region(1).rects(screen, media);
+    assert_eq!(content.min, left.min);
+    assert_eq!(cropped.right(), right.right());
     assert_eq!(right.left(), left.right());
     assert_eq!(cropped.size(), vec2(800., 400.));
     assert!(region(1).z > region(0).z);

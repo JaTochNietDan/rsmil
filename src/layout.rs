@@ -1,4 +1,6 @@
 //! Resolve SMIL layout coordinates independently of the native window size.
+mod alignment;
+use alignment::{Alignment, Points};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Color32, Rect, Vec2, pos2, vec2};
 use roxmltree::Node;
@@ -33,6 +35,7 @@ pub struct Region {
     pub fit: Fit,
     pub index: usize,
     clip: Option<Rect>,
+    alignment: Option<Alignment>,
 }
 
 pub fn contain(screen: Rect, size: Vec2) -> Rect {
@@ -74,16 +77,14 @@ impl Region {
 
     pub fn rects(self, screen: Rect, size: Vec2) -> (Rect, Rect) {
         let (bounds, scale) = self.bounds(screen);
-        let ratio = bounds.size() / size;
-        let content = match self.fit {
-            Fit::Fill => bounds,
-            Fit::Hidden => Rect::from_min_size(bounds.min, size * scale),
-            Fit::Meet => contain(bounds, size),
-            Fit::MeetBest => {
-                Rect::from_center_size(bounds.center(), size * ratio.x.min(ratio.y).min(scale))
+        let alignment = self.alignment.unwrap_or_else(|| {
+            if self.fit == Fit::Hidden {
+                Alignment::default()
+            } else {
+                Alignment::centered()
             }
-            Fit::Slice => Rect::from_center_size(bounds.center(), size * ratio.x.max(ratio.y)),
-        };
+        });
+        let content = alignment.place(self.fit, bounds, scale, size);
         (self.clip(screen), content)
     }
 }
@@ -107,6 +108,7 @@ impl Default for Scene {
 #[derive(Default)]
 pub struct Layout {
     pub scene: Scene,
+    points: Points,
     regions: HashMap<String, usize>,
 }
 
@@ -252,15 +254,22 @@ impl Layout {
         result.scene.0[0] = Plane {
             region: Region {
                 canvas: Some(size),
+                alignment: Some(Alignment::default()),
                 ..Default::default()
             },
             background: color(root)?,
             ..Default::default()
         };
+        let is_point = |n: &Node| {
+            n.has_tag_name("regPoint") && n.tag_name().namespace() == node.tag_name().namespace()
+        };
+        for n in node.children().filter(is_point) {
+            result.points.declare(n)?;
+        }
         for n in node
             .children()
             .filter(Node::is_element)
-            .filter(|n| *n != root)
+            .filter(|n| *n != root && !is_point(n))
         {
             result.read_region(n, 0, 1)?;
         }
@@ -314,6 +323,11 @@ impl Layout {
                 Some("auto") | None => 0,
                 Some(v) => v.parse().context("invalid region z-index")?,
             },
+            alignment: if dynamic {
+                p.alignment
+            } else {
+                self.points.resolve(n, Some(Alignment::default()))?
+            },
             fit: if dynamic {
                 p.fit
             } else {
@@ -363,6 +377,7 @@ impl Layout {
         if let Some(value) = n.attribute("fit") {
             region.fit = fit(value)?;
         }
+        region.alignment = self.points.resolve(n, region.alignment)?;
         Ok(region)
     }
 }
@@ -375,6 +390,111 @@ mod tests {
     fn layout(regions: &str) -> Result<Layout> {
         let xml = format!(r#"<layout><root-layout width="800" height="400"/>{regions}</layout>"#);
         Layout::parse(roxmltree::Document::parse(&xml)?.root_element())
+    }
+
+    fn picture(layout: &mut Layout, attrs: &str) -> Region {
+        let xml = format!(r#"<img region="r" {attrs}/>"#);
+        layout
+            .resolve(roxmltree::Document::parse(&xml).unwrap().root_element())
+            .unwrap()
+    }
+
+    #[test]
+    fn media_align_presets_pin_matching_edges() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 400.));
+        let mut layout = layout(r#"<region id="r" fit="hidden"/>"#).unwrap();
+        for (i, key) in [
+            "topLeft",
+            "topMid",
+            "topRight",
+            "midLeft",
+            "center",
+            "midRight",
+            "bottomLeft",
+            "bottomMid",
+            "bottomRight",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let region = picture(&mut layout, &format!(r#"mediaAlign="{key}""#));
+            let (_, rect) = region.rects(screen, vec2(200., 100.));
+            assert_eq!(rect.min, pos2((i % 3) as f32 * 300., (i / 3) as f32 * 150.));
+        }
+    }
+
+    #[test]
+    fn point_applies_to_subregion_at_each_scale() {
+        let mut layout = layout(
+            r#"<region id="r" fit="hidden" regPoint="logo"/>
+          <regPoint xml:id="logo" right="20px" bottom="25%" regAlign="bottomRight"/>"#,
+        )
+        .unwrap();
+        let region = picture(&mut layout, r#"left="50%" height="50%""#);
+        for scale in [0.5, 1., 2.] {
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 800.) * scale);
+            let (clip, rect) = region.rects(screen, vec2(100., 50.));
+            assert_eq!(clip.min, pos2(400., 200.) * scale);
+            assert_eq!(rect.min, pos2(680., 300.) * scale);
+            assert_eq!(rect.max, pos2(780., 350.) * scale);
+        }
+    }
+
+    #[test]
+    fn centered_off_axis_fit_uses_near_and_far_edges() {
+        let mut layout = layout(
+            r#"<region id="r" mediaAlign="center" regPoint="p"/>
+          <regPoint id="p" left="25%" top="150"/>"#,
+        )
+        .unwrap();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 400.));
+        for (fit, expected) in [
+            ("meet", (300., 300.)),
+            ("meetBest", (100., 100.)),
+            ("fill", (400., 300.)),
+            ("slice", (1200., 1200.)),
+            ("hidden", (100., 100.)),
+        ] {
+            let r = picture(&mut layout, &format!(r#"fit="{fit}""#));
+            let (clip, rect) = r.rects(screen, Vec2::splat(100.));
+            assert_eq!(rect.size(), vec2(expected.0, expected.1));
+            assert_eq!(rect.center(), pos2(200., 150.));
+            assert_eq!(clip, screen);
+        }
+    }
+
+    #[test]
+    fn individual_attributes_override_shorthand_and_unknown_points_fall_back() {
+        let mut layout =
+            layout(r#"<region id="r" fit="hidden" mediaAlign="bottomRight"/>"#).unwrap();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 400.));
+        let mut draw = |attrs| {
+            picture(&mut layout, attrs)
+                .rects(screen, Vec2::splat(100.))
+                .1
+        };
+        assert_eq!(
+            draw(r#"mediaAlign="center" regAlign="topLeft""#).min,
+            screen.center()
+        );
+        assert_eq!(draw(r#"regAlign="center""#).center(), screen.min);
+        assert_eq!(
+            draw(r#"regPoint="missing" regAlign="topLeft""#).min,
+            screen.min
+        );
+        assert_eq!(draw("").max, screen.max);
+    }
+
+    #[test]
+    fn rejects_invalid_point_declarations() {
+        for bad in [
+            r#"<regPoint/>"#,
+            r#"<regPoint id="p" top="-5%"/>"#,
+            r#"<regPoint id="p"/><regPoint id="p"/>"#,
+            r#"<region mediaAlign="middle"/>"#,
+        ] {
+            assert!(layout(bad).is_err());
+        }
     }
 
     #[test]
