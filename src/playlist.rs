@@ -1483,7 +1483,26 @@ impl Item {
         (duration > 0 && duration < Tick::MAX).then_some(duration)
     }
 
-    fn fixed_end(&self) -> Option<Tick> {
+    // In a sequence a hyperlink can resolve an unknown media end. Keep
+    // this separate from fixed_end so normal playback still waits for EOF.
+    pub(crate) fn unresolved_media(&self) -> bool {
+        self.guard.is_none()
+            && self.end.is_none()
+            && self.extra_times.is_empty()
+            && matches!(self.begin, Time::Offset(_))
+            && (self.dur == Some(Tick::MAX)
+                && matches!(self.kind, Kind::Media { .. } | Kind::Inline { .. })
+                || self.dur.is_none()
+                    && matches!(
+                        self.kind,
+                        Kind::Media {
+                            media_type: MediaType::Video | MediaType::Audio,
+                            ..
+                        }
+                    ))
+    }
+
+    pub(crate) fn fixed_end(&self) -> Option<Tick> {
         let Time::Offset(begin) = self.begin else {
             return None;
         };
@@ -1652,10 +1671,12 @@ impl Item {
         } else {
             None
         };
+        let mut unresolved = false;
         let ancestor = base
             .zip(cursor)
             .map(|(base, first)| crate::state::links::Ancestor {
                 slot: 0,
+                unresolved,
                 first,
                 limit: crate::player::Active::first_limit(self, base, first),
             });
@@ -1669,6 +1690,7 @@ impl Item {
                 if let Some(parent) = ancestor {
                     path.push(crate::state::links::Ancestor {
                         slot: index,
+                        unresolved,
                         ..parent
                     });
                 }
@@ -1677,7 +1699,15 @@ impl Item {
                     path.pop();
                 }
                 if sequence {
-                    cursor = cursor.and_then(|t| t.checked_add(child.fixed_end()?));
+                    cursor = cursor.and_then(|t| match child.fixed_end() {
+                        Some(span) => t.checked_add(span),
+                        // Add the measured span when a link is followed.
+                        None if child.unresolved_media() => {
+                            unresolved = true;
+                            Some(t)
+                        }
+                        None => None,
+                    });
                 }
             }
         }

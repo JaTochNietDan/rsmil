@@ -381,7 +381,14 @@ impl<'a> Active<'a> {
             .map_or(0, |r| r.shift)
     }
 
-    fn destination_time(&self, route: &crate::state::links::Destination, now: Tick) -> Tick {
+    fn destination_time(
+        &self,
+        route: &crate::state::links::Destination,
+        now: Tick,
+        history: &mut crate::state::links::SequenceHistory,
+    ) -> Tick {
+        let mut item = self.item;
+        history.interrupted = None;
         let mut live = Some(self);
         let mut shift: Tick = 0;
         let (mut lower, mut upper) = (0, Tick::MAX);
@@ -402,6 +409,26 @@ impl<'a> Active<'a> {
             };
             lower = start.clamp(lower, upper);
             upper = end.clamp(lower, upper);
+            let (Kind::Seq(items) | Kind::Par(items, _)) = &item.kind else {
+                unreachable!("only sequence and parallel branches have scheduled paths")
+            };
+            if parent.unresolved {
+                let playing = live.and_then(|active| match &active.state {
+                    State::Seq {
+                        index,
+                        child: Some(child),
+                        ..
+                    } if child.anchor <= now
+                        && !matches!(child.state, State::New | State::Done(_)) =>
+                    {
+                        Some(*index)
+                    }
+                    _ => None,
+                });
+                let delta = history.resolve(&items[..parent.slot], playing, start, upper, now);
+                shift = shift.saturating_add(delta);
+            }
+            item = &items[parent.slot];
             live = live.and_then(|active| match &active.state {
                 State::Seq { index, child, .. } if *index == parent.slot => child.as_deref(),
                 State::Par { children, .. } => children.get(parent.slot).and_then(Option::as_ref),
@@ -431,7 +458,9 @@ impl<'a> Active<'a> {
             let Some(target) = routes.seek(input, automatic) else {
                 return false;
             };
-            routes.shift = self.destination_time(target, now).saturating_sub(elapsed);
+            let at = self.destination_time(&target, now, &mut routes.history);
+            routes.history.rewind(at);
+            routes.shift = at.saturating_sub(elapsed);
             // Release decoders before sampling the new position. Keep state
             // and the presentation surface across the jump.
             *self = Self::new(self.item, 0, Tick::MAX);
@@ -713,6 +742,15 @@ impl<'a> Active<'a> {
         if let Step::Done(at) = *step {
             self.project_end(at, now, pending);
         }
+        // Traversing an entire interval during a seek resolves syncbases,
+        // but must not synthesize playback events for the skipped media.
+        let skipped = matches!(step, Step::Done(_))
+            && self.observed.is_none()
+            && pending
+                .model
+                .as_ref()
+                .and_then(|m| m.links.as_ref())
+                .is_some_and(|r| r.history.rebuilding);
         let mut send = |point, at: Tick| {
             pending.signals.insert(
                 Input::Boundary(self.item.node, point),
@@ -725,7 +763,7 @@ impl<'a> Active<'a> {
             if flags.begin {
                 send(Point::Begin, self.anchor);
             }
-            if flags.begin_event && !matches!(step,Step::Done(t) if *t<now) {
+            if flags.begin_event && !skipped && !matches!(step,Step::Done(t) if *t<now) {
                 send(Point::Event(Event::Begin), self.anchor);
             }
         } else if self.observed != Some(self.iteration)
@@ -745,7 +783,7 @@ impl<'a> Active<'a> {
             if flags.end {
                 send(Point::End, at);
             }
-            if flags.end_event && (!first || at == now) {
+            if flags.end_event && !skipped && (!first || at == now) {
                 send(Point::Event(Event::End), at);
             }
         }
@@ -1169,6 +1207,16 @@ impl<'a> Active<'a> {
                     let active = child.get_or_insert_with(|| {
                         Box::new(Self::new_at(item, *cursor, self.limit, delay))
                     });
+                    if entering
+                        && let Some(routes) = pending.model.as_ref().and_then(|m| m.links.as_ref())
+                        && routes.history.rebuilding
+                        && let Some(end) = routes.history.end(item.node, active.anchor)
+                    {
+                        active.set_end(end);
+                        if routes.history.interrupted == Some(item.node) {
+                            active.observed = Some(0);
+                        }
+                    }
                     if !entering && active.calendar_end != Tick::MAX {
                         let end = active.calendar_end.saturating_sub(delay);
                         if end < active.active_end {
@@ -1203,6 +1251,13 @@ impl<'a> Active<'a> {
                             return Ok(Step::Wake(next));
                         }
                         Step::Done(t) => {
+                            if !choice
+                                && item.unresolved_media()
+                                && let Some(routes) =
+                                    pending.model.as_mut().and_then(|m| m.links.as_mut())
+                            {
+                                routes.history.record(item.node, active.anchor, t);
+                            }
                             // An entrance cannot outlive its target, even if the filter
                             // repeats indefinitely or natural EOF arrives early.
                             if self.transition_end.take().is_some() {

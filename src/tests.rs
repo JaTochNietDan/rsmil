@@ -3051,7 +3051,7 @@ fn hotspot_events_are_resolvable_and_links_validate_their_destination() {
     for body in [
         r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next" begin="indefinite"/><img src="c" xml:id="next" begin="indefinite"/></par>"##,
         r##"<par><img src="a"><area href="#missing"/></img></par>"##,
-        r##"<video src="unknown"/><img src="a"><area href="#next"/></img><img src="b" id="next"/>"##,
+        r##"<par><img src="a"><area href="#next"/></img><img src="b" id="next" begin="accesskey(x)"/></par>"##,
     ] {
         assert!(parse(body).is_err());
     }
@@ -3201,6 +3201,144 @@ fn seek_clamps_to_live_and_future_parent_boundaries() {
             expected.push(("file:///demo/menu".into(), 1000));
         }
         assert_eq!(*d.starts.borrow(), expected, "{body}");
+    }
+}
+
+#[test]
+fn forward_seek_resolves_unbounded_sequence_and_notifies_only_the_interrupted_item() {
+    let item = parse(
+        r##"<par dur="20s">
+      <video src="base" dur="20s"/>
+      <seq>
+        <video src="stream" id="live"><area href="#menu"/></video>
+        <brush id="gap" dur="2s"/>
+        <audio src="skipped" begin="300ms" id="skip"/>
+        <par begin="200ms"><img src="menu" id="menu" dur="1s"/></par>
+      </seq>
+      <img src="cut" begin="live.endEvent+2500ms" dur="500ms"/>
+      <img src="wrong" begin="skip.beginEvent;skip.endEvent;gap.endEvent" dur="5s"/>
+    </par>"##,
+    )
+    .unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    d.starts.borrow_mut().clear();
+    a.input(*inputs.iter().next().unwrap(), 1200);
+    assert_eq!(settle(&mut a, &d, 1200), Step::Wake(1700));
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/base".into(), 3700),
+            ("file:///demo/menu".into(), 0),
+            ("file:///demo/cut".into(), 0)
+        ]
+    );
+    assert_eq!(settle(&mut a, &d, 1700), Step::Wake(2200));
+}
+
+#[test]
+fn later_navigation_uses_a_completed_streams_observed_end() {
+    let item = parse(
+        r##"<seq><video src="stream"/><img src="ad" dur="4s"><area href="#menu"/></img>
+      <img src="menu" id="menu" dur="1s"/></seq>"##,
+    )
+    .unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    d.eof.set(true);
+    assert_eq!(settle(&mut a, &d, 1800), Step::Wake(5800));
+    d.eof.set(false);
+    a.input(*inputs.iter().next().unwrap(), 2100);
+    assert_eq!(settle(&mut a, &d, 2100), Step::Wake(3100));
+    assert_eq!(settle(&mut a, &d, 3100), Step::Done(3100));
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/stream".into(), 0),
+            ("file:///demo/ad".into(), 0),
+            ("file:///demo/menu".into(), 0)
+        ]
+    );
+}
+
+#[test]
+fn backward_jump_reopens_interrupted_sequence_and_recomputes_next_cut() {
+    let item = parse(
+        r##"<par dur="15s"><video src="base" dur="15s"/>
+       <seq><video id="opening" src="stream" dur="indefinite"><area href="#next"/></video>
+       <img id="next" src="after" dur="1s"><area href="#opening"/></img></seq></par>"##,
+    )
+    .unwrap();
+    let mut inputs = std::collections::HashSet::new();
+    item.inputs(&mut inputs);
+    let mut buttons: Vec<_> = inputs
+        .into_iter()
+        .filter_map(|i| match i {
+            timing::Input::Activate(node) => Some(node),
+            _ => None,
+        })
+        .collect();
+    buttons.sort_by_key(|n| n.get());
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    for (index, now, offset, source) in [
+        (0, 500, 500, "after"),
+        (1, 900, 0, "stream"),
+        (0, 3100, 2200, "after"),
+    ] {
+        d.starts.borrow_mut().clear();
+        a.input(timing::Input::Activate(buttons[index]), now);
+        settle(&mut a, &d, now);
+        assert_eq!(
+            *d.starts.borrow(),
+            [
+                ("file:///demo/base".into(), offset),
+                (format!("file:///demo/{source}"), 0)
+            ]
+        );
+    }
+}
+
+#[test]
+fn repeated_sequence_seek_does_not_replay_skipped_events_at_the_landing_time() {
+    let item = parse(
+        r##"<par dur="7s">
+        <seq dur="3s" repeatCount="2">
+            <video src="live"><area href="#menu" begin="500ms" actuate="onLoad"/></video>
+            <video id="skipped" src="unused"/>
+            <img id="menu" src="menu" dur="1s"/>
+        </seq>
+        <img src="wrong" begin="skipped.beginEvent;skipped.endEvent" dur="200ms"/>
+        <img src="sync" begin="skipped.end+100ms" dur="200ms"/>
+    </par>"##,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for base in [0, 3000] {
+        d.starts.borrow_mut().clear();
+        for (now, next) in [(0, 500), (500, 600), (600, 800), (800, 1500), (1500, 3000)] {
+            assert_eq!(
+                settle(&mut a, &d, base + now),
+                Step::Wake(base + next),
+                "{base} + {now}"
+            );
+        }
+        assert_eq!(
+            *d.starts.borrow(),
+            [
+                ("file:///demo/live".into(), 0),
+                ("file:///demo/menu".into(), 0),
+                ("file:///demo/sync".into(), 0)
+            ]
+        );
     }
 }
 

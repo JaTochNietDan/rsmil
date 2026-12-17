@@ -12,6 +12,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub struct Ancestor {
     pub slot: usize,
+    pub unresolved: bool,
     pub first: Tick,
     pub limit: Tick,
 }
@@ -37,8 +38,71 @@ pub struct Routes {
     plan: Arc<Plan>,
     selected: HashMap<NodeId, NodeId>,
     pub shift: Tick,
+    pub history: SequenceHistory,
     // Reconstructing a timeline can enter the same onLoad link again.
     followed: HashSet<Input>,
+}
+
+// Only retain the latest interval per authored item. A later iteration
+// has a different anchor, so it cannot inherit an earlier EOF.
+#[derive(Clone, Default)]
+pub struct SequenceHistory {
+    ends: HashMap<NodeId, (Tick, Tick)>,
+    pub interrupted: Option<NodeId>,
+    pub rebuilding: bool,
+}
+
+impl SequenceHistory {
+    pub fn record(&mut self, node: NodeId, anchor: Tick, end: Tick) {
+        self.ends.insert(node, (anchor, end));
+    }
+
+    pub fn end(&self, node: NodeId, anchor: Tick) -> Option<Tick> {
+        self.ends
+            .get(&node)
+            .filter(|(at, _)| *at == anchor)
+            .map(|(_, end)| *end)
+    }
+
+    // The compiled path includes known spans. Add only unresolved
+    // siblings, resolving them in sequence order without opening media.
+    pub fn resolve(
+        &mut self,
+        siblings: &[crate::playlist::Item],
+        playing: Option<usize>,
+        start: Tick,
+        limit: Tick,
+        now: Tick,
+    ) -> Tick {
+        let mut cursor = start;
+        let mut delta: Tick = 0;
+        for (index, item) in siblings.iter().enumerate() {
+            if let Some(span) = item.fixed_end() {
+                cursor = cursor.saturating_add(span);
+                continue;
+            }
+            let anchor = item.begin.resolve(cursor);
+            let end = self.end(item.node, anchor).unwrap_or_else(|| {
+                let at = if playing == Some(index) {
+                    self.interrupted = Some(item.node);
+                    now
+                } else {
+                    anchor
+                };
+                let end = at.max(anchor.saturating_add(item.min)).min(limit);
+                self.record(item.node, anchor, end);
+                end
+            });
+            delta = delta.saturating_add(end.saturating_sub(cursor));
+            cursor = end;
+        }
+        delta
+    }
+
+    pub fn rewind(&mut self, target: Tick) {
+        self.ends.retain(|_, (_, end)| *end <= target);
+        self.rebuilding = true;
+    }
 }
 
 impl Plan {
@@ -86,6 +150,7 @@ impl Plan {
             selected: HashMap::new(),
             followed: HashSet::new(),
             shift: 0,
+            history: SequenceHistory::default(),
         }))
     }
 }
@@ -101,7 +166,7 @@ impl Routes {
         )
     }
 
-    pub fn seek(&mut self, input: Input, automatic: bool) -> Option<&Destination> {
+    pub fn seek(&mut self, input: Input, automatic: bool) -> Option<Arc<Destination>> {
         let destination = self.plan.seeks.get(&input)?;
         if automatic {
             if !self.followed.insert(input) {
@@ -110,9 +175,10 @@ impl Routes {
         } else {
             self.followed.clear();
         }
-        Some(destination)
+        Some(Arc::clone(destination))
     }
     pub fn settled(&mut self) {
+        self.history.rebuilding = false;
         self.followed.clear();
     }
 
