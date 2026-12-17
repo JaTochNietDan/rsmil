@@ -1,6 +1,6 @@
 //! SMIL exclusive timing. A suspended child keeps its local clock and decoder.
 //! The enclosing exclusive timeline continues to advance while it waits.
-use super::{Active, Decoder, Step, events::Events};
+use super::{Active, Decoder, Step, Traversals, events::Events};
 use crate::{
     playlist::{EndSync, Item, Kind, Restart},
     timing::Tick,
@@ -165,14 +165,33 @@ impl<'a> Running<'a> {
         });
         self.queue.insert(pos, entry);
     }
-    fn finish(&mut self, at: Tick) {
-        let current = self.current.take().unwrap();
+    fn close(&mut self, mut current: Playing<'a>, at: Tick, now: Tick, pending: &mut Traversals) {
         self.ended[current.index] = true;
         self.last = self.last.max(at);
-        self.events
-            .observe(current.index, &current.child, &Step::Done(at), at);
+        self.events.observe(
+            current.index,
+            &current.child,
+            &Step::Done(at),
+            now,
+            current.delay,
+        );
+        // Arbitration and expiration can end a child without stepping it.
+        // Publish the boundary in the same clock as the enclosing excl.
+        if current.child.item.publish.is_some() {
+            current.child.publish(&Step::Done(at), now, pending);
+        }
     }
-    fn request(&mut self, index: usize, at: Tick) -> Result<()> {
+    fn finish(&mut self, at: Tick, now: Tick, pending: &mut Traversals) {
+        let current = self.current.take().unwrap();
+        self.close(*current, at, now, pending);
+    }
+    fn request(
+        &mut self,
+        index: usize,
+        at: Tick,
+        now: Tick,
+        pending: &mut Traversals,
+    ) -> Result<()> {
         let item = &self.items[index];
         if self.started[index] && item.restart == Restart::Never {
             return Ok(());
@@ -188,7 +207,7 @@ impl<'a> Running<'a> {
                 policy.interrupt(self.policies[index])
             };
             match action {
-                Action::Stop => self.finish(at),
+                Action::Stop => self.finish(at, now, pending),
                 Action::Never => return Ok(()),
                 Action::Defer => {
                     self.enqueue(Waiting {
@@ -225,7 +244,7 @@ impl<'a> Running<'a> {
         }
         Ok(())
     }
-    fn expire(&mut self, now: Tick) -> Tick {
+    fn expire(&mut self, cutoff: Tick, now: Tick, pending: &mut Traversals) -> Tick {
         let mut wake = self.limit;
         // Explicit end times remain in the parent clock while a child waits.
         let mut i = 0;
@@ -234,13 +253,10 @@ impl<'a> Running<'a> {
             if !(self.items[entry.index].legacy_repeat && entry.suspended.is_some())
                 && let Some(end) = self.events.end(entry.index, entry.since)
             {
-                if end <= now {
+                if end <= cutoff {
                     let entry = self.queue.remove(i).unwrap();
                     if let Some(p) = entry.suspended {
-                        self.events
-                            .observe(p.index, &p.child, &Step::Done(end), end);
-                        self.ended[p.index] = true;
-                        self.last = self.last.max(end);
+                        self.close(*p, end, now, pending);
                     }
                     continue;
                 }
@@ -271,8 +287,8 @@ impl<'a> Running<'a> {
                     .saturating_add(p.delay)
                     .min(scheduled);
                 if end <= at {
-                    self.finish(end);
-                    self.expire(end);
+                    self.finish(end, now, pending);
+                    self.expire(end, now, pending);
                     self.resume(end)?;
                 }
             }
@@ -288,9 +304,9 @@ impl<'a> Running<'a> {
                 };
                 candidate = selected;
             }
-            self.request(index, at)?;
+            self.request(index, at, now, pending)?;
         }
-        wake = wake.min(self.expire(now));
+        wake = wake.min(self.expire(now, now, pending));
         if self.current.is_none() {
             self.resume(self.last)?;
         }
@@ -309,11 +325,11 @@ impl<'a> Running<'a> {
             };
             match step {
                 Step::Wake(t) => {
-                    self.events.observe(p.index, &p.child, &step, now);
+                    self.events.observe(p.index, &p.child, &step, now, p.delay);
                     wake = wake.min(t);
                 }
                 Step::Done(t) => {
-                    self.finish(t);
+                    self.finish(t, now, pending);
                 }
             }
         }

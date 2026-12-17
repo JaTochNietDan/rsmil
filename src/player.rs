@@ -154,6 +154,7 @@ pub struct Active<'a> {
     cue_repeats: Option<Box<Repeats>>,
     observed: Option<u64>,
     predicted: bool,
+    rejected: bool,
     start: Tick,
     limit: Tick,
     state: State<'a>,
@@ -240,6 +241,7 @@ impl<'a> Active<'a> {
             cue_repeats: None,
             observed: None,
             predicted: false,
+            rejected: false,
             active_end,
             waiting_end: false,
             forecast: None,
@@ -496,7 +498,7 @@ impl<'a> Active<'a> {
     fn publish(&mut self, step: &Step, now: Tick, pending: &mut Traversals) {
         use crate::timing::{Event, Point};
         let flags = self.item.publish.as_ref().unwrap();
-        if self.observed == Some(u64::MAX) {
+        if self.rejected || self.observed == Some(u64::MAX) {
             return;
         }
         if flags.forecast
@@ -521,15 +523,18 @@ impl<'a> Active<'a> {
                 send(Point::Begin, self.anchor);
             }
             if flags.begin_event && !matches!(step,Step::Done(t) if *t<now) {
-                send(Point::Event(Event::Begin), now);
+                send(Point::Event(Event::Begin), self.anchor);
             }
         } else if self.observed != Some(self.iteration)
             && !matches!(self.state, State::New | State::Done(_))
         {
             self.observed = Some(self.iteration);
             if flags.repeat {
-                send(Point::Event(Event::Repeat(Some(self.iteration))), now);
-                send(Point::Event(Event::Repeat(None)), now);
+                send(
+                    Point::Event(Event::Repeat(Some(self.iteration))),
+                    self.start,
+                );
+                send(Point::Event(Event::Repeat(None)), self.start);
             }
         }
         if let Step::Done(at) = *step {
@@ -538,7 +543,7 @@ impl<'a> Active<'a> {
                 send(Point::End, at);
             }
             if flags.end_event && (!first || at == now) {
-                send(Point::Event(Event::End), now);
+                send(Point::Event(Event::End), at);
             }
         }
     }
@@ -665,7 +670,7 @@ impl<'a> Active<'a> {
             && let Some(attrs) = self.item.templates.as_ref().filter(|t| t.measure_text)
         {
             if !pending.accepts(self.item) {
-                self.observed = Some(u64::MAX);
+                self.rejected = true;
                 self.earliest_end = self.start;
                 return Ok(self.finish(self.start));
             }
@@ -714,7 +719,7 @@ impl<'a> Active<'a> {
             self.held.clear();
         }
         if matches!(self.state, State::New) && !guard_checked && !pending.accepts(self.item) {
-            self.observed = Some(u64::MAX);
+            self.rejected = true;
             self.earliest_end = self.start;
             return Ok(self.finish(self.start));
         }
@@ -1069,7 +1074,7 @@ impl<'a> Active<'a> {
                     let timing = (child.forecast, child.period);
                     let step = child.step_inner(now, decoder, pending)?;
                     if let Some(events) = events {
-                        events.observe(index, child, &step, now);
+                        events.observe(index, child, &step, now, 0);
                     }
                     match step {
                         Step::Wake(t) => wake = Some(wake.map_or(t, |v| v.min(t))),

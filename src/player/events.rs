@@ -247,16 +247,16 @@ impl Events {
         }
     }
 
-    pub fn observe(&mut self, index: usize, child: &Active, step: &Step, now: Tick) {
+    pub fn observe(&mut self, index: usize, child: &Active, step: &Step, now: Tick, delay: Tick) {
         let Some(source) = self.sources.get_mut(&index) else {
             return;
         };
-        if now < child.anchor || source.ended {
+        if now < child.anchor || source.ended || child.rejected {
             return;
         }
         let done = matches!(step, Step::Done(_));
         // Joining an already expired interval must not replay missed events.
-        if source.iteration.is_none() && done && now > child.limit {
+        if source.iteration.is_none() && matches!(*step,Step::Done(at) if at<now) {
             source.ended = true;
             return;
         }
@@ -270,14 +270,19 @@ impl Events {
         }
         source.ended = done;
         for l in &mut source.listeners {
-            let fire = match l.event {
-                Event::Begin => begin,
-                Event::End => done,
-                Event::Repeat(n) => repeat && n.is_none_or(|n| n == child.iteration),
+            // The scheduling pass can be late. Use the boundary in the
+            // parent clock, including any time suspended by an excl.
+            let at = match (l.event, step) {
+                (Event::Begin, _) if begin => child.anchor,
+                (Event::End, Step::Done(at)) => *at,
+                (Event::Repeat(n), _) if repeat && n.is_none_or(|n| n == child.iteration) => {
+                    child.start.saturating_add(delay)
+                }
+                _ => continue,
             };
-            if fire && !l.consumed {
+            if !l.consumed {
                 l.consumed = l.once;
-                let at = now.saturating_add(l.offset);
+                let at = at.saturating_add(l.offset);
                 self.times[l.target].insert(l.end, at);
                 self.dirty = true;
             }
@@ -370,6 +375,21 @@ impl Events {
                     if item.restart == Restart::WhenNotActive && active {
                         times.begins.pop_first();
                         continue;
+                    }
+                    // An immediate restart still owes listeners the previous
+                    // interval's end. Drain it before swapping in the new child.
+                    if active
+                        && item.restart == Restart::Always
+                        && !matches!(current.state, State::Done(_))
+                        && (current.iteration > 0 || !matches!(current.state, State::New))
+                        && (self.sources.contains_key(&i) || item.publish.is_some())
+                    {
+                        let current = slot.as_mut().unwrap();
+                        current.earliest_end = current.earliest_end.min(at);
+                        current.finish(at);
+                        changed = true;
+                        self.dirty = true;
+                        break;
                     }
                     if current.boundary(true, false) == Some(at) {
                         times.ends.remove(&at);

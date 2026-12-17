@@ -999,7 +999,7 @@ fn settle(active: &mut Active<'_>, d: &Fake, now: Tick) -> Step {
 }
 
 #[test]
-fn observed_begin_and_end_events_use_dispatch_time_and_keep_delayed_cues() {
+fn late_dispatch_preserves_begin_and_end_timestamps() {
     let item = parse(
         r#"<par>
         <img src="before" begin="movie.beginEvent - 0.25s" end="movie.endEvent + 250ms"/>
@@ -1012,11 +1012,97 @@ fn observed_begin_and_end_events_use_dispatch_time_and_keep_delayed_cues() {
     let mut a = Active::new(&item, 0, Tick::MAX);
     assert_eq!(settle(&mut a, &d, 0), Step::Wake(1000));
     assert_eq!(settle(&mut a, &d, 1100), Step::Wake(3000));
-    assert_eq!(d.starts.borrow()[1], ("file:///demo/before".into(), 250));
-    assert_eq!(settle(&mut a, &d, 3010), Step::Wake(3260));
-    assert_eq!(settle(&mut a, &d, 3260), Step::Wake(3510));
-    assert_eq!(settle(&mut a, &d, 3510), Step::Wake(4510));
-    assert_eq!(settle(&mut a, &d, 4510), Step::Done(4510));
+    assert_eq!(d.starts.borrow()[1], ("file:///demo/before".into(), 350));
+    assert_eq!(settle(&mut a, &d, 3010), Step::Wake(3250));
+    assert_eq!(settle(&mut a, &d, 3250), Step::Wake(3500));
+    assert_eq!(settle(&mut a, &d, 3500), Step::Wake(4500));
+    assert_eq!(settle(&mut a, &d, 4500), Step::Done(4500));
+}
+
+#[test]
+fn restart_delivers_end_and_begin_to_siblings_and_nested_listeners() {
+    let item = parse(
+        r#"<par dur="4s">
+        <video id="ad" src="movie" begin="0;accesskey(r)" dur="2s"/>
+        <img src="sibling" begin="ad.endEvent+100ms" dur="50ms"/>
+        <par dur="4s"><img src="nested" begin="ad.endEvent+200ms" dur="50ms"/>
+        <img src="start" begin="ad.beginEvent+300ms" dur="50ms"/></par>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [0, 300, 350] {
+        settle(&mut a, &d, now);
+    }
+    a.input(timing::Input::Key('r'), 500);
+    assert_eq!(settle(&mut a, &d, 550), Step::Wake(600));
+    for t in [600, 650, 700, 750, 800, 850, 2500, 2600, 2650, 2700] {
+        settle(&mut a, &d, t);
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|(url, _)| url.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "movie", "start", "movie", "sibling", "nested", "start", "sibling", "nested"
+        ]
+    );
+}
+
+#[test]
+fn exclusive_interruptions_and_paused_expiry_publish_end_to_other_containers() {
+    for (policy, deadline) in [("stop", 1000), ("pause", 1500)] {
+        let item = parse(&format!(
+            r#"<par dur="5s"><excl><priorityClass peers="{policy}">
+            <video id="clip" begin="0" end="1500ms" src="movie"/>
+            <video begin="1s" dur="2s" src="alert"/>
+        </priorityClass></excl>
+        <img begin="clip.endEvent+100ms" src="done" dur="100ms"/></par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        settle(&mut a, &d, 0);
+        settle(&mut a, &d, 1000);
+        assert_eq!(
+            settle(&mut a, &d, deadline + 40),
+            Step::Wake(deadline + 100)
+        );
+        settle(&mut a, &d, deadline + 100);
+        settle(&mut a, &d, deadline + 200);
+        settle(&mut a, &d, 3000);
+        assert_eq!(
+            d.starts
+                .borrow()
+                .iter()
+                .filter(|(url, _)| url.ends_with("done"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn exclusive_repeat_after_resume_keeps_parent_clock_timestamp() {
+    let item = parse(
+        r#"<excl><priorityClass peers="pause">
+        <video id="loop" begin="0" dur="1s" repeatCount="3" src="movie"/>
+        <video begin="500ms" dur="1s" src="alert"/>
+        <img begin="loop.repeat(1)+200ms" dur="100ms" src="offer"/>
+    </priorityClass></excl>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for t in [0, 500, 1500] {
+        settle(&mut a, &d, t);
+    }
+    assert_eq!(settle(&mut a, &d, 2070), Step::Wake(2200));
+    settle(&mut a, &d, 2200);
+    assert!(d.starts.borrow().last().unwrap().0.ends_with("offer"));
 }
 
 #[test]
@@ -2635,7 +2721,7 @@ fn legacy_wrapper_skips_missed_copies_and_rebinds_on_the_next_start() {
 }
 
 #[test]
-fn link_lifecycle_events_use_dispatch_time_and_only_observed_repeats() {
+fn link_lifecycle_events_use_boundary_time_and_only_observed_repeats() {
     let item=parse(r##"<par dur="4s">
         <brush dur="4s"><area begin="clip.beginEvent+100ms;clip.repeat(2)+100ms;clip.endEvent+100ms" dur="50ms" actuate="onLoad" href="#offer"/></brush>
         <brush id="clip" begin="200ms" dur="1s" repeatCount="2.5"/>
@@ -2645,15 +2731,15 @@ fn link_lifecycle_events_use_dispatch_time_and_only_observed_repeats() {
     let mut a = Active::new(&item, 0, Tick::MAX);
     for (now, next) in [
         (0, 200),
-        (250, 350),
-        (350, 380),
-        (380, 1200),
+        (250, 300),
+        (300, 330),
+        (330, 1200),
         (1200, 2200),
-        (2230, 2330),
-        (2330, 2360),
-        (2360, 2700),
-        (2710, 2810),
-        (2810, 2840),
+        (2230, 2300),
+        (2300, 2330),
+        (2330, 2700),
+        (2710, 2800),
+        (2800, 2830),
     ] {
         assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
     }
@@ -2708,7 +2794,7 @@ fn repeated_wrapper_rearms_and_end_event_closes_the_clickable_interval() {
         assert_eq!(d.event_span.get().unwrap().begin, now);
     }
     settle(&mut a, &d, 1520);
-    assert_eq!(d.event_span.get().unwrap().end, 1520);
+    assert_eq!(d.event_span.get().unwrap().end, 1500);
 }
 
 #[test]
@@ -2750,6 +2836,7 @@ fn event_links_reject_inactive_or_cyclic_sources_and_ignore_failed_guards() {
         );
     }
     let item=parse(r##"<par dur="3s"><brush id="skip" expr="false()" dur="1s"/>
+        <img src="unreachable" begin="skip.beginEvent;skip.endEvent" dur="1s"/>
         <a begin="skip.beginEvent;skip.endEvent" href="#offer" actuate="onLoad"><brush dur="3s"/></a>
         <img id="offer" src="offer" begin="indefinite" dur="100ms"/>
     </par>"##).unwrap();
@@ -3685,7 +3772,7 @@ fn nested_natural_end_drives_parallel_start_and_stop_in_either_order() {
 }
 
 #[test]
-fn nested_events_use_observation_time_and_numbered_repeats() {
+fn nested_events_use_boundary_time_and_numbered_repeats() {
     let item = parse(
         r#"<par>
         <seq><video id="clip" src="movie" dur="1s" repeatCount="3"/></seq>
@@ -3698,7 +3785,7 @@ fn nested_events_use_observation_time_and_numbered_repeats() {
     .unwrap();
     let d = Fake::default();
     let mut a = Active::new(&item, 0, Tick::MAX);
-    for at in [100, 1005, 2005, 3005] {
+    for at in [100, 1005, 2050, 3070] {
         for _ in 0..5 {
             if a.step(at, &d).unwrap() != Step::Wake(at) {
                 break;
@@ -3712,7 +3799,7 @@ fn nested_events_use_observation_time_and_numbered_repeats() {
             .filter(|(s, _)| !s.ends_with("movie"))
             .map(|(s, t)| (s.rsplit('/').next().unwrap(), *t))
             .collect::<Vec<_>>(),
-        [("start", 0), ("second", 0), ("end", 0)]
+        [("start", 100), ("second", 50), ("end", 70)]
     );
 }
 
