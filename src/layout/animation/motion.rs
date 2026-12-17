@@ -1,0 +1,375 @@
+//! Media sub-region motion. Resolve geometry once in the parent's logical
+//! coordinate system. The render loop only searches keyframes and samples.
+use super::{Source, Track};
+use crate::{
+    layout::{Region, pixels},
+    timing::Tick,
+};
+use anyhow::{Context, Result, bail, ensure};
+use eframe::egui::{Color32, Rect, Vec2, vec2};
+use roxmltree::Node;
+use svgtypes::{PathParser, PathSegment::*};
+
+const STEPS: usize = 64;
+struct Curve {
+    c1: Vec2,
+    c2: Vec2,
+    distances: [f32; STEPS + 1],
+}
+
+impl Curve {
+    fn at(&self, a: Vec2, b: Vec2, t: f32) -> Vec2 {
+        let u = 1. - t;
+        a * (u * u * u) + self.c1 * (3. * u * u * t) + self.c2 * (3. * u * t * t) + b * (t * t * t)
+    }
+
+    fn parameter(&self, fraction: f32) -> f32 {
+        let target = fraction * self.distances[STEPS];
+        let hi = self.distances.partition_point(|&d| d <= target).min(STEPS);
+        let start = self.distances[hi - 1];
+        let span = self.distances[hi] - start;
+        if span <= 0. {
+            return fraction;
+        }
+        ((hi - 1) as f32 + (target - start) / span) / STEPS as f32
+    }
+}
+
+struct Point {
+    pos: Vec2,
+    jump: bool,
+    curve: Option<Box<Curve>>,
+}
+
+impl Point {
+    fn line(pos: Vec2) -> Self {
+        Self {
+            pos,
+            jump: false,
+            curve: None,
+        }
+    }
+    fn position(&self, from: Vec2, t: f32, paced: bool) -> Vec2 {
+        if self.jump {
+            return from;
+        }
+        if let Some(c) = &self.curve {
+            c.at(from, self.pos, if paced { c.parameter(t) } else { t })
+        } else {
+            from + (self.pos - from) * t
+        }
+    }
+}
+
+fn pair(s: &str, size: Vec2) -> Result<Vec2> {
+    let raw = s.trim();
+    let raw = raw
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(raw)
+        .trim();
+    let (x, y) = raw
+        .split_once(',')
+        .or_else(|| raw.split_once(char::is_whitespace))
+        .context("expected motion coordinate pair")?;
+    let length = |s: &str, extent: f32| -> Result<f32> {
+        let v = s.trim();
+        if let Some(p) = v.strip_suffix('%') {
+            Ok(pixels(p)? * extent / 100.)
+        } else {
+            pixels(v)
+        }
+    };
+    Ok(vec2(length(x, size.x)?, length(y, size.y)?))
+}
+
+fn path(s: &str) -> Result<Vec<Point>> {
+    let mut points = Vec::new();
+    let mut current = Vec2::ZERO;
+    let mut origin = current;
+    for segment in PathParser::from(s) {
+        ensure!(points.len() < 8192, "motion path too long");
+        let resolve = |abs: bool, x: f64, y: f64| -> Result<Vec2> {
+            let pos = vec2(x as f32, y as f32) + if abs { Vec2::ZERO } else { current };
+            ensure!(
+                pos.abs().max_elem() <= 1_000_000. && pos.is_finite(),
+                "invalid path coordinate"
+            );
+            Ok(pos)
+        };
+        let p = match segment? {
+            MoveTo { abs, x, y } => {
+                origin = resolve(abs, x, y)?;
+                Point {
+                    jump: true,
+                    ..Point::line(origin)
+                }
+            }
+            LineTo { abs, x, y } => Point::line(resolve(abs, x, y)?),
+            HorizontalLineTo { abs, x } => Point::line(vec2(resolve(abs, x, 0.)?.x, current.y)),
+            VerticalLineTo { abs, y } => Point::line(vec2(current.x, resolve(abs, 0., y)?.y)),
+            ClosePath { .. } => Point::line(origin),
+            CurveTo {
+                abs,
+                x1,
+                y1,
+                x2,
+                y2,
+                x,
+                y,
+            } => {
+                let pos = resolve(abs, x, y)?;
+                let mut c = Curve {
+                    c1: resolve(abs, x1, y1)?,
+                    c2: resolve(abs, x2, y2)?,
+                    distances: [0.; STEPS + 1],
+                };
+                let mut prev = current;
+                for i in 1..=STEPS {
+                    let next = c.at(current, pos, i as f32 / STEPS as f32);
+                    c.distances[i] = c.distances[i - 1] + (next - prev).length();
+                    prev = next;
+                }
+                Point {
+                    pos,
+                    jump: false,
+                    curve: Some(Box::new(c)),
+                }
+            }
+            _ => bail!("unsupported SMIL motion path command"),
+        };
+        current = p.pos;
+        points.push(p);
+    }
+    ensure!(
+        points.first().is_some_and(|p| p.jump),
+        "path must begin with moveto"
+    );
+    Ok(points)
+}
+
+struct Route {
+    track: Track<f32>,
+    points: Vec<Point>,
+    paced: bool,
+    relative: bool,
+    to_only: bool,
+}
+
+impl Route {
+    fn parse(n: Node, size: Vec2) -> Result<Self> {
+        let mut relative = false;
+        let mut to_only = false;
+        let points = if let Some(v) = n.attribute("path") {
+            path(v)?
+        } else if let Some(values) = n.attribute("values") {
+            let list = values.trim();
+            let list = list.strip_suffix(';').unwrap_or(list);
+            ensure!(
+                list.split(';').count() <= 8192,
+                "too many motion coordinates"
+            );
+            list.split(';')
+                .map(|v| pair(v, size).map(Point::line))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let start = n.attribute("from").map(|v| pair(v, size)).transpose()?;
+            let from = start.unwrap_or_default();
+            let to = if let Some(to) = n.attribute("to") {
+                to_only = start.is_none();
+                pair(to, size)?
+            } else {
+                relative = start.is_none();
+                from + pair(
+                    n.attribute("by")
+                        .context("motion requires path, values, to or by")?,
+                    size,
+                )?
+            };
+            vec![Point::line(from), Point::line(to)]
+        };
+        let paced = n.attribute("calcMode").unwrap_or("paced") == "paced";
+        let times = paced.then(|| {
+            let mut lengths = vec![0.];
+            let mut total = 0.;
+            for segment in points.windows(2) {
+                let p = &segment[1];
+                if !p.jump {
+                    total += p
+                        .curve
+                        .as_ref()
+                        .map_or_else(|| (p.pos - segment[0].pos).length(), |c| c.distances[STEPS])
+                        as f64;
+                }
+                lengths.push(total);
+            }
+            if total > 0. {
+                for d in &mut lengths {
+                    *d /= total;
+                }
+            }
+            lengths
+        });
+        let frames = (0..points.len()).map(|i| Some(i as f32)).collect();
+        let track = Track::parse_inner(n, |_| unreachable!(), Source::Motion { frames, times })?;
+        Ok(Self {
+            track,
+            points,
+            paced,
+            relative,
+            to_only,
+        })
+    }
+
+    fn sample(&self, time: Tick, base: Vec2) -> (Vec2, Option<Tick>) {
+        let ([phase], wake) = self.track.sample(time, [-1.], |p| [p]);
+        if phase < 0. {
+            return (base, wake);
+        }
+        let i = phase as usize;
+        let from = if self.to_only && i == 0 {
+            base
+        } else {
+            self.points[i].pos
+        };
+        let pos = self
+            .points
+            .get(i + 1)
+            .map_or(from, |p| p.position(from, phase.fract(), self.paced));
+        (if self.relative { base + pos } else { pos }, wake)
+    }
+}
+
+pub(in crate::layout) struct Motion {
+    routes: Vec<Route>,
+    frame: Rect,
+    clip: Rect,
+    pub(in crate::layout) background: Option<Color32>,
+}
+
+impl Motion {
+    pub(in crate::layout) fn parse(
+        n: Node,
+        frame: Rect,
+        clip: Rect,
+        background: Option<Color32>,
+        motion_points: &mut usize,
+    ) -> Result<Self> {
+        let mut routes = n
+            .children()
+            .filter(|child| child.has_tag_name("animateMotion"))
+            .map(|child| {
+                let route = Route::parse(child, frame.size())?;
+                *motion_points += route.points.len();
+                ensure!(
+                    *motion_points <= 65_536,
+                    "playlist exceeds motion point budget"
+                );
+                Ok(route)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        routes.sort_by_key(|r| r.track.begin);
+        Ok(Self {
+            routes,
+            frame,
+            clip,
+            background,
+        })
+    }
+
+    pub(in crate::layout) fn apply(&self, time: Tick, region: &mut Region) -> Option<Tick> {
+        let mut bounds = region.bounds.unwrap();
+        let mut pos = bounds.min - self.frame.min;
+        let end = self.routes.partition_point(|r| r.track.begin <= time);
+        let mut wake = self.routes.get(end).map(|r| r.track.begin - time);
+        // A replacement hides older motion. A by-only or to-only route still
+        // needs the underlying position, including other active animations.
+        let started = &self.routes[..end];
+        let first = started
+            .iter()
+            .rposition(|r| {
+                let t = &r.track;
+                !r.relative
+                    && !r.to_only
+                    && (t.freeze || ((time - t.begin) as f64 / t.dur as f64) < t.count)
+            })
+            .unwrap_or(0);
+        for route in &started[first..] {
+            let (next, delay) = route.sample(time, pos);
+            pos = next;
+            wake = wake.into_iter().chain(delay).min();
+        }
+        bounds = Rect::from_min_size(self.frame.min + pos, bounds.size());
+        region.bounds = Some(bounds);
+        region.clip = Some(self.clip.intersect(bounds));
+        wake
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn route(attrs: &str) -> Route {
+        let xml = format!("<img><animateMotion dur='1s' {attrs}/></img>");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        Route::parse(
+            doc.root_element().first_element_child().unwrap(),
+            vec2(400., 200.),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn paced_is_distance_weighted_and_linear_is_time_weighted() {
+        let paced = route("values='(0,0);(25%,0);(100%,0)' keyTimes='0;0.8;1'");
+        let linear = route("values='(0 0);(25%,0);(100%,0)' calcMode='linear'");
+        assert_eq!(paced.sample(250, Vec2::ZERO).0, vec2(100., 0.));
+        assert!((paced.sample(500, Vec2::ZERO).0.x - 200.).abs() < 0.01);
+        assert_eq!(linear.sample(500, Vec2::ZERO).0, vec2(100., 0.));
+    }
+
+    #[test]
+    fn path_overrides_values_and_closes_relative_subpaths() {
+        let r = route("path='m10,20 100,0 v100 H10 z' values='ignored' fill='freeze'");
+        for (ms, point) in [
+            (0, (10., 20.)),
+            (250, (110., 20.)),
+            (500, (110., 120.)),
+            (750, (10., 120.)),
+            (1000, (10., 20.)),
+        ] {
+            assert_eq!(r.sample(ms, Vec2::ZERO).0, vec2(point.0, point.1));
+        }
+        let jump = route("path='M0 0 l50 0 m50 20 L150 20'");
+        assert_eq!(jump.sample(500, Vec2::ZERO).0, vec2(100., 20.));
+    }
+
+    #[test]
+    fn paced_cubic_uses_arc_length_and_freezes_on_fractional_repeat() {
+        let r = route("path='M10 10 c0 100 100 100 100 0' repeatCount='1.5' fill='freeze'");
+        let (half, w) = r.sample(1500, Vec2::ZERO);
+        assert!((half - vec2(60., 85.)).length() < 0.01);
+        assert_eq!(w, None);
+        let quarter = r.sample(250, Vec2::ZERO).0;
+        assert!((quarter - vec2(20.59, 58.35)).length() < 0.1, "{quarter:?}");
+        assert_eq!(r.sample(1000, Vec2::ZERO).0, vec2(10., 10.));
+    }
+
+    #[test]
+    fn to_and_by_use_the_underlying_layout_and_discrete_sleeps() {
+        let base = vec2(10., 20.);
+        assert_eq!(
+            route("by='(50px,30px)'").sample(500, base).0,
+            vec2(35., 35.)
+        );
+        assert_eq!(
+            route("to='(50px,30px)'").sample(500, base).0,
+            vec2(30., 25.)
+        );
+        let r = route("begin='1s' calcMode='discrete' values='(0,0);(50,40)'");
+        assert_eq!(r.sample(0, base), (base, Some(1000)));
+        assert_eq!(r.sample(1250, base), (Vec2::ZERO, Some(250)));
+        assert_eq!(r.sample(1500, base), (vec2(50., 40.), Some(500)));
+        assert_eq!(r.sample(2000, base), (base, None));
+    }
+}

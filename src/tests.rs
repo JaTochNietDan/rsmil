@@ -1786,3 +1786,94 @@ fn entrance_cannot_retain_an_older_layer_past_the_incoming_item() {
     assert_eq!(active.step(2000, &d).unwrap(), Step::Wake(5000));
     assert_eq!(Rc::strong_count(&d.eof), 2);
 }
+
+#[test]
+fn moving_subregion_tracks_clipped_parent_at_each_scale() {
+    use eframe::egui::{Color32, Rect, pos2, vec2};
+    let xml = r#"<smil><head><layout><root-layout width="800" height="400"/>
+    <region id="outer" left="100" width="400"><region id="slot" left="100" width="400" top="50"/></region>
+    </layout></head><body><img src="logo.png" region="slot" width="120" height="80" backgroundColor="red">
+    <animateMotion from="(-50,10)" to="(250,10)" dur="1s" fill="freeze"/></img></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let playlist::Kind::Seq(items) = root.kind else {
+        panic!()
+    };
+    let item = &items[0];
+    let playlist::Kind::Media {
+        region, effects, ..
+    } = item.kind
+    else {
+        panic!()
+    };
+    for (time, left, visible_left, right) in [
+        (0, 150., 200., 270.),
+        (500, 300., 300., 420.),
+        (1000, 450., 450., 500.),
+    ] {
+        let mut visual = transition::Visual {
+            paused: None,
+            node: item.node,
+            region,
+            effects,
+            started: std::time::Instant::now(),
+            offset: 0,
+            duration: 2000,
+            natural_end: false,
+            simple_offset: 0,
+            frozen_time: Some(time),
+        };
+        assert_eq!(scene.move_media(&mut visual).0, Some(Color32::RED));
+        let screen = Rect::from_min_size(pos2(5., 10.), vec2(1600., 800.));
+        assert_eq!(
+            visual.region.bounds(screen).0.min,
+            pos2(5. + 2. * left, 130.)
+        );
+        assert_eq!(
+            visual.region.clip(screen),
+            Rect::from_min_max(
+                pos2(5. + 2. * visible_left, 130.),
+                pos2(5. + 2. * right, 290.)
+            )
+        );
+    }
+}
+
+#[test]
+fn motion_targets_and_invalid_paths() {
+    parse(
+        r#"<par><video src="v"><animateMotion dur="2s" path="M0 0 h200"/></video>
+        <brush color="red"><animateMotion dur="2s" by="(30,10)"/></brush>
+        <smilText>Menu<animateMotion dur="2s" to="(100,0)"/></smilText></par>"#,
+    )
+    .unwrap();
+    for bad in [
+        "path='M0,0 C10 20'",
+        "path='L0 0'",
+        "path='M0 0 Q 1 1 2 2'",
+        "path='M1e22,1'",
+        "values='(0,0);(1,NaN)'",
+        "from='(0,0)'",
+        "to='(10,20,30)'",
+    ] {
+        assert!(
+            parse(&format!(
+                "<img src='a'><animateMotion dur='1s' {bad}/></img>"
+            ))
+            .is_err(),
+            "{bad}"
+        );
+    }
+    assert!(parse("<audio src='a'><animateMotion dur='1s' by='(1,2)'/></audio>").is_err());
+}
+
+#[test]
+fn motion_budget_is_shared_across_media() {
+    let route = format!(
+        "<img src='a'><animateMotion dur='1s' path='M0 0 {}'/></img>",
+        "h1".repeat(8191)
+    );
+    parse(&route).unwrap();
+    let excessive = parse(&route.repeat(9)).err().unwrap();
+    assert!(format!("{excessive:#}").contains("motion point budget"));
+}

@@ -111,6 +111,7 @@ struct Plane {
 
 pub struct Scene {
     planes: Vec<Plane>,
+    motions: HashMap<roxmltree::NodeId, animation::Motion>,
     animations: HashMap<roxmltree::NodeId, animation::Styles>,
     crops: HashMap<roxmltree::NodeId, pan_zoom::PanZoom>,
 }
@@ -120,6 +121,7 @@ impl Default for Scene {
         Self {
             planes: vec![Plane::default()],
             crops: HashMap::new(),
+            motions: HashMap::new(),
             animations: HashMap::new(),
         }
     }
@@ -128,6 +130,7 @@ impl Default for Scene {
 #[derive(Default)]
 pub struct Layout {
     pub scene: Scene,
+    motion_points: usize,
     points: Points,
     regions: HashMap<String, usize>,
 }
@@ -141,6 +144,17 @@ pub enum Paint {
 impl Scene {
     pub fn entrance(&self, n: Node) -> Option<crate::timing::Tick> {
         self.animations.get(&n.id())?.entrance()
+    }
+
+    pub fn move_media(
+        &self,
+        visual: &mut crate::transition::Visual,
+    ) -> (Option<Color32>, Option<crate::timing::Tick>) {
+        let Some(motion) = self.motions.get(&visual.node) else {
+            return (None, None);
+        };
+        let wake = motion.apply(visual.simple_time(), &mut visual.region);
+        (motion.background, wake)
     }
 
     pub fn animate(
@@ -407,7 +421,7 @@ impl Layout {
 
     fn add(&mut self, n: Node, parent: usize, dynamic: bool) -> Result<usize> {
         let p = self.scene.region(parent);
-        let canvas = p.canvas.unwrap();
+        let canvas = p.canvas.unwrap_or_else(|| p.logical_size());
         let frame = p
             .bounds
             .unwrap_or_else(|| Rect::from_min_size(pos2(0., 0.), canvas));
@@ -501,21 +515,45 @@ impl Layout {
                 .with_context(|| format!("unknown region {name}"))?,
             None => 0,
         };
-        if index != 0
-            && [
-                "top",
-                "left",
-                "bottom",
-                "right",
-                "width",
-                "height",
-                "z-index",
-                "backgroundColor",
-            ]
-            .iter()
-            .any(|a| n.has_attribute(*a))
+        let moving = n.children().any(|c| c.has_tag_name("animateMotion"));
+        let parent = self.scene.region(index);
+        if moving
+            || (index != 0
+                && [
+                    "top",
+                    "left",
+                    "bottom",
+                    "right",
+                    "width",
+                    "height",
+                    "z-index",
+                    "backgroundColor",
+                ]
+                .iter()
+                .any(|a| n.has_attribute(*a)))
         {
             index = self.add(n, index, true)?;
+            if moving {
+                ensure!(
+                    media != Some(crate::playlist::MediaType::Audio),
+                    "motion requires visual media"
+                );
+                let frame = parent
+                    .bounds
+                    .unwrap_or_else(|| Rect::from_min_size(pos2(0., 0.), parent.logical_size()));
+                // The dynamic sub-region's background travels with the media.
+                let background = self.scene.planes[index].background.take();
+                self.scene.motions.insert(
+                    n.id(),
+                    animation::Motion::parse(
+                        n,
+                        frame,
+                        parent.clip.unwrap_or(frame),
+                        background,
+                        &mut self.motion_points,
+                    )?,
+                );
+            }
         }
         let mut region = self.scene.region(index);
         if let Some(value) = n.attribute("fit") {

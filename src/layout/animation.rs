@@ -1,9 +1,11 @@
 //! Simple-time keyframes shared by source cropping, media opacity and solid colors.
+mod motion;
 use crate::playlist::MediaType;
 use crate::timing::{Tick, clock};
 use crate::transition::{Draw, Transition};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::Color32;
+pub(super) use motion::Motion;
 use roxmltree::Node;
 
 struct Spline([f32; 4]);
@@ -55,20 +57,26 @@ pub(super) struct Track<T> {
     frames: Vec<(f64, Option<T>)>,
 }
 
+enum Source<T> {
+    Attribute,
+    Filter(T, T),
+    Motion {
+        frames: Vec<Option<T>>,
+        times: Option<Vec<f64>>,
+    },
+}
+
 impl<T: Copy> Track<T> {
     pub fn parse(n: Node, parse: impl Fn(&str) -> Result<T>) -> Result<Self> {
-        Self::parse_inner(n, parse, None)
+        Self::parse_inner(n, parse, Source::Attribute)
     }
 
-    fn parse_inner(
-        n: Node,
-        parse: impl Fn(&str) -> Result<T>,
-        defaults: Option<(T, T)>,
-    ) -> Result<Self> {
-        let filter = defaults.is_some();
+    fn parse_inner(n: Node, parse: impl Fn(&str) -> Result<T>, source: Source<T>) -> Result<Self> {
+        let filter = matches!(source, Source::Filter(..));
+        let motion = matches!(source, Source::Motion { .. });
         let set = n.has_tag_name("set");
         ensure!(
-            (filter || matches!(n.tag_name().name(), "animate" | "animateColor" | "set"))
+            (motion || filter || matches!(n.tag_name().name(), "animate" | "animateColor" | "set"))
                 && n.tag_name().namespace() == n.parent_element().unwrap().tag_name().namespace()
                 && !n.children().any(|c| c.is_element()
                     || c.is_text() && !c.text().unwrap_or_default().trim().is_empty()),
@@ -84,7 +92,24 @@ impl<T: Copy> Track<T> {
         }
         crate::playlist::attributes(
             n,
-            if filter {
+            if motion {
+                &[
+                    "values",
+                    "from",
+                    "to",
+                    "by",
+                    "path",
+                    "begin",
+                    "dur",
+                    "repeatCount",
+                    "fill",
+                    "calcMode",
+                    "keyTimes",
+                    "keySplines",
+                    "end",
+                    "repeatDur",
+                ]
+            } else if filter {
                 &[
                     "values",
                     "from",
@@ -161,9 +186,11 @@ impl<T: Copy> Track<T> {
                 count = count.min(span as f64 / dur as f64);
             }
         }
-        let mode = n.attribute("calcMode").unwrap_or("linear");
+        let mode = n
+            .attribute("calcMode")
+            .unwrap_or(if motion { "paced" } else { "linear" });
         let discrete = match mode {
-            "paced" if filter => false,
+            "paced" if motion || filter => false,
             "linear" | "spline" => false,
             "discrete" => true,
             v => bail!("unsupported animation calcMode {v}"),
@@ -173,14 +200,18 @@ impl<T: Copy> Track<T> {
             "freeze" | "hold" => true,
             v => bail!("unsupported animation fill {v}"),
         };
-        let values = if let Some(list) = n.attribute("values") {
+        let mut paced_times = None;
+        let values = if let Source::Motion { frames, times } = source {
+            paced_times = times;
+            frames
+        } else if let Some(list) = n.attribute("values") {
             list.trim()
                 .strip_suffix(';')
                 .unwrap_or(list.trim())
                 .split(';')
                 .map(|s| parse(s.trim()).map(Some))
                 .collect::<Result<Vec<_>>>()?
-        } else if let Some((from, to)) = defaults {
+        } else if let Source::Filter(from, to) = source {
             vec![Some(from), Some(to)]
         } else {
             let to = parse(
@@ -197,7 +228,9 @@ impl<T: Copy> Track<T> {
                 ]
             }
         };
-        let times = if let Some(keys) = n.attribute("keyTimes") {
+        let times = if let Some(times) = paced_times {
+            times
+        } else if let Some(keys) = n.attribute("keyTimes") {
             let times = keys
                 .trim()
                 .trim_end_matches(';')
@@ -386,7 +419,7 @@ impl Filter {
             };
             (from, to)
         };
-        let progress = Track::parse_inner(n, progress, Some(pair))?;
+        let progress = Track::parse_inner(n, progress, Source::Filter(pair.0, pair.1))?;
         Ok(Self {
             transition,
             out,
@@ -412,6 +445,9 @@ impl Styles {
         let mut styles = Self::default();
         for child in n.children().filter(Node::is_element) {
             let tag = child.tag_name().name();
+            if tag == "animateMotion" {
+                continue;
+            }
             if tag == "transitionFilter" {
                 ensure!(
                     media != Some(MediaType::Audio),

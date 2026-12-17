@@ -477,6 +477,7 @@ impl Presentation {
                 Paint::Media(index) => &self.previous[index],
             };
             let mut visual = *visual;
+            let (background, motion_wake) = self.scene.move_media(&mut visual);
             let (brush, wake, draw) = self.scene.animate(&mut visual);
             let schedule = |wake: Option<i64>| {
                 if visual.paused.is_none()
@@ -487,6 +488,7 @@ impl Presentation {
                         .request_repaint_after(Duration::from_millis(ms as u64));
                 }
             };
+            schedule(motion_wake);
             schedule(wake);
             let region = visual.region;
             let clip = region.clip(screen);
@@ -513,6 +515,16 @@ impl Presentation {
                 } else {
                     ui.ctx()
                         .request_repaint_after(Duration::from_millis(ms as u64));
+                }
+            }
+            if let Some(color) = background {
+                painter.rect_filled(clip, 0., color);
+                if interactive && color.a() > 0 {
+                    hits.push(Hit {
+                        node: None,
+                        bounds: clip,
+                        visible: clip,
+                    });
                 }
             }
             if let Some(color) = draw.color {
