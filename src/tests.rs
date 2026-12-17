@@ -2440,6 +2440,136 @@ fn wallclock_fields_and_fractional_deadlines() {
 }
 
 #[test]
+fn wallclock_hotspots_fire_in_the_correct_media_iteration() {
+    let item=parse(r##"<par dur="4s"><brush begin="250ms" dur="1s" repeatCount="3">
+        <area id="slot" begin="wallclock(2025-03-02T07:00:01.5001-06:00)" end="wallclock(2025-03-02T13:00:01.75Z)" href="#one" actuate="onLoad"/>
+        <anchor begin="slot.end+100ms" href="#two" dur="50ms" actuate="onLoad"/>
+    </brush><img id="one" begin="indefinite" dur="50ms" src="one"/>
+    <img id="two" begin="indefinite" dur="50ms" src="two"/></par>"##).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (now, next) in [
+        (0, 250),
+        (250, 1250),
+        (1250, 1501),
+        (1501, 1551),
+        (1551, 1750),
+        (1750, 1850),
+        (1850, 1900),
+        (1900, 2250),
+        (2250, 3250),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
+    }
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/one".into(), 0),
+            ("file:///demo/two".into(), 0)
+        ]
+    );
+}
+
+#[test]
+fn sequence_wallclock_link_mixes_absolute_and_relative_begins_without_drift() {
+    let item=parse(r##"<par dur="6s"><seq dur="3s" repeatCount="2">
+      <brush dur="500ms"/><a href="#offer" actuate="onLoad" begin="100ms; wallclock(2025-03-02T13:00:04Z)" dur="100ms">
+        <brush begin="1s" dur="1s"/>
+      </a></seq><img id="offer" begin="indefinite" src="offer" dur="50ms"/></par>"##).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (now, next) in [
+        (0, 500),
+        (500, 600),
+        (600, 650),
+        (650, 1500),
+        (1500, 2500),
+        (2500, 3000),
+        (3000, 3500),
+        (3500, 3600),
+        (3600, 3650),
+        (3650, 4000),
+        (4000, 4050),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn manual_wallclock_link_uses_document_date_across_midnight() {
+    use chrono::{Local, TimeZone};
+    let epoch = Local
+        .with_ymd_and_hms(2025, 3, 2, 23, 59, 58)
+        .single()
+        .unwrap()
+        .to_utc();
+    let xml = r##"<smil><body><par dur="5s"><brush begin="500ms" dur="4s">
+        <area begin="accesskey(k);wallclock(23:59:59)" end="wallclock(2025-03-03)" href="#offer"/>
+    </brush><img id="offer" begin="indefinite" src="offer" dur="50ms"/></par></body></smil>"##;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    settle(&mut a, &d, 0);
+    assert_eq!(settle(&mut a, &d, 500), Step::Wake(1000));
+    a.input(timing::Input::Key('k'), 750);
+    settle(&mut a, &d, 750);
+    let span = d.event_span.get().unwrap();
+    assert_eq!((span.origin, span.begin, span.end), (500, 250, 1500));
+    settle(&mut a, &d, 1000);
+    let span = d.event_span.get().unwrap();
+    assert_eq!((span.origin, span.begin, span.end), (500, 500, 1500));
+    a.input(timing::Input::Key('k'), 2500);
+    settle(&mut a, &d, 2500);
+    assert_eq!(d.event_span.get(), Some(span));
+}
+
+#[test]
+fn paused_hotspots_skip_expired_offers_and_keep_future_wallclock_deadlines() {
+    let item = parse(
+        r##"<par dur="8s"><excl><priorityClass peers="pause">
+        <brush begin="0" dur="4s">
+          <area href="#offer" begin="wallclock(2025-03-02T13:00:01Z)" dur="2s" actuate="onLoad"/>
+          <area href="#later" begin="wallclock(2025-03-02T13:00:04Z)" dur="100ms" actuate="onLoad"/>
+          <area href="#later" begin="100ms" end="wallclock(2025-03-02T13:00:02Z)"/>
+        </brush>
+        <brush begin="500ms" dur="3s"/>
+    </priorityClass></excl>
+    <img id="offer" src="expired" begin="indefinite" dur="100ms"/>
+    <img id="later" src="later" begin="indefinite" dur="100ms"/></par>"##,
+    )
+    .unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (at, next) in [(0, 100), (100, 500), (500, 3500), (3500, 4000)] {
+        assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{at}");
+    }
+    assert!(d.event_span.get().unwrap().end <= 500);
+    assert!(d.starts.borrow().is_empty());
+    assert_eq!(settle(&mut a, &d, 4000), Step::Wake(4100));
+    assert_eq!(settle(&mut a, &d, 4100), Step::Wake(7000));
+    assert_eq!(*d.starts.borrow(), [("file:///demo/later".into(), 0)]);
+}
+
+#[test]
+fn invalid_wallclock_link_times_are_rejected_on_load() {
+    for value in [
+        "wallclock(24:00)",
+        "wallclock(2025-02-29)",
+        "wallclock(12:00+25:00)",
+        "wallclock()",
+    ] {
+        assert!(
+            parse(&format!(
+                r#"<brush dur="1s"><area begin="{value}"/></brush>"#
+            ))
+            .is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn overnight_window_joins_yesterday_and_releases_at_local_end() {
     use chrono::{Local, TimeDelta, TimeZone};
     let xml = r#"<smil><body><excl><priorityClass>

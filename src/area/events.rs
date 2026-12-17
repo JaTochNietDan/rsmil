@@ -2,7 +2,7 @@
 //! owns only its current interval and outstanding begin/end instances.
 use crate::{
     playlist::Restart,
-    timing::{DurationSpec, Event, Input, Point, Tick, Time},
+    timing::{DurationSpec, Event, Input, Point, Tick, Time, TimeBase},
 };
 use anyhow::{Result, bail, ensure};
 use roxmltree::{Node, NodeId};
@@ -14,8 +14,11 @@ pub fn uses(n: Node) -> bool {
         .filter_map(|key| n.attribute(key))
         .flat_map(crate::timing::values)
         .any(|s| {
+            let reference = matches!(crate::timing::reference_value(s.trim()),
+                Ok(Some((_,point,_))) if n.has_tag_name("a") || matches!(point,Point::Event(_)));
             s.starts_with("accesskey(")
-                || matches!(crate::timing::reference_value(s.trim()),Ok(Some((_,point,_))) if n.has_tag_name("a") || matches!(point,crate::timing::Point::Event(_)))
+                || s.starts_with("wallclock(")
+                || reference
                 || s.contains(".stateChange(")
                 || [
                     "activateEvent",
@@ -210,6 +213,14 @@ impl Follower {
     }
 }
 
+// Calendar deadlines stay in document time. A suspended media clock
+// changes the conversion to local time on resume, never the deadline.
+struct Calendar {
+    base: TimeBase,
+    begins: Vec<Tick>,
+    ends: Vec<Tick>,
+}
+
 pub struct Plan {
     pub node: NodeId,
     parent: bool,
@@ -217,6 +228,7 @@ pub struct Plan {
     pub cue: bool,
     pub triggers: Vec<(Input, bool, Tick)>,
     pub(crate) fixed: Vec<(bool, Tick)>,
+    calendar: Option<Box<Calendar>>,
     duration: DurationSpec,
     restart: Restart,
     indefinite_end: bool,
@@ -225,6 +237,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn time_base(&self) -> TimeBase {
+        self.calendar
+            .as_ref()
+            .map_or(TimeBase::Relative, |c| c.base)
+    }
+
     fn base(n: Node) -> Result<Self> {
         let manual = n.attribute("actuate") != Some("onLoad");
         Ok(Self {
@@ -234,6 +252,7 @@ impl Plan {
             cue: !manual || super::dynamic(n),
             triggers: vec![],
             fixed: vec![],
+            calendar: None,
             duration: DurationSpec::parse(n)?,
             restart: crate::playlist::restart(n)?,
             indefinite_end: false,
@@ -255,7 +274,13 @@ impl Plan {
         for (end, key, default) in [(false, "begin", "0"), (true, "end", "indefinite")] {
             for value in crate::timing::values(n.attribute(key).unwrap_or(default)) {
                 ensure!(
-                    plan.fixed.len() + plan.triggers.len() < super::MAX_INSTANCES,
+                    plan.fixed.len()
+                        + plan.triggers.len()
+                        + plan
+                            .calendar
+                            .as_ref()
+                            .map_or(0, |c| c.begins.len() + c.ends.len())
+                        < super::MAX_INSTANCES,
                     "too many link timing instances"
                 );
                 if let Some(local) = siblings.as_deref_mut()
@@ -263,8 +288,24 @@ impl Plan {
                 {
                     continue;
                 }
-                match parse(value)? {
+                let time = parse(value)?;
+                match time {
                     Time::Offset(at) => plan.fixed.push((end, at)),
+                    Time::Document { at, .. } => {
+                        let calendar = plan.calendar.get_or_insert_with(|| {
+                            Box::new(Calendar {
+                                base: time.base(),
+                                begins: vec![],
+                                ends: vec![],
+                            })
+                        });
+                        calendar.base = calendar.base.max(time.base());
+                        if end {
+                            calendar.ends.push(at);
+                        } else {
+                            calendar.begins.push(at);
+                        }
+                    }
                     Time::Indefinite => plan.indefinite_end |= end,
                     Time::Input(input, offset) => {
                         plan.triggers.push((input, end, offset));
@@ -272,6 +313,10 @@ impl Plan {
                     _ => bail!("unsupported event-based area time {value}"),
                 }
             }
+        }
+        if let Some(calendar) = &mut plan.calendar {
+            calendar.begins.sort_unstable();
+            calendar.ends.sort_unstable();
         }
         Ok(plan)
     }
@@ -307,6 +352,9 @@ pub struct Clock<'a> {
     last: Option<Span>,
     delivered: usize,
     iteration: u64,
+    document_origin: Tick,
+    calendar_begin: usize,
+    calendar_end: usize,
 }
 
 impl<'a> Clock<'a> {
@@ -319,6 +367,9 @@ impl<'a> Clock<'a> {
             last: None,
             delivered: 0,
             iteration: 0,
+            document_origin: origin,
+            calendar_begin: 0,
+            calendar_end: 0,
         };
         for &(end, at) in &plan.fixed {
             clock.insert(end, at);
@@ -404,10 +455,17 @@ impl<'a> Clock<'a> {
             let next = self.plan.followers.get(self.delivered)?;
             (span.end != Tick::MAX).then(|| span.end.saturating_add(next.deadline_offset()))
         });
+        let calendar = self
+            .plan
+            .calendar
+            .as_ref()
+            .and_then(|c| c.begins.get(self.calendar_begin))
+            .map(|at| at.saturating_sub(self.document_origin));
         self.starts
             .first()
             .copied()
             .into_iter()
+            .chain(calendar)
             .chain(boundary)
             .chain(self.last.and_then(|span| self.next_repeat(span)))
             .min()
@@ -438,13 +496,59 @@ impl<'a> Clock<'a> {
         }
     }
 
-    pub fn advance(&mut self, now: Tick, later: &mut [Clock]) -> (bool, Option<Span>) {
+    pub fn advance(
+        &mut self,
+        now: Tick,
+        document_now: Tick,
+        later: &mut [Clock],
+    ) -> (bool, Option<Span>) {
         let previous = self.last;
         let plan = self.plan;
         let origin = self.origin;
         let time = now.saturating_sub(origin);
+        // Only materialize elapsed instances. Future wall times can
+        // move earlier on the local timeline after an exclusive pause.
+        let mut future_end = None;
+        if let Some(calendar) = &plan.calendar {
+            let previous_origin = self.document_origin;
+            self.document_origin = origin.saturating_add(document_now.saturating_sub(now));
+            while let Some(&at) = calendar.begins.get(self.calendar_begin)
+                && at <= document_now
+            {
+                self.insert(false, at.saturating_sub(self.document_origin));
+                self.calendar_begin += 1;
+            }
+            while let Some(&at) = calendar.ends.get(self.calendar_end) {
+                let local = at.saturating_sub(self.document_origin);
+                if at > document_now {
+                    future_end = Some(local);
+                    break;
+                }
+                // A deadline crossed during a pause may map to before
+                // the active interval's begin after rebasing. Close the
+                // interval on resume instead of losing that deadline.
+                if let Some(last) = &mut self.last
+                    && local < last.begin
+                    && at.saturating_sub(previous_origin) >= last.begin
+                {
+                    last.end = last
+                        .end
+                        .min(time.max(last.begin.saturating_add(plan.duration.min)));
+                }
+                self.insert(true, local);
+                self.calendar_end += 1;
+            }
+        }
+        let deadline = |ends: &BTreeSet<Tick>, start: Tick| {
+            ends.range(start..)
+                .next()
+                .copied()
+                .into_iter()
+                .chain(future_end)
+                .min()
+        };
         if let Some(last) = &mut self.last
-            && let Some(&end) = self.ends.range(last.begin..).next()
+            && let Some(end) = deadline(&self.ends, last.begin)
         {
             last.end = last
                 .end
@@ -466,8 +570,8 @@ impl<'a> Clock<'a> {
                     self.ends.remove(&begin);
                 }
             }
-            let available = match self.ends.range(begin..).next() {
-                Some(&end) => end.saturating_sub(begin),
+            let available = match deadline(&self.ends, begin) {
+                Some(end) => end.saturating_sub(begin),
                 None if plan.indefinite_end || plan.triggers.iter().any(|&(_, end, _)| end) => {
                     Tick::MAX
                 }

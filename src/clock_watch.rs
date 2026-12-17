@@ -2,7 +2,7 @@
 //! media and decoder deadlines remain on the monotonic clock.
 use crate::{
     playlist::{Item, Kind},
-    timing::Time,
+    timing::TimeBase as Clock,
 };
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use std::{
@@ -14,21 +14,16 @@ const PROBE: Duration = Duration::from_secs(1);
 const DRIFT_MS: i128 = 500;
 const OVERSLEEP: Duration = Duration::from_secs(2);
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
-enum Clock {
-    Relative,
-    Absolute,
-    Local,
-}
-
 fn clock(item: &Item) -> Clock {
+    let links = item.event_links.iter().chain(
+        item.sequence_link
+            .as_ref()
+            .and_then(|link| link.events.as_deref()),
+    );
     let own = item
         .times()
-        .map(|(_, time)| match time {
-            Time::Document { local: true, .. } => Clock::Local,
-            Time::Document { .. } => Clock::Absolute,
-            _ => Clock::Relative,
-        })
+        .map(|(_, time)| time.base())
+        .chain(links.map(|plan| plan.time_base()))
         .max()
         .unwrap_or(Clock::Relative);
     match &item.kind {
@@ -167,6 +162,32 @@ mod tests {
             r#"<excl><priorityClass><seq begin="wallclock(R/2026-01-01T09:00/P1D)" end="wallclock(R/2026-01-01T17:00/P1D)" repeatCount="indefinite"><brush dur="10s"/></seq></priorityClass></excl>"#,
         ] {
             assert_eq!(clock(&document(body)), Clock::Local);
+        }
+    }
+
+    #[test]
+    fn link_only_calendars_rejoin_on_clock_changes() {
+        for (link, expected) in [
+            (
+                r#"<brush dur="3s"><anchor begin="wallclock(2000-01-01T00:00Z)"/></brush>"#,
+                Clock::Absolute,
+            ),
+            (
+                r##"<seq><a href="#offer" begin="wallclock(08:00Z)"><brush dur="3s"/></a></seq>"##,
+                Clock::Local,
+            ),
+            (
+                r##"<a href="#offer" begin="accesskey(k)" end="wallclock(2026-01-01T08:00+05:30)"><brush dur="2s"/></a>"##,
+                Clock::Absolute,
+            ),
+            (
+                r#"<brush dur="3s"><area begin="accesskey(k)"/></brush>"#,
+                Clock::Relative,
+            ),
+        ] {
+            let xml =
+                format!(r#"<par>{link}<brush id="offer" begin="indefinite" dur="1s"/></par>"#);
+            assert_eq!(clock(&document(&xml)), expected, "{link}");
         }
     }
 

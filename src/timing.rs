@@ -186,6 +186,15 @@ pub(crate) fn offset(tail: &str) -> Result<Tick> {
     Ok(if tail.starts_with('-') { -value } else { value })
 }
 
+// A time-only value still depends on the presentation's local calendar
+// date, including when the author specified the time zone explicitly.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Debug)]
+pub enum TimeBase {
+    Relative,
+    Absolute,
+    Local,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Time {
     Input(Input, Tick),
@@ -321,6 +330,14 @@ pub(crate) fn reference_value(s: &str) -> Result<Option<(String, Point, Tick)>> 
 }
 
 impl Time {
+    pub fn base(self) -> TimeBase {
+        match self {
+            Self::Document { local: true, .. } => TimeBase::Local,
+            Self::Document { .. } => TimeBase::Absolute,
+            _ => TimeBase::Relative,
+        }
+    }
+
     pub fn parse(s: &str, epoch: DateTime<Utc>) -> Result<Self> {
         let s = s.trim();
         if let Some(inner) = s

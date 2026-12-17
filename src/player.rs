@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use std::{cmp::Reverse, collections::BinaryHeap};
 use url::Url;
 pub(crate) struct Traversals {
+    document_now: Tick,
     link_offset: Tick,
     signals: std::collections::HashMap<Input, Tick>,
     model: Option<Box<crate::state::Model>>,
@@ -410,6 +411,7 @@ impl<'a> Active<'a> {
         // Move this run's model through one complete scheduling pass. Sibling
         // updates are visible in document order without shared mutable state.
         let mut pending = Traversals {
+            document_now: now,
             link_offset: 0,
             signals: Default::default(),
             model: self.model.take().or_else(|| self.item.initial.clone()),
@@ -678,7 +680,7 @@ impl<'a> Active<'a> {
         decoder: &dyn Decoder,
         pending: &mut Traversals,
     ) {
-        let (activated, changed) = clock.advance(now, later);
+        let (activated, changed) = clock.advance(now, pending.document_now, later);
         let plan = clock.plan;
         if activated && plan.cue {
             pending.traverse(plan.node);
