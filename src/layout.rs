@@ -652,7 +652,7 @@ impl Layout {
 
     #[cfg(test)]
     pub fn resolve(&mut self, n: Node) -> Result<Region> {
-        self.resolve_item(n, None, &animation_children(n, vec![])?)
+        self.resolve_item(n, None, &animation_children(n, vec![])?, &HashMap::new())
     }
 
     pub fn resolve_item(
@@ -660,8 +660,9 @@ impl Layout {
         n: Node,
         media: Option<crate::playlist::MediaType>,
         children: &[Animation],
+        timed: &HashMap<&str, Option<roxmltree::NodeId>>,
     ) -> Result<Region> {
-        let mut areas = crate::area::Area::parse(n)?;
+        let mut areas = crate::area::Area::parse(n, timed)?;
         // Explicit areas (including nohref masks) precede the enclosing link.
         if let Some(link) = crate::area::Area::enclosing(n, &mut self.link_windows)? {
             areas.push(link);

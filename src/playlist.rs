@@ -459,6 +459,7 @@ pub fn parse_with_state(
     }
     let mut context = ParseContext {
         cued: Default::default(),
+        link_sources: Default::default(),
         scheduled_links: Default::default(),
         media_ids,
         timed,
@@ -533,18 +534,21 @@ pub fn parse_with_state(
                 ensure!(seen.insert(id), "ambiguous local link target {id}");
             }
         }
-        if !context.cued.is_empty() {
-            check_traversals(&doc, &context.cued)?;
-        }
         root.bind_links(&doc, &mut links, &mut plan, false)?;
         ensure!(links.is_empty(), "missing or inactive link target");
-        if !plan.is_empty() {
-            root.initial.as_mut().context("missing link state")?.links =
-                Some(plan.finish(&doc, &context.cued)?);
-        }
     }
     if context.cross {
-        sync::bind(&mut root)?;
+        sync::bind(&mut root, &doc, &mut context.link_sources)?;
+    }
+    if !context.cued.is_empty() {
+        context
+            .link_sources
+            .extend(context.cued.iter().map(|(&link, &source)| (link, source)));
+        check_traversals(&doc, &context.link_sources)?;
+        if !plan.is_empty() {
+            root.initial.as_mut().context("missing link state")?.links =
+                Some(plan.finish(&doc, &context.link_sources)?);
+        }
     }
     Ok((root, context.layout.scene))
 }
@@ -553,11 +557,11 @@ pub fn parse_with_state(
 // Use an iterative sort so long chains don't consume the call stack.
 fn check_traversals(
     doc: &Document,
-    sources: &HashMap<roxmltree::NodeId, roxmltree::NodeId>,
+    sources: &std::collections::HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
 ) -> Result<()> {
     let mut incoming = HashMap::new();
     let mut edges = HashMap::<_, Vec<_>>::new();
-    for (&link, &source) in sources {
+    for &(link, source) in sources {
         let Some(target) = crate::area::destination(doc.get_node(link).unwrap())? else {
             continue;
         };
@@ -595,6 +599,7 @@ fn check_traversals(
 
 struct ParseContext<'a, 'doc, 'input> {
     scheduled_links: std::collections::HashSet<roxmltree::NodeId>,
+    link_sources: std::collections::HashSet<(roxmltree::NodeId, roxmltree::NodeId)>,
     cued: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
     cross: bool,
@@ -836,19 +841,28 @@ fn direct_link<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
 }
 
 fn event_plan(link: Node, context: &mut ParseContext) -> Result<crate::area::events::Plan> {
-    crate::area::events::Plan::parse(link, |v| {
+    let plan = crate::area::events::Plan::parse(link, |v| {
         if let Some(change) = context.schema.change(v)? {
             return Ok(change);
         }
         Time::scoped(
             v,
             context.epoch,
-            None,
+            Some(&HashMap::new()),
             link.id(),
             &context.timed,
             &context.media_ids,
         )
-    })
+    })?;
+    for &(input, end, _) in &plan.triggers {
+        if let crate::timing::Input::Boundary(id, _) = input {
+            context.cross = true;
+            if !plan.manual && !end {
+                context.link_sources.insert((link.id(), id));
+            }
+        }
+    }
+    Ok(plan)
 }
 
 fn populate<'a, 'i>(
@@ -978,11 +992,15 @@ fn populate<'a, 'i>(
         .unwrap_or(eframe::egui::Color32::TRANSPARENT);
         Kind::Inline {
             content: Inline::Brush(color),
-            region: context.layout.resolve_item(n, None, &animations)?,
+            region: context
+                .layout
+                .resolve_item(n, None, &animations, &context.timed)?,
             effects: context.effects(n),
         }
     } else if name == "smilText" {
-        let region = context.layout.resolve_item(n, None, &animations)?;
+        let region = context
+            .layout
+            .resolve_item(n, None, &animations, &context.timed)?;
         let mut text = crate::smil_text::Text::parse(n, &context.styles)?;
         if dur.is_none()
             && end.is_none()
@@ -1081,9 +1099,10 @@ fn populate<'a, 'i>(
             } else {
                 crate::timing::Clip::parse(n, media_type == MediaType::Image)?
             };
-            let region = context
-                .layout
-                .resolve_item(n, Some(media_type), &animations)?;
+            let region =
+                context
+                    .layout
+                    .resolve_item(n, Some(media_type), &animations, &context.timed)?;
             let text = if media_type == MediaType::Text {
                 Some(std::sync::Arc::new(crate::smil_text::External::new(
                     n,
@@ -1482,7 +1501,14 @@ impl Item {
                 plan.triggers
                     .iter()
                     .map(|&(trigger, _, _)| trigger)
-                    .filter(|t| !matches!(t, crate::timing::Input::StateChange(_))),
+                    .filter(|t| {
+                        !matches!(
+                            t,
+                            crate::timing::Input::StateChange(_)
+                                | crate::timing::Input::Boundary(..)
+                                | crate::timing::Input::Forecast(_)
+                        )
+                    }),
             );
         }
         for (_, time) in self.times() {

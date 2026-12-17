@@ -2635,6 +2635,150 @@ fn legacy_wrapper_skips_missed_copies_and_rebinds_on_the_next_start() {
 }
 
 #[test]
+fn link_lifecycle_events_use_dispatch_time_and_only_observed_repeats() {
+    let item=parse(r##"<par dur="4s">
+        <brush dur="4s"><area begin="clip.beginEvent+100ms;clip.repeat(2)+100ms;clip.endEvent+100ms" dur="50ms" actuate="onLoad" href="#offer"/></brush>
+        <brush id="clip" begin="200ms" dur="1s" repeatCount="2.5"/>
+        <img id="offer" src="offer" begin="indefinite" dur="30ms"/>
+    </par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 200),
+        (250, 350),
+        (350, 380),
+        (380, 1200),
+        (1200, 2200),
+        (2230, 2330),
+        (2330, 2360),
+        (2360, 2700),
+        (2710, 2810),
+        (2810, 2840),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
+    let mut late = Active::new(&item, 0, Tick::MAX);
+    settle(&mut late, &d, 3000);
+    settle(&mut late, &d, 3100);
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn scheduled_link_offsets_use_local_origins_and_can_precede_the_boundary() {
+    let item=parse(r##"<par dur="4s">
+      <seq><brush dur="200ms"/><a href="#offer" actuate="onLoad" begin="clip.begin-300ms" dur="100ms"><brush begin="500ms" dur="2s"/></a></seq>
+      <brush begin="300ms" dur="3s"><area begin="clip.end-250ms;accesskey(x)" href="#offer" actuate="onLoad" dur="100ms"/></brush>
+      <brush id="clip" begin="900ms" dur="1s"/>
+      <img id="offer" src="offer" begin="indefinite" dur="50ms"/>
+    </par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 200),
+        (200, 300),
+        (300, 600),
+        (600, 650),
+        (650, 700),
+        (700, 900),
+        (900, 1650),
+        (1650, 1700),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
+    }
+    assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn repeated_wrapper_rearms_and_end_event_closes_the_clickable_interval() {
+    let item = parse(
+        r##"<par dur="3s">
+        <brush id="clip" dur="500ms" repeatCount="3"/>
+        <a href="#offer" begin="clip.repeatEvent" end="clip.endEvent"><brush dur="3s"/></a>
+        <img id="offer" begin="indefinite" src="offer" dur="1s"/>
+    </par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    assert!(d.event_span.get().is_none());
+    for now in [500, 1000] {
+        settle(&mut a, &d, now);
+        assert_eq!(d.event_span.get().unwrap().begin, now);
+    }
+    settle(&mut a, &d, 1520);
+    assert_eq!(d.event_span.get().unwrap().end, 1520);
+}
+
+#[test]
+fn natural_eof_forecasts_can_start_a_link_before_observed_end() {
+    let item=parse(r##"<par dur="6s">
+        <video src="movie" id="clip"/>
+        <a begin="clip.end-500ms;clip.endEvent+250ms" dur="100ms" href="#offer" actuate="onLoad"><brush dur="6s"/></a>
+        <img id="offer" src="offer" begin="indefinite" dur="50ms"/>
+    </par>"##).unwrap();
+    let d = Fake {
+        forecast: Some(4000),
+        ..Default::default()
+    };
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(3500));
+    assert_eq!(settle(&mut a, &d, 3500), Step::Wake(3550));
+    d.eof.set(true);
+    assert_eq!(settle(&mut a, &d, 4070), Step::Wake(4320));
+    d.eof.set(false);
+    assert_eq!(settle(&mut a, &d, 4320), Step::Wake(4370));
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn event_links_reject_inactive_or_cyclic_sources_and_ignore_failed_guards() {
+    for source in [
+        r##"<a begin="offer.beginEvent" actuate="onLoad" href="#offer"><brush dur="2s"/></a>"##,
+        r##"<brush id="relay" begin="offer.beginEvent" dur="1s"/><a begin="relay.beginEvent" actuate="onLoad" href="#offer"><brush dur="2s"/></a>"##,
+        r##"<brush dur="2s"><area begin="missing.endEvent" actuate="onLoad" href="#offer"/></brush>"##,
+        r##"<brush id="skip" systemRequired="unsupported"/><a begin="skip.beginEvent" href="#offer"><brush dur="1s"/></a>"##,
+    ] {
+        assert!(
+            parse(&format!(
+                r#"<par>{source}<brush id="offer" begin="indefinite" dur="1s"/></par>"#
+            ))
+            .is_err(),
+            "{source}"
+        );
+    }
+    let item=parse(r##"<par dur="3s"><brush id="skip" expr="false()" dur="1s"/>
+        <a begin="skip.beginEvent;skip.endEvent" href="#offer" actuate="onLoad"><brush dur="3s"/></a>
+        <img id="offer" src="offer" begin="indefinite" dur="100ms"/>
+    </par>"##).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    settle(&mut a, &d, 0);
+    assert!(d.starts.borrow().is_empty());
+}
+
+#[test]
+fn interpolated_lifecycle_link_cannot_restart_its_own_source_through_a_relay() {
+    let xml = r##"<smil><head><state><data><pick>offer</pick></data></state></head>
+    <body><par dur="3s">
+        <brush dur="3s">
+          <area begin="100ms" href="#offer" actuate="onLoad"/>
+          <area begin="relay.beginEvent+100ms" href="#{pick}" actuate="onLoad"/>
+        </brush>
+        <img id="offer" begin="indefinite" src="offer" dur="1s"/>
+        <brush id="relay" begin="offer.beginEvent" dur="1s"/>
+    </par></body></smil>"##;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for now in [0, 100, 200, 300, 400] {
+        settle(&mut a, &d, now);
+    }
+    assert_eq!(d.starts.borrow().len(), 1);
+}
+
+#[test]
 fn invalid_event_link_inputs_fail_before_playback() {
     for start in [
         "missing.activateEvent",

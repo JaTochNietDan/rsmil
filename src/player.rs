@@ -496,6 +496,9 @@ impl<'a> Active<'a> {
     fn publish(&mut self, step: &Step, now: Tick, pending: &mut Traversals) {
         use crate::timing::{Event, Point};
         let flags = self.item.publish.as_ref().unwrap();
+        if self.observed == Some(u64::MAX) {
+            return;
+        }
         if flags.forecast
             && !self.predicted
             && let Some(at) = self.boundary(true, true)
@@ -511,9 +514,6 @@ impl<'a> Active<'a> {
                 at.saturating_sub(now),
             );
         };
-        if self.observed == Some(u64::MAX) {
-            return;
-        }
         let first = self.observed.is_none();
         if first {
             self.observed = Some(self.iteration);
@@ -664,6 +664,7 @@ impl<'a> Active<'a> {
             && let Some(attrs) = self.item.templates.as_ref().filter(|t| t.measure_text)
         {
             if !pending.accepts(self.item) {
+                self.observed = Some(u64::MAX);
                 self.earliest_end = self.start;
                 return Ok(self.finish(self.start));
             }
@@ -712,6 +713,7 @@ impl<'a> Active<'a> {
             self.held.clear();
         }
         if matches!(self.state, State::New) && !guard_checked && !pending.accepts(self.item) {
+            self.observed = Some(u64::MAX);
             self.earliest_end = self.start;
             return Ok(self.finish(self.start));
         }

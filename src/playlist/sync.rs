@@ -5,7 +5,7 @@ use super::{Item, Kind, Time};
 use crate::timing::{Event, Input, Point, Tick};
 use anyhow::{Result, ensure};
 use roxmltree::NodeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Publish {
@@ -53,6 +53,19 @@ impl Index {
             };
             self.edges.entry(source).or_default().push(item.node);
             *self.incoming.entry(item.node).or_default() += 1;
+        }
+        // Link intervals observe their sources but never constrain the
+        // duration or start of the containing media.
+        for plan in item.event_links.iter().chain(
+            item.sequence_link
+                .as_ref()
+                .and_then(|link| link.events.as_deref()),
+        ) {
+            for &(trigger, _, _) in &plan.triggers {
+                if let Input::Boundary(source, _) = trigger {
+                    self.edges.entry(source).or_default();
+                }
+            }
         }
         let mut begin = None;
         let mut end = None;
@@ -124,6 +137,39 @@ impl Index {
         end
     }
 
+    // A traversal may wake a source through other timing dependencies.
+    // Include these upstream sources in static and interpolated cycle checks.
+    fn link_sources(
+        &self,
+        doc: &roxmltree::Document,
+        sources: &mut HashSet<(NodeId, NodeId)>,
+    ) -> Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let mut upstream = HashMap::<_, Vec<_>>::new();
+        for (&source, targets) in &self.edges {
+            for &target in targets {
+                upstream.entry(target).or_default().push(source);
+            }
+        }
+        let mut pending: Vec<_> = sources.iter().copied().collect();
+        while let Some((link, node)) = pending.pop() {
+            for ancestor in doc.get_node(node).unwrap().ancestors() {
+                for &source in upstream.get(&ancestor.id()).into_iter().flatten() {
+                    if sources.insert((link, source)) {
+                        ensure!(
+                            sources.len() <= 65536,
+                            "too many automatic link dependencies"
+                        );
+                        pending.push((link, source));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&mut self) -> Result<()> {
         ensure!(
             self.edges.keys().all(|id| self.clocks.contains_key(id)),
@@ -158,35 +204,79 @@ impl Index {
             .chain(item.end.iter_mut())
             .chain(item.extra_times.iter_mut().map(|(_, t)| t))
         {
-            let Time::Input(Input::Boundary(source, point), offset) = *time else {
-                continue;
-            };
-            let clock = self.clocks[&source];
-            let boundary = match point {
-                Point::Begin => clock.begin,
-                Point::End => clock.end,
-                _ => None,
-            };
-            if clock.scope == target.scope
-                && let Some((at, base)) = boundary.zip(target.base)
-            {
-                *time = Time::Offset(at.saturating_sub(base).saturating_add(offset));
-                continue;
-            }
-            let publish = self.publish.entry(source).or_default();
-            match point {
-                Point::Begin => publish.begin = true,
-                Point::End if offset < 0 => {
-                    *time = Time::Input(Input::Forecast(source), offset);
-                    publish.forecast = true;
-                }
-                Point::End => publish.end = true,
-                Point::Event(Event::Begin) => publish.begin_event = true,
-                Point::Event(Event::End) => publish.end_event = true,
-                Point::Event(Event::Repeat(_)) => publish.repeat = true,
-            }
+            self.resolve_time(time, target.scope, target.base);
+        }
+        let (scope, base) = if item.repetitions != Some(1.) || target.begin.is_none() {
+            (item.node, Some(0))
+        } else {
+            (target.scope, target.begin)
+        };
+        for plan in &mut item.event_links {
+            self.resolve_link(plan, scope, base);
+        }
+        if let Some(plan) = item
+            .sequence_link
+            .as_mut()
+            .and_then(|link| link.events.as_deref_mut())
+        {
+            // A sequence wrapper starts at its preceding sibling's end,
+            // before any delay belonging to the first linked child.
+            self.resolve_link(plan, target.scope, target.base);
         }
         children(item, |child| self.resolve(child));
+    }
+
+    fn resolve_link(
+        &mut self,
+        plan: &mut crate::area::events::Plan,
+        scope: NodeId,
+        base: Option<Tick>,
+    ) {
+        plan.triggers.retain_mut(|(input, end, offset)| {
+            let mut time = Time::Input(*input, *offset);
+            self.resolve_time(&mut time, scope, base);
+            match time {
+                Time::Offset(at) => {
+                    plan.fixed.push((*end, at));
+                    false
+                }
+                Time::Input(event, _) => {
+                    *input = event;
+                    true
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    fn resolve_time(&mut self, time: &mut Time, scope: NodeId, base: Option<Tick>) {
+        let Time::Input(Input::Boundary(source, point), offset) = *time else {
+            return;
+        };
+        let clock = self.clocks[&source];
+        let boundary = match point {
+            Point::Begin => clock.begin,
+            Point::End => clock.end,
+            _ => None,
+        };
+        if clock.scope == scope
+            && let Some((at, base)) = boundary.zip(base)
+        {
+            *time = Time::Offset(at.saturating_sub(base).saturating_add(offset));
+            return;
+        }
+        let publish = self.publish.entry(source).or_default();
+        match point {
+            Point::Begin => publish.begin = true,
+            Point::End if offset < 0 => {
+                *time = Time::Input(Input::Forecast(source), offset);
+                publish.forecast = true;
+            }
+            Point::End => publish.end = true,
+            Point::Event(Event::Begin) => publish.begin_event = true,
+            Point::Event(Event::End) => publish.end_event = true,
+            Point::Event(Event::Repeat(_)) => publish.repeat = true,
+        }
     }
 }
 
@@ -214,9 +304,14 @@ fn attach(item: &mut Item, publish: &mut HashMap<NodeId, Publish>) {
     children(item, |child| attach(child, publish));
 }
 
-pub(super) fn bind(root: &mut Item) -> Result<()> {
+pub(super) fn bind(
+    root: &mut Item,
+    doc: &roxmltree::Document,
+    sources: &mut HashSet<(NodeId, NodeId)>,
+) -> Result<()> {
     let mut index = Index::default();
     index.visit(root, &[], root.node, Some(0), Tick::MAX);
+    index.link_sources(doc, sources)?;
     index.validate()?;
     index.resolve(root);
     attach(root, &mut index.publish);

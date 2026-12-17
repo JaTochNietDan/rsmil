@@ -365,7 +365,7 @@ impl Area {
         }))
     }
 
-    pub fn parse(parent: Node) -> Result<Vec<Self>> {
+    pub fn parse(parent: Node, timed: &HashMap<&str, Option<NodeId>>) -> Result<Vec<Self>> {
         let mut intervals = Intervals::new();
         let mut budget = MAX_INSTANCES;
         let mut areas = Vec::new();
@@ -395,7 +395,11 @@ impl Area {
                     "tabindex",
                 ],
             )?;
-            let event_timed = events::uses(n);
+            // Earlier hotspots use the bounded, static interval expansion.
+            // References to document media use the shared scheduler instead.
+            let event_timed = events::uses(n) || ["begin","end"].into_iter().filter_map(|key|n.attribute(key)).flat_map(crate::timing::values).any(|value|{
+                matches!(crate::timing::reference_value(value.trim()),Ok(Some((id,_,_))) if !intervals.contains_key(id.as_str()) && timed.contains_key(id.as_str()))
+            });
             let windows = if event_timed {
                 for key in ["begin", "end"] {
                     let count = n
@@ -555,7 +559,10 @@ mod tests {
     use eframe::egui::pos2;
 
     fn areas(xml: &str) -> Result<Vec<Area>> {
-        Area::parse(roxmltree::Document::parse(xml)?.root_element())
+        Area::parse(
+            roxmltree::Document::parse(xml)?.root_element(),
+            &HashMap::new(),
+        )
     }
 
     #[test]

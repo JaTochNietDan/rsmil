@@ -284,6 +284,38 @@ pub fn legacy_repeat(n: roxmltree::Node) -> Result<Option<Option<f64>>> {
     Ok(Some(Some(count as f64)))
 }
 
+pub(crate) fn reference_value(s: &str) -> Result<Option<(String, Point, Tick)>> {
+    if s.starts_with("id(") {
+        let (id, point, offset) = legacy_syncbase(s)?;
+        return Ok(Some((id.into(), point, offset)));
+    }
+    // A decimal offset can itself contain a dot. Scan from the right
+    // until we encounter a supported time symbol.
+    for (index, _) in s.rmatch_indices('.').take(2) {
+        let id = &s[..index];
+        let rest = &s[index + 1..];
+        let split = rest.find(['+', '-']).unwrap_or(rest.len());
+        let (symbol, tail) = rest.split_at(split);
+        let point = match symbol.trim_end() {
+            "begin" => Point::Begin,
+            "end" => Point::End,
+            "beginEvent" => Point::Event(Event::Begin),
+            "endEvent" => Point::Event(Event::End),
+            "repeatEvent" | "repeat" => Point::Event(Event::Repeat(None)),
+            value if value.starts_with("repeat(") && value.ends_with(')') => {
+                let number = &value[7..value.len() - 1];
+                ensure!(digits(number), "invalid repeat iteration");
+                Point::Event(Event::Repeat(Some(number.parse()?)))
+            }
+            _ => continue,
+        };
+        let id = id.replace(r"\.", ".").replace(r"\-", "-");
+        let offset = offset(tail)?;
+        return Ok(Some((id, point, offset)));
+    }
+    Ok(None)
+}
+
 impl Time {
     pub fn parse(s: &str, epoch: DateTime<Utc>) -> Result<Self> {
         let s = s.trim();
@@ -366,32 +398,7 @@ impl Time {
                 offset,
             })
         };
-        if s.starts_with("id(") {
-            let (id, point, offset) = legacy_syncbase(s)?;
-            return reference(id, point, offset);
-        }
-        // A decimal offset can itself contain a dot. Scan from the right
-        // until we encounter a supported time symbol.
-        for (index, _) in s.rmatch_indices('.').take(2) {
-            let id = &s[..index];
-            let rest = &s[index + 1..];
-            let split = rest.find(['+', '-']).unwrap_or(rest.len());
-            let (symbol, tail) = rest.split_at(split);
-            let point = match symbol.trim_end() {
-                "begin" => Point::Begin,
-                "end" => Point::End,
-                "beginEvent" => Point::Event(Event::Begin),
-                "endEvent" => Point::Event(Event::End),
-                "repeatEvent" | "repeat" => Point::Event(Event::Repeat(None)),
-                value if value.starts_with("repeat(") && value.ends_with(')') => {
-                    let number = &value[7..value.len() - 1];
-                    ensure!(digits(number), "invalid repeat iteration");
-                    Point::Event(Event::Repeat(Some(number.parse()?)))
-                }
-                _ => continue,
-            };
-            let id = id.replace(r"\.", ".").replace(r"\-", "-");
-            let offset = offset(tail)?;
+        if let Some((id, point, offset)) = reference_value(s)? {
             return reference(&id, point, offset);
         }
         Self::parse(s, epoch)

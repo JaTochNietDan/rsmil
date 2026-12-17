@@ -42,10 +42,10 @@ impl Plan {
     pub fn finish(
         mut self,
         doc: &Document,
-        sources: &HashMap<NodeId, NodeId>,
+        sources: &HashSet<(NodeId, NodeId)>,
     ) -> Result<Box<Routes>> {
         let targets: HashSet<_> = self.targets.values().copied().collect();
-        for (&link, &source) in sources {
+        for &(link, source) in sources {
             if self.manual.contains(&link) {
                 continue;
             }

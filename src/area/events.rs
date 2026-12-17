@@ -15,6 +15,7 @@ pub fn uses(n: Node) -> bool {
         .flat_map(crate::timing::values)
         .any(|s| {
             s.starts_with("accesskey(")
+                || matches!(crate::timing::reference_value(s.trim()),Ok(Some((_,point,_))) if n.has_tag_name("a") || matches!(point,crate::timing::Point::Event(_)))
                 || s.contains(".stateChange(")
                 || [
                     "activateEvent",
@@ -39,10 +40,10 @@ pub struct Plan {
     pub manual: bool,
     pub cue: bool,
     pub triggers: Vec<(Input, bool, Tick)>,
-    fixed: Vec<(bool, Tick)>,
+    pub(crate) fixed: Vec<(bool, Tick)>,
     duration: DurationSpec,
     restart: Restart,
-    open_end: bool,
+    indefinite_end: bool,
 }
 
 impl Plan {
@@ -61,7 +62,7 @@ impl Plan {
             fixed: vec![],
             duration: DurationSpec::parse(n)?,
             restart: crate::playlist::restart(n)?,
-            open_end: false,
+            indefinite_end: false,
         };
         for (end, key, default) in [(false, "begin", "0"), (true, "end", "indefinite")] {
             for value in crate::timing::values(n.attribute(key).unwrap_or(default)) {
@@ -71,9 +72,8 @@ impl Plan {
                 );
                 match parse(value)? {
                     Time::Offset(at) => plan.fixed.push((end, at)),
-                    Time::Indefinite => plan.open_end |= end,
+                    Time::Indefinite => plan.indefinite_end |= end,
                     Time::Input(input, offset) => {
-                        plan.open_end |= end;
                         plan.triggers.push((input, end, offset));
                     }
                     _ => bail!("unsupported event-based area time {value}"),
@@ -177,7 +177,9 @@ impl<'a> Clock<'a> {
             }
             let available = match self.ends.range(begin..).next() {
                 Some(&end) => end.saturating_sub(begin),
-                None if plan.open_end => Tick::MAX,
+                None if plan.indefinite_end || plan.triggers.iter().any(|&(_, end, _)| end) => {
+                    Tick::MAX
+                }
                 None => continue,
             };
             let duration = plan.duration.link_span(available);
