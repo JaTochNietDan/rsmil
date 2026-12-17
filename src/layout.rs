@@ -3,7 +3,7 @@ mod alignment;
 mod sound;
 pub use sound::Sound;
 mod animation;
-pub(crate) use animation::{Animation, children as animation_children};
+pub(crate) use animation::{Animation, SampleTime, children as animation_children};
 mod pan_zoom;
 mod placement;
 use alignment::{Alignment, Points};
@@ -245,7 +245,7 @@ impl Scene {
     ) -> Option<crate::timing::Tick> {
         self.motions
             .get(&visual.node)?
-            .stack_level(visual.simple_time(), &mut visual.region)
+            .stack_level(SampleTime::visual(*visual), &mut visual.region)
     }
 
     pub fn move_media(
@@ -256,7 +256,7 @@ impl Scene {
             let r = &visual.region;
             return (r.backdrop.map(|c| c.gamma_multiply(r.backdrop_alpha)), None);
         };
-        motion.apply(visual.simple_time(), &mut visual.region)
+        motion.apply(SampleTime::visual(*visual), &mut visual.region)
     }
 
     pub fn animate(
@@ -268,7 +268,7 @@ impl Scene {
         crate::transition::Draw,
     ) {
         if let Some(styles) = self.animations.get(&visual.node) {
-            let time = visual.simple_time();
+            let time = SampleTime::visual(*visual);
             let (brush, wake) = styles.sample_with_base(
                 time,
                 &mut visual.region.media_opacity,
@@ -297,7 +297,7 @@ impl Scene {
             visual.region,
             screen,
             size,
-            crop.map_or(0, |_| visual.simple_time()),
+            crop.map_or(0.into(), |_| SampleTime::visual(visual)),
         )
     }
 
@@ -1007,8 +1007,8 @@ mod tests {
         let n = doc.root_element();
         let mut region = layout.resolve(n).unwrap();
         let animation = &layout.scene.motions[&n.id()];
-        let (background, wake) = animation.apply(time, &mut region);
-        let next = animation.stack_level(time, &mut region);
+        let (background, wake) = animation.apply(time.into(), &mut region);
+        let next = animation.stack_level(time.into(), &mut region);
         (
             region.bounds.unwrap(),
             region.clip.unwrap(),

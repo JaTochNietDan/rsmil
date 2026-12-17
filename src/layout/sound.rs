@@ -184,7 +184,7 @@ impl Sound {
         {
             return Ok(None);
         }
-        tracks.sort_by_key(|e| e.track.begin);
+        tracks.sort_unstable_by_key(|e| e.track.key());
         let sound = Self {
             fades,
             channel,
@@ -226,7 +226,7 @@ impl Sound {
         self.channel != Channel::Both || !self.routing.is_empty()
     }
 
-    pub fn position(&self, time: Tick) -> f32 {
+    pub fn position(&self, time: impl Into<super::animation::SampleTime>) -> f32 {
         Track::stack(
             &self.routing,
             time,
@@ -254,29 +254,25 @@ impl Sound {
     }
 
     pub fn level_at(&self, simple: Tick, iteration_start: Tick, duration: Tick) -> f64 {
-        let gain = self.gain(simple);
+        let time = super::animation::SampleTime::new(simple, iteration_start);
+        let gain = self.gain(time);
         let Some(fades) = &self.fades else {
             return gain;
         };
-        let factor = fades
-            .inline
-            .iter()
-            .rev()
-            .find_map(|f| f.gain(simple))
-            .unwrap_or_else(|| {
-                fades
-                    .effects
-                    .audio_gain(iteration_start.saturating_add(simple), duration)
-            });
+        let factor = Filter::gain(&fades.inline, time).unwrap_or_else(|| {
+            fades
+                .effects
+                .audio_gain(iteration_start.saturating_add(simple), duration)
+        });
         gain * factor
     }
 
-    pub fn gain(&self, time: Tick) -> f64 {
+    pub fn gain(&self, time: impl Into<super::animation::SampleTime>) -> f64 {
         // Keep the stack in dB between envelopes. Each track interpolates
         // in its own units, independent of earlier or future tracks.
         let (db, _) = Track::compose(
             &self.tracks,
-            time,
+            time.into(),
             self.base.db(),
             |e| &e.track,
             |e, at, base| {

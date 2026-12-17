@@ -117,7 +117,7 @@ pub(super) fn project(
     region: Region,
     screen: Rect,
     size: Vec2,
-    time: Tick,
+    time: impl Into<super::animation::SampleTime>,
 ) -> Projection {
     let unit = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
     let Some(crop) = crop else {

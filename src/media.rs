@@ -626,6 +626,7 @@ fn audio_filter(
     timing: fade::Timing,
 ) -> Result<(gst::Element, Option<fade::NaturalEnd>)> {
     let offset = timing.offset;
+    let time = move |t| crate::layout::SampleTime::new(t, timing.iteration_start);
     let route = sound.routes_channels();
     let gain = sound.level_at(offset, timing.iteration_start, timing.duration);
     let volume = gst::ElementFactory::make("volume")
@@ -640,7 +641,7 @@ fn audio_filter(
                 &volume,
                 sound.clip,
                 gain,
-                move |t| envelope.gain(t),
+                move |t| envelope.gain(time(t)),
                 |filter, v| filter.set_property("volume", v),
             )?;
         }
@@ -652,7 +653,7 @@ fn audio_filter(
     // Simple panning silences the opposite source channel instead of mixing
     // its content into the selected one. Mono is expanded to stereo.
     let convert = gst::ElementFactory::make("audioconvert").build()?;
-    let position = sound.position(offset);
+    let position = sound.position(time(offset));
     let pan = gst::ElementFactory::make("audiopanorama")
         .property_from_str("method", "simple")
         .property("panorama", position)
@@ -662,7 +663,7 @@ fn audio_filter(
             &pan,
             sound.clip,
             position,
-            move |t| sound.position(t),
+            move |t| sound.position(time(t)),
             |filter, v| filter.set_property("panorama", v),
         )?;
     }
@@ -961,6 +962,48 @@ mod tests {
             );
         }
         assert_eq!(levels.last().unwrap().1, [4096, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_pcm_uses_parallel_and_local_levels_and_channel_routing() -> Result<()> {
+        use crate::playlist::{self, Kind};
+        let xml = r#"<smil><body><par>
+            <audio id="clip" src="music.wav" dur="1s" repeatCount="2">
+               <set attributeName="soundLevel" begin="600ms" dur="200ms" to="25%"/>
+            </audio>
+            <set targetElement="clip" attributeName="soundLevel" begin="1200ms" dur="800ms" to="50%"/>
+            <set targetElement="clip" attributeName="soundAlign" begin="1400ms" dur="600ms" to="right"/>
+        </par></body></smil>"#;
+        let root = playlist::parse(xml, &Url::parse("file:///music.smil")?, chrono::Utc::now())?;
+        let Kind::Seq(items) = root.kind else {
+            panic!()
+        };
+        let Kind::Par(group, _) = &items[0].kind else {
+            panic!()
+        };
+        let Kind::Media { sound, .. } = &group[0].kind else {
+            panic!()
+        };
+        for iteration_start in [0, 1000] {
+            let timing = fade::Timing {
+                offset: 0,
+                iteration_start,
+                duration: 2000,
+                natural: false,
+            };
+            let levels = decode_levels::<2>(&[8192, -4096], sound.clone(), false, Some(timing))?;
+            for &(ms, frame) in &levels {
+                let expected = match (iteration_start, ms) {
+                    (0, 600..800) => [2048, -1024],
+                    (0, _) | (_, 0..200) => [8192, -4096],
+                    (_, 200..400) => [4096, -2048],
+                    (_, 600..800) => [0, -1024],
+                    _ => [0, -2048],
+                };
+                assert_eq!(frame, expected, "iteration {iteration_start} at {ms} ms");
+            }
+        }
         Ok(())
     }
 

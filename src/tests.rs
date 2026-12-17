@@ -3616,7 +3616,6 @@ fn targeted_animation_end_is_visible_to_nested_groups() {
 fn targeted_animation_checks_clocks_and_does_not_retarget_missing_ids() {
     let effect = r#"<set targetElement="b" attributeName="color" to="red" dur="1s"/>"#;
     for target in [
-        r#"<brush id="b" repeatCount="2"/>"#,
         r#"<par><brush id="b"/></par>"#,
         r#"<brush id="b" begin="indefinite"/>"#,
     ] {
@@ -3628,4 +3627,113 @@ fn targeted_animation_checks_clocks_and_does_not_retarget_missing_ids() {
     settle(&mut active, &d, 0);
     assert!(matches!(settle(&mut active, &d, 500), Step::Wake(1000)));
     assert!(matches!(settle(&mut active, &d, 1000), Step::Done(1000)));
+}
+
+#[test]
+fn parallel_and_nested_tracks_merge_by_actual_start_on_each_iteration() {
+    let xml = r#"<smil><body><par>
+      <set targetElement="b" attributeName="mediaOpacity" begin="250ms" dur="4s" to="10%"/>
+      <brush id="b" begin="250ms" dur="1s" repeatCount="2.5">
+        <set attributeName="mediaOpacity" dur="400ms" to="25%"/>
+        <animate attributeName="mediaOpacity" begin="50ms" dur="100ms" by="10%"/>
+      </brush>
+      <set targetElement="b" attributeName="mediaOpacity" begin="500ms" dur="2s" to="50%"/>
+      <set targetElement="b" attributeName="mediaOpacity" begin="2250ms" dur="250ms" to="75%"/>
+      <animateColor targetElement="b" attributeName="color" from="black" to="white" dur="4s"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    for (ms, expected) in [
+        (250, 0.25),
+        (350, 0.30),
+        (500, 0.50),
+        (1250, 0.25),
+        (1350, 0.3),
+        (1650, 0.5),
+        (2250, 0.75),
+        (2350, 0.8),
+        (2500, 0.25),
+        (2650, 0.1),
+    ] {
+        let d = Fake::default();
+        settle(&mut Active::new(&root, 0, Tick::MAX), &d, ms);
+        let mut v = d.last_inline.get().unwrap();
+        v.paused = Some((Pause::Show, v.started));
+        assert_eq!(v.simple_time(), (ms - 250) % 1000);
+        let (color, _, _) = scene.animate(&mut v);
+        assert_eq!(
+            color.unwrap().r(),
+            (255. * ms as f32 / 4000.).round() as u8,
+            "{ms}"
+        );
+        assert!(
+            (v.region.media_opacity.unwrap() - expected).abs() < 1e-5,
+            "{ms}"
+        );
+    }
+}
+
+#[test]
+fn natural_loops_keep_sibling_filters_and_audio_on_parent_time() {
+    let xml = r#"<smil><body><par>
+      <video id="ad" src="a" repeatCount="3">
+        <transitionFilter type="audioVisualFade" dur="250ms"/>
+      </video>
+      <transitionFilter targetElement="ad" type="audioVisualFade" begin="500ms" dur="2s" repeatCount="2"/>
+      <set targetElement="ad" attributeName="soundLevel" to="50%" begin="1s" dur="3s"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    for (start, p) in [(1500, 0.75), (2750, 0.375)] {
+        d.eof.set(true);
+        assert_eq!(a.step(start, &d).unwrap(), Step::Wake(start));
+        d.eof.set(false);
+        settle(&mut a, &d, start);
+        let sound = d.last_sound.borrow().clone().unwrap();
+        for (ms, alpha) in [(125, 0.5), (500, p)] {
+            let mut v = d.last_visual.get().unwrap();
+            assert_eq!(v.offset, start);
+            v.paused = Some((
+                Pause::Show,
+                v.started + std::time::Duration::from_millis(ms),
+            ));
+            assert_eq!(scene.animate(&mut v).2.opacity, alpha);
+            assert!(
+                (sound.level_at(ms as i64, start, Tick::MAX) - 0.5 * f64::from(alpha)).abs() < 1e-6
+            );
+        }
+    }
+}
+
+#[test]
+fn held_brush_keeps_group_motion_and_freezes_nested_effects() {
+    let xml = r#"<smil><body><par>
+      <brush id="tile" dur="1s" fill="freeze">
+        <animate attributeName="mediaOpacity" from="0" to="1" dur="2s"/>
+      </brush>
+      <animateColor targetElement="tile" attributeName="color" begin="1500ms" from="red" to="blue" dur="1s"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&root, 0, Tick::MAX), &d, 0);
+    for (ms, red, wake) in [
+        (1000, Some(0), Some(500)),
+        (2000, Some(128), Some(0)),
+        (2600, Some(0), None),
+    ] {
+        let mut v = d.last_inline.get().unwrap();
+        v.frozen_time = Some(1000);
+        v.paused = Some((
+            Pause::Show,
+            v.started + std::time::Duration::from_millis(ms),
+        ));
+        let (color, next, _) = scene.animate(&mut v);
+        assert_eq!(color.map(|c| c.r()), red);
+        assert_eq!(v.region.media_opacity, Some(0.5));
+        assert_eq!(next, wake);
+    }
 }

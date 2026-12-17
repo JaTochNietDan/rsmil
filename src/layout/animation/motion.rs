@@ -1,6 +1,6 @@
 //! Media sub-region animation. Resolve lengths against the parent once, then
 //! recompute automatic edges from the animated constraints at presentation time.
-use super::Animation;
+use super::{Animation, SampleTime};
 use super::{Source, Track};
 use crate::{
     layout::{Region, pixels, placement::AXES},
@@ -267,7 +267,7 @@ impl Axis {
     fn sample(
         &self,
         axis: usize,
-        time: Tick,
+        time: SampleTime,
         size: f32,
         start: f32,
         extent: f32,
@@ -367,7 +367,7 @@ impl Motion {
         }
         for axis in &mut axes {
             for tracks in &mut axis.tracks {
-                tracks.sort_by_key(|t| t.track().begin);
+                tracks.sort_unstable_by_key(|t| t.track().key());
             }
         }
         Track::sort(&mut colors);
@@ -381,7 +381,11 @@ impl Motion {
         })
     }
 
-    pub(in crate::layout) fn stack_level(&self, time: Tick, region: &mut Region) -> Option<Tick> {
+    pub(in crate::layout) fn stack_level(
+        &self,
+        time: SampleTime,
+        region: &mut Region,
+    ) -> Option<Tick> {
         if self.depth.is_empty() {
             return None;
         }
@@ -392,7 +396,7 @@ impl Motion {
 
     pub(in crate::layout) fn apply(
         &self,
-        time: Tick,
+        time: SampleTime,
         region: &mut Region,
     ) -> (Option<Color32>, Option<Tick>) {
         let bounds = region.bounds.unwrap();
@@ -434,7 +438,7 @@ mod tests {
         Route::parse(
             Animation {
                 node: doc.root_element().first_element_child().unwrap(),
-                origin: 0,
+                origin: None,
             },
             vec2(400., 200.),
         )

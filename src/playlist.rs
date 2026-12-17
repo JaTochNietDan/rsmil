@@ -757,19 +757,18 @@ fn animation_targets<'a, 'i>(
             "animation target {id} must be media"
         );
         ensure!(
-            target
-                .attribute("repeatCount")
-                .is_none_or(|v| v.parse::<f64>() == Ok(1.))
-                && !target.has_attribute("repeatDur")
-                && !node.has_attribute("expr"),
-            "parallel animation requires a non-repeating target and unconditional animation"
+            !node.has_attribute("expr"),
+            "conditional parallel animations are unsupported"
         );
         let origin = clock(target.attribute("begin").unwrap_or("0"))
             .context("parallel animation target needs an offset start")?;
         targets
             .entry(target.id())
             .or_insert_with(Vec::new)
-            .push(crate::layout::Animation { node, origin });
+            .push(crate::layout::Animation {
+                node,
+                origin: Some(origin),
+            });
     }
     Ok(targets)
 }

@@ -519,7 +519,6 @@ impl Presentation {
         for (_, visual) in &mut ready {
             if let Some(delay) = scene.stack_level(visual)
                 && visual.paused.is_none()
-                && visual.frozen_time.is_none()
             {
                 ui.ctx()
                     .request_repaint_after(Duration::from_millis(delay as u64));
@@ -587,7 +586,6 @@ impl Presentation {
             let (brush, wake, draw) = self.scene.animate(&mut visual);
             let schedule = |wake: Option<i64>| {
                 if visual.paused.is_none()
-                    && visual.frozen_time.is_none()
                     && let Some(ms) = wake
                 {
                     ui.ctx()
@@ -777,7 +775,9 @@ impl Presentation {
                         captures: sensitive && inside,
                     });
                 }
-                schedule(next);
+                if visual.frozen_time.is_none() {
+                    schedule(next);
+                }
             }
         }
         if interactive {
