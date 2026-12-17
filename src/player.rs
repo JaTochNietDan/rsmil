@@ -35,6 +35,9 @@ pub trait Playback {
     fn remaining(&self) -> Option<Tick> {
         None
     }
+    fn discrete(&self) -> bool {
+        false
+    }
     fn finished(&mut self) -> Result<bool>;
     // Release decoding and audio resources while keeping the last visual layer.
     fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
@@ -419,6 +422,9 @@ impl<'a> Active<'a> {
         let natural_end = match &mut self.state {
             State::Media(player) => {
                 if !player.finished()? {
+                    if player.discrete() && self.item.dur.is_none() && self.item.end.is_none() {
+                        return Ok(self.complete(self.start));
+                    }
                     if self.forecast.is_none()
                         && self.item.dur.is_none()
                         && self.item.end.is_none()

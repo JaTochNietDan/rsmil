@@ -15,7 +15,7 @@ pub struct Clip {
 }
 
 impl Clip {
-    pub fn parse(node: Node) -> Result<Self> {
+    pub fn parse(node: Node, image: bool) -> Result<Self> {
         let read = |modern, legacy| {
             node.attribute(modern)
                 .or_else(|| node.attribute(legacy))
@@ -25,7 +25,7 @@ impl Clip {
         let start = read("clipBegin", "clip-begin")?;
         let end_ns = read("clipEnd", "clip-end")?;
         ensure!(
-            !node.has_tag_name("img") || (start.is_none() && end_ns.is_none()),
+            !image || (start.is_none() && end_ns.is_none()),
             "clipping a still image is unsupported"
         );
         let start_ns = start.unwrap_or(0);
@@ -169,7 +169,7 @@ mod tests {
         let doc =
             roxmltree::Document::parse(r#"<video clipBegin="smpte=0:00:01:00" clipEnd="2s"/>"#)
                 .unwrap();
-        let clip = Clip::parse(doc.root_element()).unwrap();
+        let clip = Clip::parse(doc.root_element(), false).unwrap();
         assert_eq!(clip.late(5).advance(Duration::from_millis(50)), clip);
         let late = clip.late(600).advance(Duration::from_micros(250));
         assert_eq!(late.start_ns, 1_601_250_000);

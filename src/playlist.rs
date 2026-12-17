@@ -1,3 +1,4 @@
+mod resources;
 use crate::layout::{Layout, Region};
 use crate::timing::{Tick, Time, clock};
 use anyhow::{Context, Result, bail, ensure};
@@ -25,8 +26,10 @@ fn fill_behavior(n: Node) -> Result<Fill> {
         .filter(|v| *v != "default")
         .unwrap_or(inherited);
     let value = if value == "transition"
-        && !matches!(n.tag_name().name(), "video" | "img" | "smilText" | "brush")
-    {
+        && !matches!(
+            n.tag_name().name(),
+            "video" | "img" | "ref" | "smilText" | "brush"
+        ) {
         "auto"
     } else {
         value
@@ -132,7 +135,7 @@ pub struct Item {
     pub kind: Kind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MediaType {
     Audio,
     Video,
@@ -168,6 +171,9 @@ pub enum Kind {
 
 pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
     for a in node.attributes() {
+        if a.namespace() == Some(resources::XML_BASE.0) && a.name() == resources::XML_BASE.1 {
+            continue;
+        }
         if a.namespace().is_none()
             && crate::content::test_attribute(a.name())
             && matches!(
@@ -180,6 +186,7 @@ pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
                     | "audio"
                     | "video"
                     | "img"
+                    | "ref"
                     | "brush"
                     | "prefetch"
             )
@@ -330,7 +337,7 @@ pub fn parse_scene(
         n.is_element()
             && matches!(
                 n.tag_name().name(),
-                "img" | "video" | "audio" | "smilText" | "brush"
+                "img" | "video" | "audio" | "ref" | "smilText" | "brush"
             )
     }) {
         if let Some(id) = n
@@ -345,7 +352,7 @@ pub fn parse_scene(
     }
     let mut context = ParseContext {
         media_ids,
-        base,
+        resources: resources::Resources::new(base),
         epoch,
         layout: layout.unwrap_or_default(),
         transitions,
@@ -360,7 +367,7 @@ pub fn parse_scene(
 struct ParseContext<'a, 'doc, 'input> {
     styles: crate::smil_text::Styles<'doc, 'input>,
     media_ids: HashMap<&'doc str, Option<roxmltree::NodeId>>,
-    base: &'a Url,
+    resources: resources::Resources<'a>,
     epoch: DateTime<Utc>,
     layout: Layout,
     transitions: crate::transition::Classes,
@@ -436,23 +443,6 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
     }))
 }
 
-fn media_url(n: Node, base: &Url) -> Result<Url> {
-    let source = n
-        .attribute("src")
-        .filter(|s| !s.trim().is_empty())
-        .context("missing media src")?;
-    let src = base.join(source)?;
-    ensure!(
-        base.scheme() == "file" || src.scheme() != "file",
-        "network playlists cannot open local files"
-    );
-    ensure!(
-        matches!(src.scheme(), "file" | "http" | "https"),
-        "unsupported media URI scheme"
-    );
-    Ok(src)
-}
-
 // Compute a dependency order once. Keep the actual children in document
 // order for simultaneous starts, endsync IDs, and lookahead.
 fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
@@ -504,7 +494,6 @@ fn item(
     depth: usize,
     siblings: Option<&HashMap<&str, usize>>,
 ) -> Result<Item> {
-    let base = context.base;
     let epoch = context.epoch;
     let mut sync = EndSync::Last;
     let name = n.tag_name().name();
@@ -579,7 +568,7 @@ fn item(
             Some(count)
         }
     };
-    let media = matches!(name, "audio" | "video" | "img");
+    let media = matches!(name, "audio" | "video" | "img" | "ref");
     let kind = if name == "prefetch" {
         attributes(
             n,
@@ -603,7 +592,7 @@ fn item(
             n.attribute(*key)
                 .is_none_or(|v| matches!(v.trim(), "100%" | "0%"))
         });
-        let src = media_url(n, base)?;
+        let src = context.resources.media_url(n)?;
         if whole {
             Kind::Prefetch(src)
         } else {
@@ -668,6 +657,7 @@ fn item(
                 "repeatCount",
                 "repeatDur",
                 "src",
+                "type",
                 "clipBegin",
                 "clipEnd",
                 "clip-begin",
@@ -697,33 +687,40 @@ fn item(
                 "popTags",
             ],
         )?;
-        ensure!(
-            name != "audio" || !n.has_attribute("panZoom"),
-            "panZoom is unsupported on audio"
-        );
-        let src = media_url(n, base)?;
-        let clip = crate::timing::Clip::parse(n)?;
-        let region = context.layout.resolve(n)?;
-        let sound = if name == "img" {
+        if n.has_attribute("src") {
+            let src = context.resources.media_url(n)?;
+            let media_type = resources::media_type(n, &src)?;
             ensure!(
-                !n.has_attribute("soundLevel") && !n.has_attribute("soundAlign"),
-                "soundLevel and soundAlign require audio or video"
+                media_type != MediaType::Audio || !n.has_attribute("panZoom"),
+                "panZoom is unsupported on audio"
             );
-            None
+            let clip = crate::timing::Clip::parse(n, media_type == MediaType::Image)?;
+            let region = context.layout.resolve_media(n, media_type)?;
+            let sound = if media_type == MediaType::Image {
+                ensure!(
+                    !n.has_attribute("soundLevel") && !n.has_attribute("soundAlign"),
+                    "soundLevel and soundAlign require audio or video"
+                );
+                None
+            } else {
+                crate::layout::Sound::parse(n, region, clip.start_ms())?
+            };
+            Kind::Media {
+                src,
+                sound,
+                clip,
+                region,
+                effects: context.transitions.resolve(n),
+                media_type,
+            }
         } else {
-            crate::layout::Sound::parse(n, region, clip.start_ms())?
-        };
-        Kind::Media {
-            sound,
-            src,
-            clip,
-            region,
-            effects: context.transitions.resolve(n),
-            media_type: match name {
-                "audio" => MediaType::Audio,
-                "img" => MediaType::Image,
-                _ => MediaType::Video,
-            },
+            // BasicMedia permits an absent src. Its intrinsic duration is zero,
+            // but explicit timing and sibling references still participate.
+            ensure!(
+                !n.children().any(|c| c.is_element()),
+                "unsupported child of source-free media"
+            );
+            Kind::Seq(Vec::new())
         }
     } else if name == "excl"
         && n.children()

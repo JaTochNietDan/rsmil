@@ -463,6 +463,22 @@ impl Layout {
     }
 
     pub fn resolve(&mut self, n: Node) -> Result<Region> {
+        self.resolve_item(n, None)
+    }
+
+    pub fn resolve_media(
+        &mut self,
+        n: Node,
+        media_type: crate::playlist::MediaType,
+    ) -> Result<Region> {
+        self.resolve_item(n, Some(media_type))
+    }
+
+    fn resolve_item(
+        &mut self,
+        n: Node,
+        media: Option<crate::playlist::MediaType>,
+    ) -> Result<Region> {
         let mut index = match n.attribute("region") {
             Some(name) => *self
                 .regions
@@ -490,12 +506,14 @@ impl Layout {
         if let Some(value) = n.attribute("fit") {
             region.fit = fit(value)?;
         }
-        if matches!(n.tag_name().name(), "img" | "video")
-            && let Some(crop) = pan_zoom::PanZoom::parse(n, self.scene.planes[index].crop)?
+        if matches!(
+            media,
+            Some(crate::playlist::MediaType::Image | crate::playlist::MediaType::Video)
+        ) && let Some(crop) = pan_zoom::PanZoom::parse(n, self.scene.planes[index].crop)?
         {
             self.scene.crops.insert(n.id(), crop);
         }
-        if let Some(styles) = animation::Styles::parse(n)? {
+        if let Some(styles) = animation::Styles::parse(n, media)? {
             self.scene.animations.insert(n.id(), styles);
         }
         region.media_opacity = opacity(n, "mediaOpacity")?.or(region.media_opacity);

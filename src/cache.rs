@@ -33,6 +33,8 @@ pub enum Resource {
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
+    #[serde(default)]
+    media_type: Option<crate::playlist::MediaType>,
     body: String,
     size: u64,
     base: String,
@@ -41,6 +43,7 @@ struct Entry {
 }
 
 pub struct Asset {
+    pub media_type: Option<crate::playlist::MediaType>,
     pub base: Url,
     pub body: Body,
 }
@@ -107,6 +110,7 @@ impl Cache {
         );
         let _ = file.set_modified(SystemTime::now());
         Ok(Asset {
+            media_type: entry.media_type,
             base: Url::parse(&entry.base)?,
             body: Body::Disk { path, _pin: file },
         })
@@ -207,7 +211,7 @@ impl Cache {
                 continue;
             }
             if response.status() == 304 {
-                let (mut entry, asset) = stored.take().context("304 without a cached body")?;
+                let (mut entry, mut asset) = stored.take().context("304 without a cached body")?;
                 ensure!(entry.base == current.as_str(), "304 from a different URL");
                 // A 304 can omit validators already supplied in the conditional request.
                 if !headers.headers().contains_key("etag")
@@ -244,6 +248,10 @@ impl Cache {
                         }
                     }
                 }
+                if let Some(ty) = response.header("content-type") {
+                    entry.media_type = crate::playlist::MediaType::from_mime(ty);
+                    asset.media_type = entry.media_type;
+                }
                 entry.allow_offline = offline_allowed(&merged.headers);
                 entry.policy = CachePolicy::new_options(
                     &request,
@@ -269,6 +277,9 @@ impl Cache {
                 "unexpected HTTP status {}",
                 response.status()
             );
+            let media_type = response
+                .header("content-type")
+                .and_then(crate::playlist::MediaType::from_mime);
             let policy = CachePolicy::new_options(
                 &request,
                 &headers,
@@ -294,6 +305,7 @@ impl Cache {
             {
                 let _ = fs::remove_file(&index);
                 return Ok(Asset {
+                    media_type,
                     base: url.clone(),
                     body: Body::Stream,
                 });
@@ -314,6 +326,7 @@ impl Cache {
                 let xml = String::from_utf8(bytes)?;
                 crate::playlist::parse(&xml, &current, chrono::Utc::now())?;
                 return Ok(Asset {
+                    media_type,
                     base: current,
                     body: Body::Xml(xml),
                 });
@@ -338,6 +351,7 @@ impl Cache {
                 .into_owned();
             temp.persist(self.root.join(&name))?;
             let entry = Entry {
+                media_type,
                 body: name,
                 size,
                 base: current.to_string(),
@@ -524,6 +538,20 @@ mod tests {
             body.len()
         )
     }
+    #[test]
+    fn media_type_survives_disk_cache_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, server) = serve(vec![
+            ok("max-age=3600", "image").replace("video/webm", "image/png"),
+        ]);
+        for _ in 0..2 {
+            let cache = Cache::at(dir.path().into(), 1).unwrap();
+            let asset = cache.fetch(&url, Resource::Media, false).unwrap();
+            assert_eq!(asset.media_type, Some(crate::playlist::MediaType::Image));
+        }
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
     #[test]
     fn fresh_disk_hits_then_conditional_refresh_and_offline_reopen() {
         let dir = tempfile::tempdir().unwrap();

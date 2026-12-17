@@ -152,6 +152,10 @@ struct Pending {
     asset: Option<crate::cache::SharedAsset>,
 }
 impl Playback for Pending {
+    fn discrete(&self) -> bool {
+        self.media_type == MediaType::Image
+    }
+
     fn pause(&mut self, mode: Option<Pause>) -> Result<()> {
         if let Some(p) = &mut self.playback {
             return p.pause(mode);
@@ -183,6 +187,11 @@ impl Playback for Pending {
             let Some(asset) = self.ticket.poll()? else {
                 return Ok(false);
             };
+            // A response header can supply a more specific type than the
+            // document, particularly for extensionless ref URLs.
+            if let Some(ty) = asset.media_type {
+                self.media_type = ty;
+            }
             let clip = self.clip.advance(self.started.elapsed());
             if clip.expired() {
                 return Ok(true);

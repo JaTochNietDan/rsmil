@@ -1534,3 +1534,104 @@ fn expired_frame_clip_advances_sequence_at_source_boundary() {
         vec![("file:///demo/two".to_string(), 200)]
     );
 }
+
+#[test]
+fn nested_xml_bases_follow_selected_wrappers_without_leaking_to_siblings() {
+    let base = Url::parse("https://example.org/show/latest/main.smil").unwrap();
+    let xml = r#"<smil xml:base="../assets/"><body xml:base="daily/">
+        <prefetch xml:base="clips/" src="ad.webm"/>
+        <switch xml:base="clips/">
+          <ref systemScreenDepth="48" xml:base="file:///private/" src="no"/>
+          <ref src="ad.webm"/>
+        </switch>
+        <seq xml:base="//cdn.example.org/menu/"><ref xml:base="fr/" src="café board.PNG?rev=2"/></seq>
+        <audio xml:base="" src="music.wav"/>
+        <excl xml:base="alerts/"><priorityClass xml:base="day/"><ref begin="0" src="alarm.wav"/></priorityClass></excl>
+    </body></smil>"#;
+    let item = playlist::parse(xml, &base, epoch()).unwrap();
+    let playlist::Kind::Seq(v) = item.kind else {
+        panic!()
+    };
+    assert_eq!(v[0].first_resource(), v[1].first_resource());
+    assert_eq!(
+        v[0].first_resource().unwrap().as_str(),
+        "https://example.org/show/assets/daily/clips/ad.webm"
+    );
+    assert_eq!(
+        v[2].first_resource().unwrap().as_str(),
+        "https://cdn.example.org/menu/fr/caf%C3%A9%20board.PNG?rev=2"
+    );
+    assert_eq!(
+        v[3].first_resource().unwrap().as_str(),
+        "https://example.org/show/assets/daily/music.wav"
+    );
+    let playlist::Kind::Exclusive(children, _) = &v[4].kind else {
+        panic!()
+    };
+    assert_eq!(
+        children[0].first_resource().unwrap().path(),
+        "/show/assets/daily/alerts/day/alarm.wav"
+    );
+}
+
+#[test]
+fn network_documents_cannot_rebase_to_files_or_unsupported_schemes() {
+    let base = Url::parse("https://example.org/show/main.smil").unwrap();
+    for prefix in [
+        "file:///tmp/",
+        "data:,test",
+        "ftp://example.org/",
+        "http://[",
+    ] {
+        for tag in ["ref", "prefetch", "img"] {
+            let xml = format!(
+                r#"<smil><body><seq xml:base="{prefix}"><{tag} src="ad.png"/></seq></body></smil>"#
+            );
+            assert!(playlist::parse(&xml, &base, epoch()).is_err());
+        }
+    }
+    let local = parse(r#"<seq xml:base="../assets/"><ref src="ad.png"/></seq>"#).unwrap();
+    assert_eq!(
+        local.first_resource().unwrap().as_str(),
+        "file:///assets/ad.png"
+    );
+}
+
+#[test]
+fn ref_dispatch_uses_mime_hints_then_suffix_and_supports_media_features() {
+    use playlist::MediaType::*;
+    let item = parse(
+        r#"<ref src="one" type="IMAGE/png; version=1" panZoom="0,0,25%,25%" dur="2s"/>
+        <ref src="two" type="audio/wav" soundAlign="left"/>
+        <ref src="three.PNG" type="video/webm" clipBegin="1s"/>
+        <ref src="four.JPEG?x=1"/><ref src="five.wav"/><ref src="six.webm"/>"#,
+    )
+    .unwrap();
+    let playlist::Kind::Seq(v) = item.kind else {
+        panic!()
+    };
+    let types = v
+        .iter()
+        .map(|i| match i.kind {
+            playlist::Kind::Media { media_type, .. } => media_type,
+            _ => panic!(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(types, [Image, Audio, Video, Image, Audio, Video]);
+    assert!(parse(r#"<ref src="x.png" clipBegin="2s"/>"#).is_err());
+    assert!(parse(r#"<ref src="x" type="invalid"/>"#).is_err());
+}
+
+#[test]
+fn absent_source_participates_in_timing_without_fetching() {
+    let root=parse(r#"<ref/><video dur="1s"/><par><ref id="gap" dur="2s"/><ref src="next.webm" begin="gap.end" dur="3s"/></par>"#).unwrap();
+    let decoder = Fake::default();
+    let mut active = Active::new(&root, 0, Tick::MAX);
+    assert_eq!(active.step(0, &decoder).unwrap(), Step::Wake(1000));
+    assert_eq!(active.step(1000, &decoder).unwrap(), Step::Wake(3000));
+    assert!(decoder.starts.borrow().is_empty());
+    assert_eq!(active.step(3000, &decoder).unwrap(), Step::Wake(6000));
+    assert_eq!(decoder.starts.borrow().len(), 1);
+    assert_eq!(root.first_resource().unwrap().path(), "/demo/next.webm");
+    assert!(parse(r#"<ref src=""/>"#).is_err());
+}

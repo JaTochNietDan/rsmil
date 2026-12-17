@@ -1,4 +1,5 @@
 //! Simple-time keyframes shared by source cropping, media opacity and solid colors.
+use crate::playlist::MediaType;
 use crate::timing::{Tick, clock};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::Color32;
@@ -324,7 +325,7 @@ fn color(v: &str) -> Result<Color32> {
 }
 
 impl Styles {
-    pub fn parse(n: Node) -> Result<Option<Self>> {
+    pub fn parse(n: Node, media: Option<MediaType>) -> Result<Option<Self>> {
         let mut styles = Self::default();
         for child in n.children().filter(Node::is_element) {
             let tag = child.tag_name().name();
@@ -339,11 +340,13 @@ impl Styles {
                 "animateColor requires a color target"
             );
             match target {
-                "panZoom" if matches!(n.tag_name().name(), "video" | "img") => continue,
-                "soundLevel" | "soundAlign" if matches!(n.tag_name().name(), "video" | "audio") => {
+                "panZoom" if matches!(media, Some(MediaType::Video | MediaType::Image)) => continue,
+                "soundLevel" | "soundAlign"
+                    if matches!(media, Some(MediaType::Video | MediaType::Audio)) =>
+                {
                     continue;
                 }
-                "mediaOpacity" if !n.has_tag_name("audio") => styles
+                "mediaOpacity" if media != Some(MediaType::Audio) => styles
                     .opacity
                     .push(Track::parse(child, super::parse_opacity)?),
                 "color" if n.has_tag_name("brush") => {
@@ -391,7 +394,7 @@ mod tests {
     use super::*;
     fn styles(s: &str) -> Styles {
         let doc = roxmltree::Document::parse(s).unwrap();
-        Styles::parse(doc.root_element()).unwrap().unwrap()
+        Styles::parse(doc.root_element(), None).unwrap().unwrap()
     }
 
     #[test]
