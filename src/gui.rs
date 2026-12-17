@@ -53,6 +53,7 @@ struct PlaybackStatus {
     loaded: bool,
     failure: Option<String>,
     media_warning: Option<std::time::Instant>,
+    cache_warning: Option<std::time::Instant>,
     diagnostics: Option<String>,
 }
 
@@ -68,6 +69,7 @@ impl PlaybackStatus {
             "RSMIL_STALE" => {
                 self.failure = Some("Refresh failed · Continuing the previous playlist".into())
             }
+            "RSMIL_CACHE_BYPASS" => self.cache_warning = Some(std::time::Instant::now()),
             "RSMIL_MEDIA_ERROR" => self.media_warning = Some(std::time::Instant::now()),
             _ => {
                 let Some(message) = line.strip_prefix("RSMIL_RETRY ") else {
@@ -85,16 +87,23 @@ impl PlaybackStatus {
         if let Some(text) = &self.failure {
             return (text, true, None);
         }
-        if let Some(at) = self.media_warning
-            && let Some(remaining) =
-                Duration::from_secs(8).checked_sub(now.saturating_duration_since(at))
-            && !remaining.is_zero()
-        {
-            return (
+        for (warning, message) in [
+            (
+                self.media_warning,
                 "Media unavailable · Schedule still running",
-                true,
-                Some(remaining),
-            );
+            ),
+            (
+                self.cache_warning,
+                "Disk cache unavailable · Using network playback",
+            ),
+        ] {
+            if let Some(at) = warning
+                && let Some(remaining) =
+                    Duration::from_secs(8).checked_sub(now.saturating_duration_since(at))
+                && !remaining.is_zero()
+            {
+                return (message, true, Some(remaining));
+            }
         }
         let message = if !self.loaded {
             "Opening playlist…"
@@ -523,6 +532,23 @@ mod tests {
         assert!(s.message(now).0.contains("unavailable"));
         s.receive("RSMIL_READY");
         assert!(s.message(now).0.contains("Waiting"));
+    }
+
+    #[test]
+    fn cache_warning_does_not_hide_failures_or_replace_playback_status() {
+        let mut s = PlaybackStatus::default();
+        for line in ["RSMIL_CACHE_BYPASS", "RSMIL_READY", "RSMIL_VISIBLE"] {
+            assert!(s.receive(line));
+        }
+        let start = s.cache_warning.unwrap();
+        assert!(s.message(start).0.contains("network playback"));
+        assert!(
+            s.message(start + Duration::from_secs(8))
+                .0
+                .contains("Playing")
+        );
+        s.receive("RSMIL_STALE");
+        assert!(s.message(start).0.contains("Refresh failed"));
     }
 
     #[test]

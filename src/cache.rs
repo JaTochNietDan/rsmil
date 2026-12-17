@@ -8,8 +8,8 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
 use tempfile::{Builder, NamedTempFile};
 use url::Url;
@@ -23,6 +23,7 @@ pub struct Cache {
     root: PathBuf,
     budget: u64,
     agent: ureq::Agent,
+    last_warning: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,7 @@ impl Cache {
         let cache = Self {
             root: std::path::absolute(root)?,
             budget: u64::from(size_mib) << 20,
+            last_warning: Default::default(),
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout_connect(Duration::from_secs(4))
@@ -103,7 +105,7 @@ impl Cache {
         );
         let path = self.root.join(&entry.body);
         let file = File::open(&path)?;
-        file.lock_shared()?;
+        file.try_lock_shared()?;
         ensure!(
             file.metadata()?.len() == entry.size,
             "incomplete cached body"
@@ -116,26 +118,54 @@ impl Cache {
         })
     }
 
-    pub fn fetch(&self, url: &Url, kind: Resource, force: bool) -> Result<Asset> {
+    fn warn(&self, err: &dyn std::fmt::Display) {
+        let mut last = self.last_warning.lock().unwrap();
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        if std::env::var_os("RSMIL_CONTROLLER").is_some() {
+            eprintln!("RSMIL_CACHE_BYPASS");
+        }
+        eprintln!("Disk cache unavailable, continuing online: {err}");
+    }
+
+    fn lock(&self, key: &str) -> Result<File> {
         fs::create_dir_all(&self.root)?;
-        let prefix = if kind == Resource::Playlist {
-            "xml"
-        } else {
-            "media"
-        };
-        let key = format!("{:x}", Sha256::digest(format!("{prefix}:{url}").as_bytes()));
         let guard = File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(self.root.join(format!("{}.lock", &key[..2])))?;
-        guard.lock()?;
+        // A stalled transfer in another process (or an unrelated URL on
+        // this shard) must never hold the presentation hostage.
+        guard.try_lock()?;
+        Ok(guard)
+    }
+
+    pub fn fetch(&self, url: &Url, kind: Resource, force: bool) -> Result<Asset> {
+        let prefix = if kind == Resource::Playlist {
+            "xml"
+        } else {
+            "media"
+        };
+        let key = format!("{:x}", Sha256::digest(format!("{prefix}:{url}").as_bytes()));
+        let guard = self.lock(&key).map_err(|err| self.warn(&err)).ok();
         let index = self.root.join(format!("{key}.json"));
+        // Index replacements are atomic and the pinned blobs are immutable.
+        // A fresh hit can be used even when another writer holds the shard.
         let mut stored = fs::read(&index)
             .ok()
             .and_then(|b| serde_json::from_slice::<Entry>(&b).ok())
             .and_then(|entry| self.pin(&entry).ok().map(|asset| (entry, asset)));
+        if guard.is_none() && kind == Resource::Media && stored.is_none() {
+            return Ok(Asset {
+                media_type: None,
+                base: url.clone(),
+                body: Body::Stream,
+            });
+        }
         let mut current = url.clone();
         let mut permit_storage = true;
         for _ in 0..10 {
@@ -195,7 +225,7 @@ impl Cache {
                     .any(|v| v.trim().split('=').next() == Some(name))
             };
             permit_storage &= !directive("no-store");
-            if !permit_storage {
+            if !permit_storage && guard.is_some() {
                 let _ = fs::remove_file(&index);
             }
             if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
@@ -262,12 +292,17 @@ impl Cache {
                         ..Default::default()
                     },
                 );
-                if permit_storage
+                if guard.is_some()
+                    && permit_storage
                     && entry.policy.is_storable()
                     && merged.headers.get("vary").is_none_or(|v| v != "*")
                 {
-                    save(&index, &entry)?;
-                } else {
+                    if let Err(err) = save(&index, &entry) {
+                        // Never keep an older, less restrictive revalidation policy.
+                        let _ = fs::remove_file(&index);
+                        self.warn(&err);
+                    }
+                } else if guard.is_some() {
                     let _ = fs::remove_file(&index);
                 }
                 return Ok(asset);
@@ -289,21 +324,21 @@ impl Cache {
                     ..Default::default()
                 },
             );
-            let cacheable = permit_storage
+            let cacheable = guard.is_some()
+                && permit_storage
                 && policy.is_storable()
                 && response.header("vary").is_none_or(|v| v != "*");
             let length = response
                 .header("content-length")
                 .and_then(|v| v.parse::<u64>().ok());
-            if !cacheable {
-                let _ = fs::remove_file(&index);
-            }
             if kind == Resource::Media
                 && (!cacheable
                     || !finite_media(&current, &response)
                     || length.is_none_or(|n| n > MEDIA_LIMIT.min(self.budget)))
             {
-                let _ = fs::remove_file(&index);
+                if guard.is_some() {
+                    let _ = fs::remove_file(&index);
+                }
                 return Ok(Asset {
                     media_type,
                     base: url.clone(),
@@ -316,7 +351,9 @@ impl Cache {
                 MEDIA_LIMIT
             };
             let mut reader = response.into_reader().take(limit + 1);
-            if !cacheable && kind == Resource::Playlist {
+            // Keep the validated XML available if a cache write fails. Video
+            // bodies stay bounded to one transfer buffer, even with no space left.
+            let xml = if kind == Resource::Playlist {
                 let mut bytes = Vec::new();
                 reader.read_to_end(&mut bytes)?;
                 ensure!(
@@ -324,42 +361,54 @@ impl Cache {
                     "incomplete or oversized playlist"
                 );
                 let xml = String::from_utf8(bytes)?;
-                crate::playlist::parse(&xml, &current, chrono::Utc::now())?;
-                return Ok(Asset {
-                    media_type,
-                    base: current,
-                    body: Body::Xml(xml),
-                });
-            }
-            let mut temp = partial(&self.root, &key)?;
-            let size = io::copy(&mut reader, temp.as_file_mut())?;
-            ensure!(
-                size <= limit && length.is_none_or(|n| n == size),
-                "incomplete or oversized HTTP body"
-            );
-            if kind == Resource::Playlist {
-                let xml = fs::read_to_string(temp.path())?;
                 crate::playlist::parse(&xml, &current, chrono::Utc::now())
                     .context("validating downloaded playlist")?;
+                Some(xml)
+            } else {
+                None
+            };
+            let fallback = |xml| match xml {
+                Some(xml) => Asset {
+                    media_type,
+                    base: current.clone(),
+                    body: Body::Xml(xml),
+                },
+                None => Asset {
+                    media_type,
+                    base: url.clone(),
+                    body: Body::Stream,
+                },
+            };
+            if !cacheable {
+                if guard.is_some() {
+                    let _ = fs::remove_file(&index);
+                }
+                return Ok(fallback(xml));
             }
-            let name = temp
-                .path()
-                .with_extension("blob")
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            temp.persist(self.root.join(&name))?;
+            let Some((temp, size)) = self.stage(&key, xml.as_deref(), reader, length)? else {
+                return Ok(fallback(xml));
+            };
             let entry = Entry {
                 media_type,
-                body: name,
+                body: temp
+                    .path()
+                    .with_extension("blob")
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
                 size,
                 base: current.to_string(),
                 policy,
                 allow_offline: offline_allowed(headers.headers()),
             };
-            let asset = self.pin(&entry)?;
-            save(&index, &entry)?;
+            let asset = match self.commit(temp, &index, &entry) {
+                Ok(asset) => asset,
+                Err(err) => {
+                    self.warn(&err);
+                    return Ok(fallback(xml));
+                }
+            };
             if let Some((old, old_asset)) = stored {
                 drop(old_asset);
                 self.remove_unpinned(&old.body);
@@ -369,6 +418,64 @@ impl Cache {
             return Ok(asset);
         }
         bail!("too many redirects")
+    }
+
+    // Storage errors permit streaming. A network read error or a short body
+    // must still fail the download rather than publishing a partial file.
+    fn stage(
+        &self,
+        key: &str,
+        xml: Option<&str>,
+        mut reader: impl Read,
+        length: Option<u64>,
+    ) -> Result<Option<(NamedTempFile, u64)>> {
+        let mut temp = match partial(&self.root, key) {
+            Ok(temp) => temp,
+            Err(err) => {
+                self.warn(&err);
+                return Ok(None);
+            }
+        };
+        if let Some(text) = xml {
+            if let Err(err) = temp.write_all(text.as_bytes()) {
+                self.warn(&err);
+                return Ok(None);
+            }
+            return Ok(Some((temp, text.len() as u64)));
+        }
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let count = match reader.read(&mut buffer) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                break;
+            }
+            if let Err(err) = temp.write_all(&buffer[..count]) {
+                self.warn(&err);
+                return Ok(None);
+            }
+            size += count as u64;
+        }
+        ensure!(
+            size <= MEDIA_LIMIT && length == Some(size),
+            "incomplete or oversized HTTP body"
+        );
+        Ok(Some((temp, size)))
+    }
+
+    fn commit(&self, temp: NamedTempFile, index: &Path, entry: &Entry) -> Result<Asset> {
+        temp.persist(self.root.join(&entry.body))?;
+        self.pin(entry)
+            .and_then(|asset| {
+                save(index, entry)?;
+                Ok(asset)
+            })
+            .inspect_err(|_| {
+                self.remove_unpinned(&entry.body);
+            })
     }
 
     fn remove_unpinned(&self, name: &str) -> bool {
@@ -538,6 +645,113 @@ mod tests {
             body.len()
         )
     }
+    const SHOW: &str = "<smil><body><img src='menu.png' dur='5s'/></body></smil>";
+
+    #[test]
+    fn unavailable_storage_bypasses_disk_then_recovers_without_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("occupied");
+        fs::write(&path, b"keep").unwrap();
+        let cache = Cache::at(path.clone(), 1).unwrap();
+        let (url, server) = serve(vec![
+            ok("max-age=60", SHOW),
+            ok("max-age=60", "invalid"),
+            ok("max-age=60", SHOW),
+            ok("max-age=60", "video"),
+        ]);
+        let playlist = cache.fetch(&url, Resource::Playlist, false).unwrap();
+        assert!(matches!(playlist.body, Body::Xml(_)));
+        assert_eq!(playlist.document().unwrap(), (SHOW.into(), url.clone()));
+        assert!(cache.fetch(&url, Resource::Playlist, true).is_err());
+        let stream = cache.fetch(&url, Resource::Media, false).unwrap();
+        assert!(matches!(stream.body, Body::Stream));
+        assert_eq!(stream.playback_url().unwrap(), url);
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        for kind in [Resource::Playlist, Resource::Media] {
+            assert!(matches!(
+                cache.fetch(&url, kind, false).unwrap().body,
+                Body::Disk { .. }
+            ));
+        }
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn failed_index_commit_keeps_valid_xml_and_leaves_no_partial_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), 1).unwrap();
+        let (url, server) = serve(vec![ok("max-age=60", SHOW), ok("max-age=60", "video")]);
+        for prefix in ["xml", "media"] {
+            let key = format!("{:x}", Sha256::digest(format!("{prefix}:{url}").as_bytes()));
+            fs::create_dir(dir.path().join(format!("{key}.json"))).unwrap();
+        }
+        let asset = cache.fetch(&url, Resource::Playlist, false).unwrap();
+        assert_eq!(asset.document().unwrap().0, SHOW);
+        assert!(matches!(
+            cache.fetch(&url, Resource::Media, false).unwrap().body,
+            Body::Stream
+        ));
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert!(dir.path().read_dir().unwrap().all(|e| !matches!(
+            e.unwrap().path().extension().and_then(|v| v.to_str()),
+            Some("part" | "blob")
+        )));
+    }
+
+    #[test]
+    fn busy_shard_serves_fresh_data_without_waiting_or_replacing_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), 1).unwrap();
+        let (url, server) = serve(vec![
+            ok("max-age=3600", SHOW),
+            ok("max-age=60", "<smil><body><brush dur='1s'/></body></smil>"),
+        ]);
+        cache.fetch(&url, Resource::Playlist, false).unwrap();
+        let key = format!("{:x}", Sha256::digest(format!("xml:{url}").as_bytes()));
+        let held = cache.lock(&key).unwrap();
+        assert_eq!(
+            cache
+                .fetch(&url, Resource::Playlist, false)
+                .unwrap()
+                .document()
+                .unwrap()
+                .0,
+            SHOW
+        );
+        let asset = cache.fetch(&url, Resource::Playlist, true).unwrap();
+        assert!(matches!(asset.body, Body::Xml(_)));
+        assert!(asset.document().unwrap().0.contains("brush"));
+        drop(held);
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(
+            cache
+                .fetch(&url, Resource::Playlist, false)
+                .unwrap()
+                .document()
+                .unwrap()
+                .0,
+            SHOW
+        );
+    }
+
+    #[test]
+    fn truncated_network_body_still_fails_without_publishing_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), 1).unwrap();
+        let (url, server) = serve(vec![
+            ok("max-age=60", "video").replace("Length: 5", "Length: 50"),
+        ]);
+        assert!(cache.fetch(&url, Resource::Media, false).is_err());
+        server.join().unwrap();
+        assert!(
+            dir.path()
+                .read_dir()
+                .unwrap()
+                .all(|e| e.unwrap().path().extension().unwrap() == "lock")
+        );
+    }
+
     #[test]
     fn media_type_survives_disk_cache_reopen() {
         let dir = tempfile::tempdir().unwrap();
