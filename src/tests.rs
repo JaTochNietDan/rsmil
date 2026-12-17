@@ -14,6 +14,8 @@ struct Fake {
     starts: RefCell<Vec<(String, Tick)>>,
     prefetches: RefCell<Vec<Url>>,
     last_inline: Cell<Option<crate::transition::Visual>>,
+    last_visual: Cell<Option<crate::transition::Visual>>,
+    last_sound: RefCell<Option<std::sync::Arc<crate::layout::Sound>>>,
     media: RefCell<Vec<(playlist::MediaType, timing::Clip, bool)>>,
     eof: Rc<Cell<bool>>,
     pauses: Pauses,
@@ -67,9 +69,11 @@ impl Decoder for Fake {
         clip: timing::Clip,
         kind: playlist::MediaType,
         text: Option<std::sync::Arc<crate::smil_text::External>>,
-        _: Option<std::sync::Arc<crate::layout::Sound>>,
-        _: crate::transition::Visual,
+        sound: Option<std::sync::Arc<crate::layout::Sound>>,
+        visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
+        self.last_visual.set(Some(visual));
+        self.last_sound.replace(sound);
         self.media.borrow_mut().push((kind, clip, text.is_some()));
         self.starts
             .borrow_mut()
@@ -3202,4 +3206,68 @@ fn dynamic_link_onload_blocks_mixed_and_dynamic_cycles() {
         assert_eq!(d.starts.borrow().last().unwrap().0, "file:///demo/b");
     }
     assert!(parse(r##"<par><brush><area href="#{'a'}"/><area actuate="onLoad" href="#missing"/></brush></par>"##).is_err());
+}
+
+#[test]
+fn interpolated_crop_and_gain_rebind_on_restart() {
+    use eframe::egui::{Rect, pos2, vec2};
+    let xml = r#"<smil><head>
+    <state><data><x>0</x><gain>-20</gain></data></state>
+    <layout><region id="wall" panZoom="25%,0,50%,100%"/></layout>
+    </head><body><par dur="5s">
+    <video src="spot" region="wall" panZoom="{x}%,0,200px,100%" soundLevel="{gain}dB" dur="2s" begin="0;3s">
+    <animate attributeName="panZoom" to="50%,0,50%,100%" dur="2s"/>
+    </video>
+    <setvalue ref="x" value="50" begin="500ms"/>
+    <setvalue ref="gain" value="0" begin="500ms"/>
+    </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///wall.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    let uv = |time| {
+        let mut visual = d.last_visual.get().unwrap();
+        visual.frozen_time = Some(time);
+        scene
+            .project(
+                visual,
+                Rect::from_min_size(pos2(0., 0.), vec2(800., 400.)),
+                vec2(400., 200.),
+            )
+            .uv
+    };
+    settle(&mut a, &d, 0);
+    assert_eq!(uv(0).max, pos2(0.5, 1.));
+    settle(&mut a, &d, 500);
+    assert_eq!(uv(1000).min, pos2(0.25, 0.));
+    assert!((d.last_sound.borrow().as_ref().unwrap().gain(1000) - 0.1).abs() < 1e-6);
+    settle(&mut a, &d, 2000);
+    settle(&mut a, &d, 3000);
+    assert_eq!(uv(0).min, pos2(0.5, 0.));
+    assert!(
+        d.last_sound.borrow().is_none(),
+        "unity gain needs no filter"
+    );
+}
+
+#[test]
+fn interpolated_layout_errors_do_not_interrupt_other_media() {
+    let root = parse(
+        r#"<par dur="1s">
+    <video src="v" dur="1s" soundLevel="{-1}%"/>
+    <audio src="a" dur="1s" soundAlign="{'middle'}"/>
+    <img src="pic" dur="1s" panZoom="0,0,{-2},100%"/>
+    <img src="safe" dur="1s" panZoom="{'0,0,100%,100%'}"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake {
+        signage: true,
+        ..Default::default()
+    };
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    assert_eq!(d.failures.get(), 3);
+    assert_eq!(d.starts.borrow().len(), 1);
+    assert_eq!(d.starts.borrow()[0].0, "file:///demo/safe");
 }

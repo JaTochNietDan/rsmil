@@ -1,6 +1,6 @@
 //! SMIL AudioLayout. Nested levels add in decibels, including media modifiers.
 use super::animation::Track;
-use crate::timing::Tick;
+use crate::{state::template::dynamic, timing::Tick};
 use anyhow::{Result, bail, ensure};
 use roxmltree::Node;
 use std::sync::Arc;
@@ -95,17 +95,23 @@ struct Envelope {
 #[derive(Clone)]
 pub struct Sound {
     channel: Channel,
-    routing: Vec<Track<Channel>>,
+    routing: Arc<[Track<Channel>]>,
     inherited: f64,
     base: Level,
-    tracks: Vec<Envelope>,
+    tracks: Arc<[Envelope]>,
     pub clip: Tick,
 }
 
 impl Sound {
     pub fn parse(n: Node, region: super::Region, clip: Tick) -> Result<Option<Arc<Self>>> {
         let inherited = region.sound_db;
-        let channel = Channel::resolve(n, region.channel)?;
+        let align = n.attribute("soundAlign");
+        let level = n.attribute("soundLevel");
+        let channel = if align.is_some_and(dynamic) {
+            region.channel
+        } else {
+            Channel::resolve(n, region.channel)?
+        };
         let mut routing = Vec::new();
         for c in n.children().filter(|c| {
             crate::metadata::element(c) && c.attribute("attributeName") == Some("soundAlign")
@@ -118,8 +124,8 @@ impl Sound {
             routing.push(Track::parse(c, Channel::parse)?);
         }
         Track::sort(&mut routing);
-        let base = n
-            .attribute("soundLevel")
+        let base = level
+            .filter(|s| !dynamic(s))
             .map(Level::parse)
             .transpose()?
             .unwrap_or(Level::Db(0.));
@@ -148,7 +154,9 @@ impl Sound {
                 decibels: unit.map_or(decibels.get(), |s| s.trim().ends_with("dB")),
             });
         }
-        if channel == Channel::Both
+        if !align.is_some_and(dynamic)
+            && !level.is_some_and(dynamic)
+            && channel == Channel::Both
             && routing.is_empty()
             && tracks.is_empty()
             && inherited + base.db() == 0.
@@ -156,14 +164,37 @@ impl Sound {
             return Ok(None);
         }
         tracks.sort_by_key(|e| e.track.begin);
-        Ok(Some(Arc::new(Self {
+        let sound = Self {
             channel,
-            routing,
+            routing: routing.into(),
             inherited,
             base,
-            tracks,
+            tracks: tracks.into(),
             clip,
-        })))
+        };
+        Ok(Some(Arc::new(sound)))
+    }
+
+    fn neutral(&self) -> bool {
+        !self.routes_channels() && !self.animated() && self.inherited + self.base.db() == 0.
+    }
+
+    // Resolve once per media activation. Keyframes stay shared across runs.
+    pub fn resolve(
+        &self,
+        level: Option<&str>,
+        align: Option<&str>,
+        clip: Tick,
+    ) -> Result<Option<Arc<Self>>> {
+        let mut sound = self.clone();
+        sound.clip = clip;
+        if let Some(value) = level {
+            sound.base = Level::parse(value)?;
+        }
+        if let Some(value) = align {
+            sound.channel = Channel::parse(value)?;
+        }
+        Ok((!sound.neutral()).then(|| Arc::new(sound)))
     }
 
     pub fn routes_channels(&self) -> bool {

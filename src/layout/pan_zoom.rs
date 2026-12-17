@@ -7,22 +7,19 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui::{Rect, Vec2, pos2, vec2};
 use roxmltree::Node;
 
-#[derive(Clone, Copy)]
-pub(super) struct Area([Length; 4]);
-
-#[derive(Clone, Copy)]
-enum Length {
-    Px(f32),
-    Fraction(f32),
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Area {
+    values: [f32; 4],
+    // One bit per coordinate keeps mixed pixel/percentage crops compact
+    // in the visual passed between the scheduler and renderer.
+    relative: u8,
 }
 
 impl Area {
-    const FULL: Self = Self([
-        Length::Px(0.),
-        Length::Px(0.),
-        Length::Fraction(1.),
-        Length::Fraction(1.),
-    ]);
+    const FULL: Self = Self {
+        values: [0., 0., 1., 1.],
+        relative: 0b1100,
+    };
 
     pub(super) fn parse(value: &str) -> Result<Self> {
         Self::coordinates(value, false)
@@ -30,8 +27,11 @@ impl Area {
 
     fn coordinates(value: &str, delta: bool) -> Result<Self> {
         let mut parts = value.split(',').map(str::trim);
-        let mut area = Self::FULL;
-        for (i, field) in area.0.iter_mut().enumerate() {
+        let mut area = Self {
+            values: [0.; 4],
+            relative: 0,
+        };
+        for (i, field) in area.values.iter_mut().enumerate() {
             let s = parts
                 .next()
                 .context("panZoom requires left, top, width and height")?;
@@ -46,9 +46,10 @@ impl Area {
                 "invalid panZoom length {s}"
             );
             *field = if percent.is_some() {
-                Length::Fraction(n / 100.)
+                area.relative |= 1 << i;
+                n / 100.
             } else {
-                Length::Px(n)
+                n
             };
         }
         ensure!(parts.next().is_none(), "extra panZoom coordinate");
@@ -56,9 +57,12 @@ impl Area {
     }
 
     fn resolve(self, size: Vec2) -> [f32; 4] {
-        std::array::from_fn(|i| match self.0[i] {
-            Length::Px(v) => v,
-            Length::Fraction(v) => v * size[i % 2],
+        std::array::from_fn(|i| {
+            if self.relative & (1 << i) != 0 {
+                self.values[i] * size[i % 2]
+            } else {
+                self.values[i]
+            }
         })
     }
 }
@@ -72,7 +76,13 @@ impl PanZoom {
     pub(super) fn parse(n: Node, default: Option<Area>) -> Result<Option<Self>> {
         let area = n
             .attribute("panZoom")
-            .map(Area::parse)
+            .map(|value| {
+                if crate::state::template::dynamic(value) {
+                    Ok(Area::FULL)
+                } else {
+                    Area::parse(value)
+                }
+            })
             .transpose()?
             .or(default);
         let mut motion = n
@@ -116,9 +126,12 @@ pub(super) fn project(
             wake: None,
         };
     };
-    let ([x, y, w, h], wake) = Track::stack(&crop.motion, time, crop.base.resolve(size), |v| {
-        v.resolve(size)
-    });
+    let ([x, y, w, h], wake) = Track::stack(
+        &crop.motion,
+        time,
+        region.crop_base.unwrap_or(crop.base).resolve(size),
+        |v| v.resolve(size),
+    );
     let empty = Projection {
         bounds: Rect::NOTHING,
         image: Rect::NOTHING,

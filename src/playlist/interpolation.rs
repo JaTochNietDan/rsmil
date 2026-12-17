@@ -19,6 +19,9 @@ pub struct Attributes {
     pub source: Option<Template>,
     pub clip: Option<(Option<Template>, Option<Template>)>,
     pub color: Option<Template>,
+    level: Option<Template>,
+    align: Option<Template>,
+    crop: Option<Template>,
     opacity: Option<Template>,
     background: Option<Template>,
     allow_file: bool,
@@ -41,6 +44,9 @@ impl Attributes {
         } else {
             None
         };
+        let level = attr("soundLevel")?;
+        let align = attr("soundAlign")?;
+        let crop = attr("panZoom")?;
         let opacity = attr("mediaOpacity")?;
         let background = attr("mediaBackgroundOpacity")?;
         let start = n
@@ -56,6 +62,9 @@ impl Attributes {
         if source.is_none()
             && clip.is_none()
             && color.is_none()
+            && level.is_none()
+            && align.is_none()
+            && crop.is_none()
             && opacity.is_none()
             && background.is_none()
         {
@@ -68,6 +77,9 @@ impl Attributes {
             source,
             clip,
             color,
+            level,
+            align,
+            crop,
             opacity,
             background,
             allow_file: ctx.allow_file,
@@ -91,6 +103,9 @@ impl Attributes {
     }
 
     fn region(&self, mut region: Region, model: &Model) -> Result<Region> {
+        if let Some(crop) = &self.crop {
+            region.set_pan_zoom(&crop.render(model)?)?;
+        }
         if let Some(opacity) = &self.opacity {
             region.media_opacity = Some(parse_opacity(opacity.render(model)?.trim())?);
         }
@@ -161,14 +176,28 @@ impl Attributes {
                 } else {
                     text.clone()
                 };
-                let mut sound = sound.clone();
-                if matches!(media_type, MediaType::Image | MediaType::Text) {
-                    sound = None;
-                } else if let Some(track) = &mut sound
-                    && track.clip != clip.start_ms()
+                ensure!(
+                    self.crop.is_none()
+                        || matches!(media_type, MediaType::Video | MediaType::Image),
+                    "panZoom requires video or image media"
+                );
+                let sound = if matches!(media_type, MediaType::Image | MediaType::Text) {
+                    ensure!(
+                        self.level.is_none() && self.align.is_none(),
+                        "soundLevel and soundAlign require audio or video"
+                    );
+                    None
+                } else if let Some(track) = sound
+                    && (self.level.is_some()
+                        || self.align.is_some()
+                        || track.clip != clip.start_ms())
                 {
-                    Arc::make_mut(track).clip = clip.start_ms();
-                }
+                    let level = self.level.as_ref().map(|t| t.render(model)).transpose()?;
+                    let align = self.align.as_ref().map(|t| t.render(model)).transpose()?;
+                    track.resolve(level.as_deref(), align.as_deref(), clip.start_ms())?
+                } else {
+                    sound.clone()
+                };
                 Kind::Media {
                     src,
                     clip,

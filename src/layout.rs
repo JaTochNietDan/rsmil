@@ -112,6 +112,7 @@ pub struct Region {
     channel: sound::Channel,
     pub media_opacity: Option<f32>,
     pub brush_base: Option<Color32>,
+    crop_base: Option<pan_zoom::Area>,
     pub media_background_opacity: Option<f32>,
     pub chroma: Chroma,
     pub sensitivity: Sensitivity,
@@ -126,6 +127,11 @@ pub fn contain(screen: Rect, size: Vec2) -> Rect {
 }
 
 impl Region {
+    pub fn set_pan_zoom(&mut self, value: &str) -> Result<()> {
+        self.crop_base = Some(pan_zoom::Area::parse(value)?);
+        Ok(())
+    }
+
     pub fn logical_size(self) -> Vec2 {
         self.bounds
             .map(|b| b.size())
@@ -561,6 +567,7 @@ impl Layout {
         let index = self.scene.planes.len();
         let region = Region {
             brush_base: None,
+            crop_base: None,
             bounds: Some(bounds),
             clip: Some(bounds.intersect(p.clip.unwrap_or(frame))),
             canvas: Some(canvas),

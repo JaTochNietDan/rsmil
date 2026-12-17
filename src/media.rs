@@ -745,6 +745,15 @@ mod tests {
         xml: &str,
         clip: Tick,
     ) -> Result<Vec<(u64, [i16; N])>> {
+        let doc = roxmltree::Document::parse(xml)?;
+        let sound = crate::layout::Sound::parse(doc.root_element(), Default::default(), clip)?;
+        decoded_with_sound(input, sound)
+    }
+
+    fn decoded_with_sound<const N: usize>(
+        input: &[i16],
+        sound: Option<std::sync::Arc<crate::layout::Sound>>,
+    ) -> Result<Vec<(u64, [i16; N])>> {
         gst::init()?;
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("levels.wav");
@@ -765,8 +774,6 @@ mod tests {
         let frame: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
         wav.extend(frame.repeat(48000));
         std::fs::write(&file, wav)?;
-        let doc = roxmltree::Document::parse(xml)?;
-        let sound = crate::layout::Sound::parse(doc.root_element(), Default::default(), clip)?;
         let sink = gstreamer_app::AppSink::builder()
             .sync(false)
             .caps(
@@ -795,6 +802,46 @@ mod tests {
         player.set_state(gst::State::Null)?;
         assert!(levels.len() >= 5, "{levels:?}");
         Ok(levels)
+    }
+
+    #[test]
+    fn interpolated_audio_uses_inherited_gain_and_animated_channels() -> Result<()> {
+        use crate::playlist::{self, Kind};
+        let xml = r#"<smil><head>
+            <state><data><vol>50</vol><channel>right</channel><start>200</start></data></state>
+            <layout><region id="music" soundLevel="50%" soundAlign="left"/></layout>
+            </head><body><audio src="music.wav" region="music" clipBegin="{start}ms"
+                soundLevel="{vol}%" soundAlign="{channel}">
+                <set attributeName="soundAlign" begin="200ms" to="left"/>
+                <set attributeName="soundLevel" begin="400ms" to="100%"/>
+            </audio></body></smil>"#;
+        let root = playlist::parse(xml, &Url::parse("file:///music.smil")?, chrono::Utc::now())?;
+        let Kind::Seq(items) = &root.kind else {
+            panic!()
+        };
+        let item = &items[0];
+        let resolved = item
+            .templates
+            .as_ref()
+            .unwrap()
+            .render(&item.kind, root.initial.as_ref().unwrap())?;
+        let Kind::Media { sound, .. } = *resolved else {
+            panic!()
+        };
+        let levels = decoded_with_sound::<2>(&[8192, -4096], sound)?;
+        for &(time, frame) in &levels {
+            assert_eq!(
+                frame,
+                match time {
+                    0..400 => [0, -1024],
+                    400..600 => [2048, 0],
+                    _ => [4096, 0],
+                },
+                "{levels:?}"
+            );
+        }
+        assert_eq!(levels.last().unwrap().1, [4096, 0]);
+        Ok(())
     }
 
     #[test]
