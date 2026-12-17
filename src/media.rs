@@ -42,7 +42,7 @@ struct Pipeline {
     seek: Tick,
     stop: Option<Tick>,
     live: bool,
-    _output: Option<crate::display::Output>,
+    output: Option<crate::display::Output>,
 }
 
 impl Decoder for Engine {
@@ -70,7 +70,7 @@ impl Decoder for Engine {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
-        region: crate::layout::Region,
+        visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
         if let Some(d) = &self.downloads
             && src.scheme() != "file"
@@ -80,7 +80,7 @@ impl Decoder for Engine {
                 ticket,
                 engine: self.clone(),
                 media_type,
-                region,
+                visual,
                 seek,
                 stop,
                 started: Instant::now(),
@@ -88,7 +88,7 @@ impl Decoder for Engine {
                 asset: None,
             }));
         }
-        self.open(src, seek, stop, media_type, region)
+        self.open(src, seek, stop, media_type, visual)
     }
 }
 
@@ -113,7 +113,7 @@ struct Pending {
     media_type: MediaType,
     seek: Tick,
     stop: Option<Tick>,
-    region: crate::layout::Region,
+    visual: crate::transition::Visual,
     started: Instant,
     playback: Option<Box<dyn Playback>>,
     asset: Option<crate::cache::SharedAsset>,
@@ -146,7 +146,7 @@ impl Playback for Pending {
                 seek,
                 self.stop,
                 self.media_type,
-                self.region,
+                self.visual,
             )?);
             self.asset = Some(asset);
         }
@@ -161,7 +161,7 @@ impl Engine {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
-        region: crate::layout::Region,
+        visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
         let element = gst::ElementFactory::make("playbin3")
             .property("uri", src.as_str())
@@ -181,7 +181,7 @@ impl Engine {
             .display
             .as_ref()
             .filter(|_| media_type != MediaType::Audio)
-            .map(|display| display.attach(&element, region));
+            .map(|display| display.attach(&element, visual));
         let (sender, events) = mpsc::channel();
         let wake = self.wake.clone();
         element
@@ -209,7 +209,7 @@ impl Engine {
             seek,
             stop,
             live: false,
-            _output: output,
+            output,
         };
         if pipeline.element.set_state(gst::State::Paused)? == gst::StateChangeSuccess::NoPreroll {
             pipeline.live = true;
@@ -225,6 +225,16 @@ impl Pipeline {
         if self.media_type == MediaType::Image {
             // A paused video sink displays the preroll buffer until the SMIL interval ends.
             return Ok(false);
+        }
+        if let Some(output) = &self.output
+            && output.needs_duration()
+            && let Some(duration) = self.element.query_duration::<gst::ClockTime>()
+        {
+            let end = self
+                .stop
+                .unwrap_or(Tick::MAX)
+                .min(duration.mseconds() as Tick);
+            output.set_remaining(end.saturating_sub(self.seek));
         }
         if self.seek > 0 || self.stop.is_some() {
             let start = self
@@ -271,7 +281,7 @@ impl Playback for Pipeline {
             // A zero-duration discrete item may still be waiting for preroll.
             return Some(self);
         }
-        Some(Box::new(self._output.take()?))
+        Some(Box::new(self.output.take()?))
     }
     fn finished(&mut self) -> Result<bool> {
         while let Ok(msg) = self.events.try_recv() {

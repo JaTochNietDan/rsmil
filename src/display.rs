@@ -1,4 +1,5 @@
 //! The presentation owns the native window. Decoders publish only their latest frame.
+use crate::transition::Visual;
 use anyhow::{Context, Result, ensure};
 use eframe::{
     egui,
@@ -16,15 +17,32 @@ pub struct Display {
     layers: Arc<Mutex<Vec<Weak<Layer>>>>,
 }
 
-#[derive(Default)]
 struct Layer {
-    region: crate::layout::Region,
+    visual: Visual,
+    duration: std::sync::OnceLock<i64>,
     frame: Mutex<Option<gst::Sample>>,
 }
 
 pub struct Output {
     layer: Option<Arc<Layer>>,
     ctx: egui::Context,
+}
+impl Output {
+    pub fn needs_duration(&self) -> bool {
+        self.layer
+            .as_ref()
+            .is_some_and(|l| l.visual.natural_end && l.visual.effects.exit.is_some())
+    }
+    pub fn set_remaining(&self, remaining: i64) {
+        if let Some(layer) = &self.layer {
+            let elapsed = layer
+                .visual
+                .offset
+                .saturating_add(layer.visual.started.elapsed().as_millis() as i64);
+            let _ = layer.duration.set(elapsed.saturating_add(remaining));
+            self.ctx.request_repaint();
+        }
+    }
 }
 impl Drop for Output {
     fn drop(&mut self) {
@@ -34,10 +52,11 @@ impl Drop for Output {
 }
 
 impl Display {
-    pub fn attach(&self, playbin: &gst::Element, region: crate::layout::Region) -> Output {
+    pub fn attach(&self, playbin: &gst::Element, visual: Visual) -> Output {
         let layer = Arc::new(Layer {
-            region,
-            ..Default::default()
+            visual,
+            duration: Default::default(),
+            frame: Default::default(),
         });
         self.layers.lock().unwrap().push(Arc::downgrade(&layer));
         let target = Arc::downgrade(&layer);
@@ -159,7 +178,7 @@ impl Texture {
 struct Presentation {
     display: Display,
     textures: Vec<Texture>,
-    previous: Vec<(usize, crate::layout::Region)>,
+    previous: Vec<(usize, Visual)>,
     blank_since: Option<Instant>,
     fullscreen: bool,
     finished: std::sync::mpsc::Receiver<Result<()>>,
@@ -173,7 +192,7 @@ impl Presentation {
             layers.iter().filter_map(Weak::upgrade).collect()
         };
         let screen = ui.max_rect();
-        layers.sort_by_key(|layer| layer.region.z);
+        layers.sort_by_key(|layer| layer.visual.region.z);
         let mut ready = Vec::with_capacity(layers.len());
         for layer in layers {
             let owner = Arc::downgrade(&layer);
@@ -201,7 +220,11 @@ impl Presentation {
             } else if !texture.owner.ptr_eq(&owner) {
                 continue;
             }
-            ready.push((slot, layer.region));
+            let mut visual = layer.visual;
+            if let Some(duration) = layer.duration.get() {
+                visual.duration = visual.duration.min(*duration);
+            }
+            ready.push((slot, visual));
         }
         // Bridge short decoder handoffs with the last frame. A scheduled gap must
         // still clear a previous creative even if the decoder sends no more events.
@@ -217,12 +240,14 @@ impl Presentation {
             self.blank_since = None;
             self.previous = ready;
         }
-        if let Some((_, region)) = self.previous.first()
-            && let Some(color) = region.backdrop
+        if let Some((_, visual)) = self.previous.first()
+            && let Some(color) = visual.region.backdrop
         {
-            ui.painter().rect_filled(region.canvas(screen), 0., color);
+            ui.painter()
+                .rect_filled(visual.region.canvas(screen), 0., color);
         }
-        for &(slot, region) in &self.previous {
+        for &(slot, visual) in &self.previous {
+            let region = visual.region;
             let texture = &self.textures[slot];
             let [w, h] = texture.size;
             let (clip, rect) = region.rects(screen, egui::vec2(w as f32, h as f32));
@@ -230,12 +255,26 @@ impl Presentation {
             if let Some(color) = region.background {
                 painter.rect_filled(clip, 0., color);
             }
-            painter.image(
-                texture.id,
-                rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                egui::Color32::WHITE,
-            );
+            let draw = visual.sample(clip);
+            if let Some(ms) = draw.wake_ms {
+                if ms == 0 {
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_millis(ms as u64));
+                }
+            }
+            if let Some(color) = draw.color {
+                painter.rect_filled(rect, 0., color);
+            }
+            for visible in draw.visible_rects(clip) {
+                painter.with_clip_rect(visible).image(
+                    texture.id,
+                    rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    egui::Color32::from_white_alpha((draw.opacity * 255.).round() as u8),
+                );
+            }
         }
         if self.previous.is_empty() {
             ui.painter().text(

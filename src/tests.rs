@@ -31,7 +31,7 @@ impl Decoder for Fake {
         seek: Tick,
         _: Option<Tick>,
         _: playlist::MediaType,
-        _: crate::layout::Region,
+        _: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
         self.starts.borrow_mut().push((src.to_string(), seek));
         Ok(Box::new(Handle(self.eof.clone())))
@@ -488,4 +488,24 @@ fn selected_media_obey_network_source_restrictions() {
     let base = Url::parse("https://example.org/show.smil").unwrap();
     let xml = r#"<smil><body><switch><video src="file:///private.mp4"/></switch></body></smil>"#;
     assert!(playlist::parse(xml, &base, epoch()).is_err());
+}
+
+#[test]
+fn sequential_transition_retains_exactly_one_previous_layer_until_the_wipe_ends() {
+    let xml = r#"<smil><head>
+      <transition xml:id="unused" type="unknown"/>
+      <transition id="wipe" type="barWipe" dur="600ms" direction="reverse"/>
+    </head><body>
+      <img src="a" dur="1s" fill="transition"/>
+      <img src="b" dur="2s" transIn="unused; wipe"/>
+    </body></smil>"#;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let decoder = Fake::default();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(active.step(0, &decoder).unwrap(), Step::Wake(1000));
+    assert_eq!(active.step(1000, &decoder).unwrap(), Step::Wake(1600));
+    assert_eq!(Rc::strong_count(&decoder.eof), 3);
+    assert_eq!(active.step(1600, &decoder).unwrap(), Step::Wake(3000));
+    assert_eq!(Rc::strong_count(&decoder.eof), 2);
+    assert_eq!(active.step(3000, &decoder).unwrap(), Step::Done(3000));
 }

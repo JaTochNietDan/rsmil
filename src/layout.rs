@@ -78,13 +78,28 @@ fn color(node: Node) -> Result<Option<Color32>> {
     else {
         return Ok(None);
     };
-    Ok(Some(match value {
+    parse_color(value)
+}
+
+pub fn parse_color(value: &str) -> Result<Option<Color32>> {
+    Ok(Some(match value.to_ascii_lowercase().as_str() {
         "transparent" => return Ok(None),
         "black" => Color32::BLACK,
         "white" => Color32::WHITE,
         "red" => Color32::RED,
         "green" => Color32::from_rgb(0, 128, 0),
         "blue" => Color32::BLUE,
+        "silver" => Color32::from_gray(192),
+        "gray" | "grey" => Color32::from_gray(128),
+        "maroon" => Color32::from_rgb(128, 0, 0),
+        "purple" => Color32::from_rgb(128, 0, 128),
+        "fuchsia" | "magenta" => Color32::from_rgb(255, 0, 255),
+        "lime" => Color32::from_rgb(0, 255, 0),
+        "olive" => Color32::from_rgb(128, 128, 0),
+        "yellow" => Color32::YELLOW,
+        "navy" => Color32::from_rgb(0, 0, 128),
+        "teal" => Color32::from_rgb(0, 128, 128),
+        "aqua" | "cyan" => Color32::from_rgb(0, 255, 255),
         _ => Color32::from_hex(value)
             .map_err(|_| anyhow::anyhow!("unsupported background color {value}"))?,
     }))

@@ -12,7 +12,7 @@ pub trait Decoder {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
-        region: crate::layout::Region,
+        visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>>;
 }
 
@@ -36,6 +36,8 @@ pub struct Active<'a> {
     anchor: Tick,
     active_end: Tick,
     earliest_end: Tick,
+    visual_end: Tick,
+    transition_end: Option<Tick>,
     iteration: u64,
     start: Tick,
     limit: Tick,
@@ -91,6 +93,11 @@ impl<'a> Active<'a> {
             iteration: 0,
             active_end,
             earliest_end,
+            visual_end: match item.fill {
+                Fill::Hold | Fill::Freeze => parent_limit,
+                _ => active_end.max(earliest_end),
+            },
+            transition_end: None,
             start,
             limit,
             state: State::New,
@@ -142,6 +149,7 @@ impl<'a> Active<'a> {
             self.start = now - phase as Tick;
             self.limit = self.active_end.min(self.start.saturating_add(period));
             self.gap.clear();
+            self.transition_end = None;
             self.held.clear();
             self.state = State::New;
         }
@@ -160,14 +168,30 @@ impl<'a> Active<'a> {
                     clip_end,
                     media_type,
                     region,
+                    effects,
                 } => {
+                    let visual = crate::transition::Visual {
+                        region: *region,
+                        effects: *effects,
+                        started: std::time::Instant::now(),
+                        offset: now.saturating_sub(self.anchor),
+                        duration: if self.visual_end == Tick::MAX {
+                            Tick::MAX
+                        } else {
+                            self.visual_end.saturating_sub(self.anchor)
+                        },
+                        natural_end: self.item.dur.is_none()
+                            && self.item.end.is_none()
+                            && self.item.repetitions == Some(1.)
+                            && self.visual_end == self.active_end,
+                    };
                     if *media_type == MediaType::Image
                         && self.item.dur.is_none()
                         && self.item.end.is_none()
                     {
                         if self.item.fill != Fill::Remove {
                             self.state =
-                                State::Media(decoder.start(src, 0, None, *media_type, *region)?);
+                                State::Media(decoder.start(src, 0, None, *media_type, visual)?);
                         }
                         return Ok(self.complete(self.start));
                     }
@@ -185,7 +209,7 @@ impl<'a> Active<'a> {
                     }
                     State::Media(
                         decoder
-                            .start(src, seek, *clip_end, *media_type, *region)
+                            .start(src, seek, *clip_end, *media_type, visual)
                             .with_context(|| format!("opening {src}"))?,
                     )
                 }
@@ -231,8 +255,19 @@ impl<'a> Active<'a> {
                     let entering = child.is_none();
                     let active =
                         child.get_or_insert_with(|| Box::new(Self::new(item, *cursor, self.limit)));
-                    if now >= active.start {
+                    if entering
+                        && item.fill == Fill::Freeze
+                        && let Some(next) = items.get(*index + 1)
+                    {
+                        active.visual_end = next
+                            .begin
+                            .resolve(active.active_end.max(active.earliest_end))
+                            .min(self.limit);
+                    }
+                    let release = self.transition_end.unwrap_or(active.start);
+                    if now >= release {
                         self.gap.clear();
+                        self.transition_end = None;
                     }
                     match active.step(now, decoder)? {
                         Step::Wake(t) => {
@@ -242,10 +277,29 @@ impl<'a> Active<'a> {
                             {
                                 decoder.lookahead(url);
                             }
-                            return Ok(Step::Wake(t));
+                            let next = if self.gap.is_empty() {
+                                t
+                            } else {
+                                t.min(release)
+                            };
+                            return Ok(Step::Wake(next));
                         }
                         Step::Done(t) => {
                             match item.fill {
+                                Fill::Transition => {
+                                    self.gap.append(&mut active.held);
+                                    self.transition_end = items.get(*index + 1).and_then(|next| {
+                                        let Kind::Media { effects, .. } = &next.kind else {
+                                            return None;
+                                        };
+                                        Some(
+                                            next.begin
+                                                .resolve(t)
+                                                .saturating_add(effects.enter?.duration)
+                                                .min(self.limit),
+                                        )
+                                    });
+                                }
                                 Fill::Hold => self.held.append(&mut active.held),
                                 Fill::Freeze => self.gap.append(&mut active.held),
                                 Fill::Remove => {}
@@ -348,6 +402,7 @@ impl<'a> Active<'a> {
                         .min(natural_end.saturating_add((elapsed as f64 * remaining) as Tick));
                 }
                 self.gap.clear();
+                self.transition_end = None;
                 self.held.clear();
                 self.state = State::New;
                 return Step::Wake(natural_end);

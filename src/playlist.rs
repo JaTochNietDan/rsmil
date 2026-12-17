@@ -10,6 +10,7 @@ pub enum Fill {
     Remove,
     Freeze,
     Hold,
+    Transition,
 }
 
 fn fill_behavior(n: Node) -> Result<Fill> {
@@ -22,7 +23,13 @@ fn fill_behavior(n: Node) -> Result<Fill> {
         .attribute("fill")
         .filter(|v| *v != "default")
         .unwrap_or(inherited);
+    let value = if value == "transition" && !matches!(n.tag_name().name(), "video" | "img") {
+        "auto"
+    } else {
+        value
+    };
     Ok(match value {
+        "transition" => Fill::Transition,
         "freeze" => Fill::Freeze,
         "hold" => Fill::Hold,
         "remove" => Fill::Remove,
@@ -107,6 +114,7 @@ pub enum Kind {
         clip_end: Option<Tick>,
         media_type: MediaType,
         region: Region,
+        effects: crate::transition::Effects,
     },
 }
 
@@ -135,7 +143,10 @@ pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
         {
             if a.name() == "fillDefault" {
                 ensure!(
-                    matches!(a.value(), "remove" | "freeze" | "hold" | "auto" | "inherit"),
+                    matches!(
+                        a.value(),
+                        "remove" | "freeze" | "hold" | "auto" | "inherit" | "transition"
+                    ),
                     "invalid fillDefault"
                 );
             }
@@ -190,6 +201,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
     let mut refresh_seconds = None;
     let mut saw_head = false;
     let mut layout = None;
+    let mut transitions = crate::transition::Classes::default();
     let mut tests = crate::content::Tests::device();
     for n in root.children().filter(Node::is_element) {
         ensure!(
@@ -207,6 +219,10 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
                     );
                     if meta.tag_name().name() == "customAttributes" {
                         tests.declare(meta)?;
+                        continue;
+                    }
+                    if meta.tag_name().name() == "transition" {
+                        transitions.declare(meta)?;
                         continue;
                     }
                     if meta.tag_name().name() == "layout" {
@@ -247,6 +263,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
         base,
         epoch,
         layout: layout.unwrap_or_default(),
+        transitions,
         tests,
     };
     let mut root = item(body.context("missing body")?, &context, false, 0)?;
@@ -258,6 +275,7 @@ struct ParseContext<'a> {
     base: &'a Url,
     epoch: DateTime<Utc>,
     layout: Layout,
+    transitions: crate::transition::Classes,
     tests: crate::content::Tests,
 }
 
@@ -442,6 +460,8 @@ fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Resu
                 "src",
                 "clipBegin",
                 "clipEnd",
+                "transIn",
+                "transOut",
                 "region",
                 "fit",
                 "popName",
@@ -475,6 +495,7 @@ fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Resu
             clip,
             clip_end,
             region: context.layout.resolve(n)?,
+            effects: context.transitions.resolve(n),
             media_type: match name {
                 "audio" => MediaType::Audio,
                 "img" => MediaType::Image,

@@ -10,6 +10,7 @@ mod playlist;
 mod priority;
 mod source;
 mod timing;
+mod transition;
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
