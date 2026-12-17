@@ -49,6 +49,7 @@ struct Pipeline {
     src: Url,
     media_type: MediaType,
     preroll: Option<Instant>,
+    expected_end: Option<Instant>,
     buffering: Option<(i32, Instant)>,
     deadline: Rc<Cell<Option<Instant>>>,
     seek: Tick,
@@ -147,6 +148,9 @@ struct Pending {
     asset: Option<crate::cache::SharedAsset>,
 }
 impl Playback for Pending {
+    fn remaining(&self) -> Option<Tick> {
+        self.playback.as_ref()?.remaining()
+    }
     fn freeze(mut self: Box<Self>) -> Option<Box<dyn Playback>> {
         if self.media_type == MediaType::Image {
             return Some(self);
@@ -234,6 +238,7 @@ impl Engine {
             src: src.clone(),
             media_type,
             preroll: Some(Instant::now()),
+            expected_end: None,
             buffering: None,
             deadline: self.deadline.clone(),
             seek,
@@ -256,20 +261,27 @@ impl Pipeline {
             // A paused video sink displays the preroll buffer until the SMIL interval ends.
             return Ok(false);
         }
-        if let Some(output) = &self.output
-            && output.needs_duration()
-            && let Some(duration) = self.element.query_duration::<gst::ClockTime>()
-        {
+        let seeking = self.seek > 0 || self.stop.is_some();
+        let start = if seeking {
+            self.seek
+                .saturating_add(opened.elapsed().as_millis() as Tick)
+        } else {
+            0
+        };
+        if let Some(duration) = self.element.query_duration::<gst::ClockTime>() {
             let end = self
                 .stop
                 .unwrap_or(Tick::MAX)
                 .min(duration.mseconds() as Tick);
-            output.set_remaining(end.saturating_sub(self.seek));
+            let remaining = end.saturating_sub(start).max(0);
+            self.expected_end = Instant::now().checked_add(Duration::from_millis(remaining as u64));
+            if let Some(output) = &self.output
+                && output.needs_duration()
+            {
+                output.set_remaining(remaining);
+            }
         }
-        if self.seek > 0 || self.stop.is_some() {
-            let start = self
-                .seek
-                .saturating_add(opened.elapsed().as_millis() as Tick);
+        if seeking {
             if self.stop.is_some_and(|end| start >= end) {
                 return Ok(true);
             }
@@ -310,6 +322,13 @@ impl Playback for crate::display::Output {
 }
 
 impl Playback for Pipeline {
+    fn remaining(&self) -> Option<Tick> {
+        Some(
+            self.expected_end?
+                .saturating_duration_since(Instant::now())
+                .as_millis() as Tick,
+        )
+    }
     fn freeze(mut self: Box<Self>) -> Option<Box<dyn Playback>> {
         if self.media_type == MediaType::Image {
             // A zero-duration discrete item may still be waiting for preroll.

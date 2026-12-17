@@ -63,6 +63,11 @@ pub fn clock(s: &str) -> Result<Tick> {
 pub enum Time {
     Offset(Tick),
     Document(Tick),
+    Sync {
+        sibling: usize,
+        end: bool,
+        offset: Tick,
+    },
 }
 
 impl Time {
@@ -83,10 +88,47 @@ impl Time {
         Ok(Self::Offset(if s.starts_with('-') { -n } else { n }))
     }
 
+    pub fn scoped(
+        s: &str,
+        epoch: DateTime<Utc>,
+        siblings: Option<&std::collections::HashMap<&str, usize>>,
+    ) -> Result<Self> {
+        let s = s.trim();
+        for (symbol, end) in [(".begin", false), (".end", true)] {
+            let Some((id, tail)) = s.rsplit_once(symbol) else {
+                continue;
+            };
+            let tail = tail.trim_start();
+            if !tail.is_empty() && !tail.starts_with(['+', '-']) {
+                continue;
+            }
+            let id = id.replace(r"\.", ".").replace(r"\-", "-");
+            let sibling = *siblings
+                .context("syncbase timing requires a parallel parent")?
+                .get(id.as_str())
+                .with_context(|| format!("unknown syncbase sibling {id}"))?;
+            let offset = if tail.is_empty() {
+                0
+            } else {
+                let value = clock(&tail[1..])?;
+                if tail.starts_with('-') { -value } else { value }
+            };
+            return Ok(Self::Sync {
+                sibling,
+                end,
+                offset,
+            });
+        }
+        Self::parse(s, epoch)
+    }
+
     pub fn resolve(self, base: Tick) -> Tick {
         match self {
             Self::Offset(n) => base.saturating_add(n),
             Self::Document(n) => n,
+            Self::Sync { .. } => {
+                unreachable!("resolve sibling references in the parallel container")
+            }
         }
     }
 }

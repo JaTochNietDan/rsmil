@@ -3,6 +3,7 @@ use crate::timing::{Tick, Time, clock};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
+use std::collections::{HashMap, VecDeque};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +108,7 @@ pub enum MediaType {
 pub enum Kind {
     Prefetch(Url),
     Seq(Vec<Item>),
-    Par(Vec<Item>),
+    Par(Vec<Item>, Vec<usize>),
     Priority(crate::priority::Schedule),
     Text {
         text: std::sync::Arc<crate::smil_text::Text>,
@@ -287,7 +288,7 @@ pub fn parse_scene(
         styles,
         tests,
     };
-    let mut root = item(body.context("missing body")?, &mut context, false, 0)?;
+    let mut root = item(body.context("missing body")?, &mut context, false, 0, None)?;
     root.refresh_seconds = refresh_seconds;
     Ok((root, context.layout.scene))
 }
@@ -340,7 +341,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
                 child.tag_name().namespace() == n.tag_name().namespace(),
                 "unexpected priority child namespace"
             );
-            children.push(item(child, context, true, depth + 3)?);
+            children.push(item(child, context, true, depth + 3, None)?);
         }
         ensure!(!children.is_empty(), "empty looping priority sequence");
         classes.push(Class {
@@ -384,7 +385,53 @@ fn media_url(n: Node, base: &Url) -> Result<Url> {
     Ok(src)
 }
 
-fn item(n: Node, context: &mut ParseContext, sequential: bool, depth: usize) -> Result<Item> {
+// Compute a dependency order once. Keep the actual children in document
+// order for simultaneous starts, endsync IDs, and lookahead.
+fn sync_order(items: &[Item]) -> Result<Vec<usize>> {
+    if !items
+        .iter()
+        .any(|i| matches!(i.begin, Time::Sync { .. }) || matches!(i.end, Some(Time::Sync { .. })))
+    {
+        return Ok(Vec::new());
+    }
+    let mut dependents = vec![Vec::new(); items.len()];
+    let mut remaining = vec![0; items.len()];
+    let mut ready = VecDeque::new();
+    for (i, item) in items.iter().enumerate() {
+        for time in [Some(item.begin), item.end] {
+            if let Some(Time::Sync { sibling, .. }) = time {
+                dependents[sibling].push(i);
+                remaining[i] += 1;
+            }
+        }
+        if remaining[i] == 0 {
+            ready.push_back(i);
+        }
+    }
+    let mut order = Vec::with_capacity(items.len());
+    while let Some(i) = ready.pop_front() {
+        order.push(i);
+        for &next in &dependents[i] {
+            remaining[next] -= 1;
+            if remaining[next] == 0 {
+                ready.push_back(next);
+            }
+        }
+    }
+    ensure!(
+        order.len() == items.len(),
+        "cyclic syncbase references in par"
+    );
+    Ok(order)
+}
+
+fn item(
+    n: Node,
+    context: &mut ParseContext,
+    sequential: bool,
+    depth: usize,
+    siblings: Option<&HashMap<&str, usize>>,
+) -> Result<Item> {
     let base = context.base;
     let epoch = context.epoch;
     let mut sync = EndSync::Last;
@@ -392,7 +439,9 @@ fn item(n: Node, context: &mut ParseContext, sequential: bool, depth: usize) -> 
     ensure!(depth < 64, "timing tree exceeds 64 levels");
     let timing = |key| {
         n.attribute(key)
-            .map(|s| Time::parse(s, epoch).with_context(|| format!("<{name}> {key}={s:?}")))
+            .map(|s| {
+                Time::scoped(s, epoch, siblings).with_context(|| format!("<{name}> {key}={s:?}"))
+            })
             .transpose()
     };
     let begin = timing("begin")?.unwrap_or(Time::Offset(0));
@@ -559,16 +608,37 @@ fn item(n: Node, context: &mut ParseContext, sequential: bool, depth: usize) -> 
         let mut children = Vec::new();
         let selected = context.tests.children(n)?;
         sync = end_sync(n, &selected)?;
+        let mut ids = HashMap::new();
+        if name == "par" {
+            for (index, c) in selected.iter().enumerate() {
+                if let Some(id) = c
+                    .attribute("id")
+                    .or_else(|| c.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
+                {
+                    ensure!(
+                        !id.is_empty() && ids.insert(id, index).is_none(),
+                        "empty or duplicate syncbase id {id}"
+                    );
+                }
+            }
+        }
         for c in selected {
             ensure!(
                 c.tag_name().namespace() == n.tag_name().namespace()
                     && c.tag_name().name() != "body",
                 "unexpected child of <{name}>"
             );
-            children.push(item(c, context, name != "par", depth + 1)?);
+            children.push(item(
+                c,
+                context,
+                name != "par",
+                depth + 1,
+                (name == "par").then_some(&ids),
+            )?);
         }
         if name == "par" {
-            Kind::Par(children)
+            let order = sync_order(&children)?;
+            Kind::Par(children, order)
         } else {
             Kind::Seq(children)
         }
@@ -593,7 +663,7 @@ impl Item {
         match &self.kind {
             Kind::Priority(_) | Kind::Text { .. } => None,
             Kind::Media { src, .. } | Kind::Prefetch(src) => Some(src),
-            Kind::Seq(children) | Kind::Par(children) => {
+            Kind::Seq(children) | Kind::Par(children, _) => {
                 children.iter().find_map(Item::first_resource)
             }
         }

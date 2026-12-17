@@ -9,11 +9,15 @@ struct Fake {
     simulate_failure: Cell<bool>,
     failures: Cell<usize>,
     signage: bool,
+    forecast: Option<Tick>,
     starts: RefCell<Vec<(String, Tick)>>,
     eof: Rc<Cell<bool>>,
 }
-struct Handle(Rc<Cell<bool>>);
+struct Handle(Rc<Cell<bool>>, Option<Tick>);
 impl Playback for Handle {
+    fn remaining(&self) -> Option<Tick> {
+        self.1
+    }
     fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
         Some(self)
     }
@@ -26,7 +30,7 @@ impl Decoder for Fake {
         self.signage
     }
     fn prefetch(&self, _: &Url) -> Result<Box<dyn Playback>> {
-        Ok(Box::new(Handle(self.eof.clone())))
+        Ok(Box::new(Handle(self.eof.clone(), self.forecast)))
     }
     fn text(
         &self,
@@ -34,7 +38,7 @@ impl Decoder for Fake {
         _: crate::transition::Visual,
         _: Tick,
     ) -> Box<dyn Playback> {
-        Box::new(Handle(self.eof.clone()))
+        Box::new(Handle(self.eof.clone(), self.forecast))
     }
     fn failed(&self, err: anyhow::Error) {
         if !self.signage {
@@ -54,7 +58,7 @@ impl Decoder for Fake {
         if self.simulate_failure.replace(false) {
             bail!("test decoder unavailable");
         }
-        Ok(Box::new(Handle(self.eof.clone())))
+        Ok(Box::new(Handle(self.eof.clone(), self.forecast)))
     }
 }
 fn epoch() -> chrono::DateTime<Utc> {
@@ -308,7 +312,7 @@ fn parallel_regions_scale_inside_a_stable_window() {
     let playlist::Kind::Seq(body) = root.kind else {
         panic!()
     };
-    let playlist::Kind::Par(children) = &body[0].kind else {
+    let playlist::Kind::Par(children, _) = &body[0].kind else {
         panic!()
     };
     let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 800.));
@@ -622,4 +626,136 @@ fn stop_during_failed_startup_prevents_retry() {
     })
     .unwrap();
     assert_eq!(calls, 1);
+}
+
+#[test]
+fn syncbase_forward_references_follow_repeated_active_end_in_parent_time() {
+    let item = parse(
+        r#"<par begin="2s">
+      <video src="last" begin="banner.end + 250ms" dur="1s"/>
+      <img id="banner" src="middle" begin="ad.end - 500ms" end="ad.end+1s"/>
+      <video xml:id="ad" src="first" begin="1s" dur="2s" repeatCount="2.5"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(2000, &d).unwrap(), Step::Wake(3000));
+    assert_eq!(a.step(3000, &d).unwrap(), Step::Wake(5000));
+    assert_eq!(a.step(7000, &d).unwrap(), Step::Wake(7500));
+    assert_eq!(a.step(7500, &d).unwrap(), Step::Wake(8000));
+    assert_eq!(a.step(8000, &d).unwrap(), Step::Wake(9000));
+    assert_eq!(a.step(9000, &d).unwrap(), Step::Wake(9250));
+    assert_eq!(a.step(9500, &d).unwrap(), Step::Wake(10250));
+    assert_eq!(
+        d.starts.borrow().last().unwrap(),
+        &("file:///demo/last".into(), 250)
+    );
+    assert_eq!(a.step(10250, &d).unwrap(), Step::Done(10250));
+}
+
+#[test]
+fn syncbase_natural_eof_resolves_pending_start_and_end_without_restart() {
+    let item = parse(
+        r#"<par>
+      <img src="next" begin="movie.end+300ms" dur="1s"/>
+      <img src="overlay" end="movie.end"/>
+      <video id="movie" src="intro"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(Tick::MAX));
+    assert_eq!(d.starts.borrow().len(), 2);
+    d.eof.set(true);
+    assert_eq!(a.step(1400, &d).unwrap(), Step::Wake(1400));
+    d.eof.set(false);
+    assert_eq!(a.step(1400, &d).unwrap(), Step::Wake(1700));
+    assert_eq!(a.step(1700, &d).unwrap(), Step::Wake(2700));
+    assert_eq!(d.starts.borrow().len(), 3);
+    assert_eq!(a.step(2700, &d).unwrap(), Step::Done(2700));
+}
+
+#[test]
+fn syncbase_min_and_clipped_max_do_not_depend_on_freeze() {
+    let item = parse(
+        r#"<par>
+      <video id="a" src="first" min="3s" fill="freeze"/>
+      <video id="b" src="second" begin="a.end" dur="10s" max="2s"/>
+      <img src="last" begin="b.end" dur="1s"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    a.step(0, &d).unwrap();
+    d.eof.set(true);
+    assert_eq!(a.step(1000, &d).unwrap(), Step::Wake(1000));
+    d.eof.set(false);
+    assert_eq!(a.step(1000, &d).unwrap(), Step::Wake(3000));
+    assert_eq!(a.step(3000, &d).unwrap(), Step::Wake(5000));
+    assert_eq!(a.step(5000, &d).unwrap(), Step::Wake(6000));
+    assert_eq!(a.step(6000, &d).unwrap(), Step::Done(6000));
+}
+
+#[test]
+fn syncbase_same_start_retains_document_order_and_resets_on_parent_repeat() {
+    let item = parse(
+        r#"<par dur="3s" repeatCount="2">
+      <video src="one" begin="spot\.1.begin" dur="1s"/>
+      <video src="two" id="spot.1" begin="1s" dur="1s"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for base in [0, 3000] {
+        assert_eq!(a.step(base, &d).unwrap(), Step::Wake(base + 1000));
+        assert_eq!(a.step(base + 1000, &d).unwrap(), Step::Wake(base + 2000));
+    }
+    let starts = d.starts.borrow();
+    assert_eq!(starts.len(), 4);
+    assert!(starts[0].0.ends_with("one") && starts[1].0.ends_with("two"));
+    assert_eq!(starts[..2], starts[2..]);
+}
+
+#[test]
+fn unsupported_syncbase_graphs_report_errors() {
+    for nodes in [
+        r#"<img src="a" begin="missing.end"/>"#,
+        r#"<img src="a" id="a" begin="a.end"/>"#,
+        r#"<img src="a" id="a" begin="b.end"/><img src="b" id="b" begin="a.begin"/>"#,
+        r#"<img src="a" id="a"/><img src="b" id="a"/>"#,
+        r#"<img src="a" id="a"/><img src="b" begin="a.end+"/> "#,
+    ] {
+        assert!(parse(&format!("<par>{nodes}</par>")).is_err(), "{nodes}");
+    }
+}
+
+#[test]
+fn syncbase_forecast_is_only_used_for_negative_offsets() {
+    let item = parse(
+        r#"<par>
+      <video src="intro" id="clip"/>
+      <img src="before" begin="clip.end-1s" dur="1s"/>
+      <img src="after" begin="clip.end" dur="1s"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake {
+        forecast: Some(4000),
+        ..Default::default()
+    };
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(0));
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(3000));
+    assert_eq!(a.step(3000, &d).unwrap(), Step::Wake(4000));
+    assert_eq!(a.step(4000, &d).unwrap(), Step::Wake(Tick::MAX));
+    assert_eq!(d.starts.borrow().len(), 2);
+    d.eof.set(true);
+    assert_eq!(a.step(4500, &d).unwrap(), Step::Wake(4500));
+    d.eof.set(false);
+    assert_eq!(a.step(4500, &d).unwrap(), Step::Wake(5500));
+    assert_eq!(d.starts.borrow()[2], ("file:///demo/after".into(), 0));
 }

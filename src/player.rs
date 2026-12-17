@@ -1,5 +1,5 @@
 use crate::playlist::{EndSync, Fill, Item, Kind, MediaType};
-use crate::timing::Tick;
+use crate::timing::{Tick, Time};
 use anyhow::{Context, Result};
 use url::Url;
 pub trait Decoder {
@@ -26,6 +26,10 @@ pub trait Decoder {
 }
 
 pub trait Playback {
+    // A forecast is only useful for offsets that must fire before natural EOF.
+    fn remaining(&self) -> Option<Tick> {
+        None
+    }
     fn finished(&mut self) -> Result<bool>;
     // Release decoding and audio resources while keeping the last visual layer.
     fn freeze(self: Box<Self>) -> Option<Box<dyn Playback>> {
@@ -44,6 +48,8 @@ pub struct Active<'a> {
     item: &'a Item,
     anchor: Tick,
     active_end: Tick,
+    waiting_end: bool,
+    forecast: Option<Tick>,
     earliest_end: Tick,
     visual_end: Tick,
     transition_end: Option<Tick>,
@@ -69,7 +75,7 @@ enum State<'a> {
         child: Option<Box<Active<'a>>>,
     },
     Priority(crate::priority::Running<'a>),
-    Par(Vec<Active<'a>>),
+    Par(Vec<Option<Active<'a>>>),
     Done(Tick),
 }
 
@@ -77,6 +83,10 @@ impl<'a> Active<'a> {
     pub fn new(item: &'a Item, base: Tick, parent_limit: Tick) -> Self {
         let start = item.begin.resolve(base);
         let end = item.end.map_or(Tick::MAX, |end| end.resolve(base));
+        Self::interval(item, start, end, parent_limit)
+    }
+
+    fn interval(item: &'a Item, start: Tick, end: Tick, parent_limit: Tick) -> Self {
         let count_end = match (item.dur, item.repetitions) {
             (Some(d), Some(count)) if d != Tick::MAX => {
                 start.saturating_add((d as f64 * count) as Tick)
@@ -102,6 +112,8 @@ impl<'a> Active<'a> {
             anchor: start,
             iteration: 0,
             active_end,
+            waiting_end: false,
+            forecast: None,
             earliest_end,
             visual_end: match item.fill {
                 Fill::Hold | Fill::Freeze => parent_limit,
@@ -114,6 +126,76 @@ impl<'a> Active<'a> {
             held: Vec::new(),
             gap: Vec::new(),
         }
+    }
+
+    // A known end is the active boundary, not an iteration's simple end
+    // or the time at which a frozen visual is finally removed.
+    fn boundary(&self, end: bool, anticipate: bool) -> Option<Tick> {
+        if !end {
+            return Some(self.anchor);
+        }
+        if let State::Done(t) = self.state {
+            return Some(t);
+        }
+        if self.waiting_end {
+            return None;
+        }
+        if self.item.dur.is_some() || self.item.end.is_some() {
+            let end = self.active_end.max(self.earliest_end);
+            return (end != Tick::MAX).then_some(end);
+        }
+        if anticipate { self.forecast } else { None }
+    }
+
+    fn sync_time(time: Time, base: Tick, children: &[Option<Self>]) -> Option<Tick> {
+        match time {
+            Time::Sync {
+                sibling,
+                end,
+                offset,
+            } => children[sibling]
+                .as_ref()?
+                .boundary(end, offset < 0)
+                .map(|t| t.saturating_add(offset)),
+            _ => Some(time.resolve(base)),
+        }
+    }
+
+    fn bind(
+        children: &mut [Option<Self>],
+        items: &'a [Item],
+        order: &[usize],
+        base: Tick,
+        limit: Tick,
+    ) -> bool {
+        let mut changed = false;
+        for &i in order {
+            if children[i].as_ref().is_some_and(|c| !c.waiting_end) {
+                continue;
+            }
+            let item = &items[i];
+            let end = match item.end {
+                Some(t) => Self::sync_time(t, base, children),
+                None => Some(Tick::MAX),
+            };
+            if let Some(child) = &mut children[i] {
+                if let Some(end) = end {
+                    child.waiting_end = false;
+                    child.active_end = child.active_end.min(end.max(child.earliest_end));
+                    child.limit = child.limit.min(child.active_end);
+                    if !matches!(child.item.fill, Fill::Freeze | Fill::Hold) {
+                        child.visual_end = child.active_end.max(child.earliest_end);
+                    }
+                    changed = true;
+                }
+            } else if let Some(start) = Self::sync_time(item.begin, base, children) {
+                let mut child = Self::interval(item, start, end.unwrap_or(Tick::MAX), limit);
+                child.waiting_end = end.is_none();
+                children[i] = Some(child);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn step(&mut self, now: Tick, decoder: &dyn Decoder) -> Result<Step> {
@@ -281,17 +363,36 @@ impl<'a> Active<'a> {
                     child: None,
                 },
                 Kind::Priority(_) => State::Priority(Default::default()),
-                Kind::Par(items) => State::Par(
-                    items
-                        .iter()
-                        .map(|i| Self::new(i, self.start, self.limit))
-                        .collect(),
-                ),
+                Kind::Par(items, order) => {
+                    let children = if order.is_empty() {
+                        items
+                            .iter()
+                            .map(|i| Some(Self::new(i, self.start, self.limit)))
+                            .collect()
+                    } else {
+                        let mut children: Vec<_> = items.iter().map(|_| None).collect();
+                        Self::bind(&mut children, items, order, self.start, self.limit);
+                        children
+                    };
+                    State::Par(children)
+                }
             };
         }
         let natural_end = match &mut self.state {
             State::Media(player) => {
                 if !player.finished()? {
+                    if self.forecast.is_none()
+                        && self.item.dur.is_none()
+                        && self.item.end.is_none()
+                        && self.item.repetitions == Some(1.)
+                        && let Some(remaining) = player.remaining()
+                    {
+                        self.forecast = Some(
+                            now.saturating_add(remaining)
+                                .min(self.active_end)
+                                .max(self.earliest_end),
+                        );
+                    }
                     return Ok(Step::Wake(self.limit));
                 }
                 if self.item.dur.is_some()
@@ -391,7 +492,14 @@ impl<'a> Active<'a> {
                     self.item.end_sync
                 };
                 let mut cutoff: Option<Tick> = None;
-                for (index, child) in children.iter_mut().enumerate() {
+                let mut boundaries_changed = false;
+                for (index, slot) in children.iter_mut().enumerate() {
+                    let Some(child) = slot else {
+                        wake.get_or_insert(self.limit);
+                        continue;
+                    };
+                    let done = matches!(child.state, State::Done(_));
+                    let forecast = child.forecast;
                     match child.step(now, decoder)? {
                         Step::Wake(t) => wake = Some(wake.map_or(t, |v| v.min(t))),
                         Step::Done(t) => {
@@ -401,9 +509,20 @@ impl<'a> Active<'a> {
                             }
                         }
                     }
+                    boundaries_changed |= forecast != child.forecast
+                        || (!done && matches!(child.state, State::Done(_)));
                 }
                 if let Some(end) = cutoff {
                     return Ok(self.complete(end.max(self.start)));
+                }
+                // Natural media and container ends become available at runtime.
+                // Re-enter at this timestamp so a forward reference never costs
+                // an extra timer interval or causes unrelated layers to restart.
+                if boundaries_changed
+                    && let Kind::Par(items, order) = &self.item.kind
+                    && Self::bind(children, items, order, self.start, self.limit)
+                {
+                    return Ok(Step::Wake(now));
                 }
                 if let Some(t) = wake {
                     return Ok(Step::Wake(t));
@@ -442,7 +561,7 @@ impl<'a> Active<'a> {
                 self.held.append(&mut child.held);
             }
             State::Par(children) => {
-                for mut child in children {
+                for mut child in children.into_iter().flatten() {
                     child.collect_frames();
                     self.held.append(&mut child.held);
                 }
