@@ -2448,3 +2448,190 @@ fn unsupported_and_unmatched_layouts_use_the_default_canvas() {
         );
     }
 }
+
+#[test]
+fn nested_syncbase_projects_sequence_offsets_and_repeats_into_target_time() {
+    let item = parse(
+        r#"<par begin="1s" dur="10s" repeatCount="2">
+        <par begin="3s"><video src="caption" begin="clip.end-1s" dur="2s"/></par>
+        <seq begin="1s"><img src="lead" dur="2s"/>
+          <video xml:id="clip" src="movie" begin="0.5s" dur="1s" repeatCount="2.5"/>
+        </seq></par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for base in [1000, 11000] {
+        assert_eq!(a.step(base + 4500, &d).unwrap(), Step::Wake(base + 5000));
+        a.step(base + 5250, &d).unwrap();
+        assert_eq!(
+            d.starts
+                .borrow()
+                .iter()
+                .rfind(|(s, _)| s.ends_with("caption"))
+                .unwrap()
+                .1,
+            250
+        );
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .filter(|(s, _)| s.ends_with("caption"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn nested_syncbase_clips_a_cue_before_the_target_parent_starts() {
+    let item = parse(
+        r#"<par>
+      <seq><video src="movie" id="clip" dur="1s"/></seq>
+      <par begin="2s"><img src="caption" begin="clip.begin+500ms" end="clip.end+2s"/></par>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(2000, &d).unwrap(), Step::Wake(3000));
+    assert_eq!(
+        d.starts.borrow().as_slice(),
+        &[("file:///demo/caption".to_string(), 1500)]
+    );
+    assert_eq!(a.step(3000, &d).unwrap(), Step::Done(3000));
+}
+
+#[test]
+fn nested_natural_end_drives_parallel_start_and_stop_in_either_order() {
+    for first in [true, false] {
+        let source = r#"<seq><video src="movie" id="clip"/></seq>"#;
+        let target =
+            r#"<img src="badge" end="clip.end"/><img src="next" begin="clip.end+300ms" dur="1s"/>"#;
+        let nodes = if first {
+            format!("{source}{target}")
+        } else {
+            format!("{target}{source}")
+        };
+        let item = parse(&format!("<par>{nodes}</par>")).unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        assert_eq!(a.step(0, &d).unwrap(), Step::Wake(Tick::MAX));
+        d.eof.set(true);
+        assert_eq!(a.step(1234, &d).unwrap(), Step::Wake(1234));
+        d.eof.set(false);
+        assert_eq!(a.step(1234, &d).unwrap(), Step::Wake(1234));
+        assert_eq!(a.step(1234, &d).unwrap(), Step::Wake(1534));
+        assert_eq!(a.step(1534, &d).unwrap(), Step::Wake(2534));
+        assert!(d.starts.borrow().last().unwrap().0.ends_with("next"));
+        assert_eq!(a.step(2534, &d).unwrap(), Step::Done(2534));
+    }
+}
+
+#[test]
+fn nested_events_use_observation_time_and_numbered_repeats() {
+    let item = parse(
+        r#"<par>
+        <seq><video id="clip" src="movie" dur="1s" repeatCount="3"/></seq>
+        <par dur="5s">
+          <img begin="clip.beginEvent" src="start" dur="300ms"/>
+          <img begin="clip.repeat(2)" src="second" dur="300ms"/>
+          <img begin="clip.endEvent" src="end" dur="300ms"/>
+        </par></par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for at in [100, 1005, 2005, 3005] {
+        for _ in 0..5 {
+            if a.step(at, &d).unwrap() != Step::Wake(at) {
+                break;
+            }
+        }
+    }
+    let starts = d.starts.borrow();
+    assert_eq!(
+        starts
+            .iter()
+            .filter(|(s, _)| !s.ends_with("movie"))
+            .map(|(s, t)| (s.rsplit('/').next().unwrap(), *t))
+            .collect::<Vec<_>>(),
+        [("start", 0), ("second", 0), ("end", 0)]
+    );
+}
+
+#[test]
+fn cross_container_sources_must_be_unique_selected_and_acyclic() {
+    for nodes in [
+        r#"<seq><img id="a" src="x" systemScreenDepth="48"/></seq><img src="y" begin="a.end"/>"#,
+        r#"<seq><img id="a" src="x"/><img id="a" src="y"/></seq><img src="z" begin="a.end"/>"#,
+        r#"<par><img id="a" src="x" begin="b.end"/></par><par><img id="b" src="y" begin="a.end"/></par>"#,
+        r#"<par><img id="a" src="x" begin="b.end"/><img id="b" src="y" begin="c.end"/></par><img id="c" src="z" begin="a.end"/>"#,
+    ] {
+        assert!(parse(&format!("<par>{nodes}</par>")).is_err(), "{nodes}");
+    }
+}
+
+#[test]
+fn nested_forecast_schedules_only_negative_offsets_and_eof_fires_once() {
+    let item = parse(
+        r#"<par>
+        <seq><video id="clip" src="movie"/></seq>
+        <img begin="clip.end-1s" dur="2s" src="early"/>
+        <img begin="clip.end+100ms" dur="1s" src="late"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake {
+        forecast: Some(4000),
+        ..Default::default()
+    };
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let mut advance = |now| {
+        for _ in 0..5 {
+            let step = a.step(now, &d).unwrap();
+            if step != Step::Wake(now) {
+                return step;
+            }
+        }
+        panic!("timing failed to settle");
+    };
+    assert_eq!(advance(0), Step::Wake(3000));
+    assert_eq!(advance(3000), Step::Wake(5000));
+    d.eof.set(true);
+    assert_eq!(advance(4350), Step::Wake(4450));
+    d.eof.set(false);
+    assert_eq!(advance(4450), Step::Wake(5000));
+    assert_eq!(advance(5000), Step::Wake(5450));
+    assert_eq!(advance(5450), Step::Done(5450));
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn daily_fallback_republishes_clip_end_on_each_loop() {
+    let item=parse(r#"<par>
+      <excl>
+        <priorityClass><seq begin="wallclock(R/2030-01-01T13:00:00/P1D)" end="wallclock(R/2030-01-01T13:10:00/P1D)" repeatCount="indefinite"><video src="menu" dur="2s"/></seq></priorityClass>
+        <priorityClass><seq repeatCount="indefinite"><video id="ad" src="ad" dur="1s"/></seq></priorityClass>
+      </excl>
+      <img src="overlay" begin="ad.end" dur="300ms"/>
+    </par>"#).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for at in [0, 1000, 1300, 2000] {
+        for _ in 0..5 {
+            if a.step(at, &d).unwrap() != Step::Wake(at) {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .filter(|(s, _)| s.ends_with("overlay"))
+            .count(),
+        2
+    );
+}

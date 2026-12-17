@@ -1,4 +1,5 @@
 mod resources;
+mod sync;
 use crate::layout::{Layout, Region};
 use crate::timing::{Tick, Time, clock};
 use anyhow::{Context, Result, bail, ensure};
@@ -126,6 +127,7 @@ pub struct Cue {
 }
 
 pub struct Item {
+    pub publish: Option<Box<sync::Publish>>,
     pub cues: Box<[Cue]>,
     pub node: roxmltree::NodeId,
     pub restart: Restart,
@@ -356,35 +358,36 @@ pub fn parse_scene(
     }
     let body = body.context("missing body")?;
     let mut media_ids = HashMap::new();
-    for n in crate::metadata::elements(body).filter(|n| {
-        matches!(
-            n.tag_name().name(),
-            "img"
-                | "video"
-                | "audio"
-                | "ref"
-                | "text"
-                | "textstream"
-                | "smilText"
-                | "brush"
-                | "area"
-                | "anchor"
-                | "a"
-        )
-    }) {
+    let mut timed = HashMap::new();
+    for n in crate::metadata::elements(body) {
         if let Some(id) = n
             .attribute("id")
             .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
         {
-            media_ids
-                .entry(id)
-                .and_modify(|v| *v = None)
-                .or_insert(Some(n.id()));
+            let name = n.tag_name().name();
+            let media = matches!(
+                name,
+                "img" | "video" | "audio" | "ref" | "text" | "textstream" | "smilText" | "brush"
+            );
+            if media || matches!(name, "a" | "area" | "anchor") {
+                media_ids
+                    .entry(id)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(n.id()));
+            }
+            if media || matches!(name, "par" | "seq" | "excl" | "prefetch" | "body") {
+                timed
+                    .entry(id)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(n.id()));
+            }
         }
     }
     let mut context = ParseContext {
         automatic: Default::default(),
         media_ids,
+        timed,
+        cross: false,
         resources: resources::Resources::new(base),
         epoch,
         layout: layout.unwrap_or_default(),
@@ -447,6 +450,9 @@ pub fn parse_scene(
         root.bind_links(&doc, &mut links, false)?;
         ensure!(links.is_empty(), "missing or inactive link target");
     }
+    if context.cross {
+        sync::bind(&mut root)?;
+    }
     Ok((root, context.layout.scene))
 }
 
@@ -495,6 +501,8 @@ fn check_traversals(
 struct ParseContext<'a, 'doc, 'input> {
     automatic: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
+    cross: bool,
+    timed: HashMap<&'doc str, Option<roxmltree::NodeId>>,
     media_ids: HashMap<&'doc str, Option<roxmltree::NodeId>>,
     resources: resources::Resources<'a>,
     epoch: DateTime<Utc>,
@@ -556,6 +564,7 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         classes.push(Class {
             window,
             sequence: Item {
+                publish: None,
                 cues: Box::default(),
                 node: seq.id(),
                 restart: Restart::Always,
@@ -643,8 +652,16 @@ fn item(
         };
         let mut first = None;
         for s in crate::timing::values(value) {
-            let time = Time::scoped(s, epoch, siblings, n.id(), &context.media_ids)
-                .with_context(|| format!("<{name}> {key}={s:?}"))?;
+            let time = Time::scoped(
+                s,
+                epoch,
+                siblings,
+                n.id(),
+                &context.timed,
+                &context.media_ids,
+            )
+            .with_context(|| format!("<{name}> {key}={s:?}"))?;
+            context.cross |= matches!(time, Time::Input(crate::timing::Input::Boundary(..), _));
             ensure!(
                 key == "end" || siblings.is_some() || !matches!(time, Time::Input(..)),
                 "input-based starts require par or excl"
@@ -1031,6 +1048,7 @@ fn item(
     }
     cues.sort_by_key(|c| c.begin);
     Ok(Item {
+        publish: None,
         cues: cues.into_boxed_slice(),
         node: n.id(),
         restart: restart(n)?,
@@ -1089,7 +1107,12 @@ impl Item {
     pub fn inputs(&self, inputs: &mut std::collections::HashSet<crate::timing::Input>) {
         for (_, time) in self.times() {
             if let Time::Input(input, _) = time
-                && !matches!(input, crate::timing::Input::Traverse(_))
+                && !matches!(
+                    input,
+                    crate::timing::Input::Traverse(_)
+                        | crate::timing::Input::Forecast(_)
+                        | crate::timing::Input::Boundary(..)
+                )
             {
                 inputs.insert(input);
             }

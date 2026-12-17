@@ -67,14 +67,14 @@ fn clock_scaled(s: &str, units: Tick) -> Result<Tick> {
     decimal(s, 1000 * units)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Event {
     Begin,
     End,
     Repeat(Option<u64>),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Point {
     Begin,
     End,
@@ -86,6 +86,8 @@ pub enum Input {
     Key(char),
     Activate(roxmltree::NodeId),
     Traverse(roxmltree::NodeId),
+    Boundary(roxmltree::NodeId, Point),
+    Forecast(roxmltree::NodeId),
     Enter(roxmltree::NodeId),
     Leave(roxmltree::NodeId),
     Focus(roxmltree::NodeId),
@@ -167,6 +169,7 @@ impl Time {
         epoch: DateTime<Utc>,
         siblings: Option<&std::collections::HashMap<&str, usize>>,
         node: roxmltree::NodeId,
+        timed: &std::collections::HashMap<&str, Option<roxmltree::NodeId>>,
         media: &std::collections::HashMap<&str, Option<roxmltree::NodeId>>,
     ) -> Result<Self> {
         let s = s.trim();
@@ -227,11 +230,16 @@ impl Time {
                 _ => continue,
             };
             let id = id.replace(r"\.", ".").replace(r"\-", "-");
-            let sibling = *siblings
-                .context("syncbase timing requires a parallel parent")?
-                .get(id.as_str())
-                .with_context(|| format!("unknown syncbase sibling {id}"))?;
             let offset = offset(tail)?;
+            let siblings = siblings.context("syncbase timing requires a parallel parent")?;
+            let Some(&sibling) = siblings.get(id.as_str()) else {
+                let source = timed
+                    .get(id.as_str())
+                    .copied()
+                    .flatten()
+                    .with_context(|| format!("unknown or ambiguous syncbase {id}"))?;
+                return Ok(Self::Input(Input::Boundary(source, point), offset));
+            };
             return Ok(Self::Sync {
                 sibling,
                 point,

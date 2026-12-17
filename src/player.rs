@@ -4,7 +4,7 @@ pub mod exclusive;
 use crate::timing::{Input, Tick};
 use anyhow::{Context, Result};
 use url::Url;
-pub(crate) type Traversals = std::collections::HashSet<Input>;
+pub(crate) type Traversals = std::collections::HashMap<Input, Tick>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Signal<'a> {
@@ -72,6 +72,8 @@ pub struct Active<'a> {
     transition_end: Option<Tick>,
     iteration: u64,
     next_cue: usize,
+    observed: Option<u64>,
+    predicted: bool,
     start: Tick,
     limit: Tick,
     state: State<'a>,
@@ -114,6 +116,10 @@ impl<'a> Active<'a> {
         Self::interval(item, start, end, parent_limit)
     }
 
+    pub(crate) fn scheduled_end(item: &'a Item, base: Tick, limit: Tick) -> Option<Tick> {
+        Self::new(item, base, limit).boundary(true, false)
+    }
+
     fn interval(item: &'a Item, start: Tick, end: Tick, parent_limit: Tick) -> Self {
         let count_end = match (item.dur, item.repetitions) {
             (Some(d), Some(count)) if d != Tick::MAX => {
@@ -140,6 +146,8 @@ impl<'a> Active<'a> {
             anchor: start,
             iteration: 0,
             next_cue: 0,
+            observed: None,
+            predicted: false,
             active_end,
             waiting_end: false,
             forecast: None,
@@ -289,7 +297,7 @@ impl<'a> Active<'a> {
         }?;
         // min may extend an interval after its last iteration. Already-frozen
         // frames are retained until the extended end, without restarting media.
-        Ok(match step {
+        let step = match step {
             Step::Done(t) if now < t => Step::Wake(t),
             Step::Wake(t) if !matches!(self.state, State::New | State::Done(_)) => {
                 let next = self
@@ -300,7 +308,59 @@ impl<'a> Active<'a> {
                 Step::Wake(next)
             }
             other => other,
-        })
+        };
+        if self.item.publish.is_some() && now >= self.anchor {
+            self.publish(&step, now, pending);
+        }
+        Ok(step)
+    }
+
+    fn publish(&mut self, step: &Step, now: Tick, pending: &mut Traversals) {
+        use crate::timing::{Event, Point};
+        let flags = self.item.publish.as_ref().unwrap();
+        if flags.forecast
+            && !self.predicted
+            && let Some(at) = self.boundary(true, true)
+        {
+            pending.insert(Input::Forecast(self.item.node), at.saturating_sub(now));
+            self.predicted = true;
+        }
+        let mut send = |point, at: Tick| {
+            pending.insert(
+                Input::Boundary(self.item.node, point),
+                at.saturating_sub(now),
+            );
+        };
+        if self.observed == Some(u64::MAX) {
+            return;
+        }
+        let first = self.observed.is_none();
+        if first {
+            self.observed = Some(self.iteration);
+            if flags.begin {
+                send(Point::Begin, self.anchor);
+            }
+            if flags.begin_event && !matches!(step,Step::Done(t) if *t<now) {
+                send(Point::Event(Event::Begin), now);
+            }
+        } else if self.observed != Some(self.iteration)
+            && !matches!(self.state, State::New | State::Done(_))
+        {
+            self.observed = Some(self.iteration);
+            if flags.repeat {
+                send(Point::Event(Event::Repeat(Some(self.iteration))), now);
+                send(Point::Event(Event::Repeat(None)), now);
+            }
+        }
+        if let Step::Done(at) = *step {
+            self.observed = Some(u64::MAX);
+            if flags.end {
+                send(Point::End, at);
+            }
+            if flags.end_event && (!first || at == now) {
+                send(Point::Event(Event::End), now);
+            }
+        }
     }
 
     fn visual(
@@ -374,7 +434,7 @@ impl<'a> Active<'a> {
             }
             self.next_cue += 1;
             if elapsed < cue.end && (!cue.wrapper || self.iteration == 0) {
-                pending.insert(Input::Traverse(cue.node));
+                pending.insert(Input::Traverse(cue.node), 0);
             }
         }
         let retrying = if let State::Retry(at) = self.state {
