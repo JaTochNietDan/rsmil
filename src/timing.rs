@@ -67,6 +67,80 @@ fn clock_scaled(s: &str, units: Tick) -> Result<Tick> {
     decimal(s, 1000 * units)
 }
 
+/// Shared clock-based duration attributes. Media with an unknown simple
+/// duration bind it later, when the decoder supplies a measurement.
+pub struct DurationSpec {
+    pub dur: Option<Tick>,
+    pub min: Tick,
+    pub max: Tick,
+    pub repeat_dur: Option<Tick>,
+    pub repetitions: Option<f64>,
+}
+
+impl DurationSpec {
+    pub fn parse(n: roxmltree::Node) -> Result<Self> {
+        let duration = |key| {
+            n.attribute(key)
+                .map(|v| match v.trim() {
+                    "indefinite" => Ok(Tick::MAX),
+                    value => clock(value),
+                })
+                .transpose()
+                .with_context(|| format!("invalid {key}"))
+        };
+        let dur = if n.attribute("dur") == Some("media") {
+            None
+        } else {
+            duration("dur")?
+        };
+        let bound = |key| n.attribute(key).and_then(|v| clock(v).ok());
+        let min = bound("min").unwrap_or(0);
+        let max = bound("max").filter(|m| *m > 0).unwrap_or(Tick::MAX);
+        let (min, max) = if min <= max {
+            (min, max)
+        } else {
+            (0, Tick::MAX)
+        };
+        let repeat_dur = duration("repeatDur")?;
+        let repetitions = match n.attribute("repeatCount").map(str::trim) {
+            None if repeat_dur.is_none() => Some(1.),
+            None | Some("indefinite") => None,
+            Some(value) => {
+                ensure!(
+                    value.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
+                    "invalid repeatCount"
+                );
+                let count = value.parse::<f64>()?;
+                ensure!(
+                    count.is_finite() && count > 0.,
+                    "repeatCount must be positive"
+                );
+                Some(count)
+            }
+        };
+        Ok(Self {
+            dur,
+            min,
+            max,
+            repeat_dur,
+            repetitions,
+        })
+    }
+
+    pub fn link_span(&self, available: Tick) -> Tick {
+        let simple = self.dur.unwrap_or(Tick::MAX);
+        let repeated = match (simple, self.repetitions) {
+            (0, _) => 0,
+            (Tick::MAX, _) | (_, None) => Tick::MAX,
+            (_, Some(count)) => (simple as f64 * count) as Tick,
+        };
+        repeated
+            .min(self.repeat_dur.unwrap_or(Tick::MAX))
+            .min(available)
+            .clamp(self.min, self.max)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Event {
     Begin,

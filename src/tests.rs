@@ -2264,8 +2264,8 @@ fn audio_areas_and_wrappers_bind_keyboard_links_without_a_video() {
     v.paused = Some((Pause::Show, v.started));
     let links = &scene.areas[&v.node];
     assert_eq!(links.len(), 2);
-    assert_eq!(links[0].sample(v), (true, Some(500)));
-    assert_eq!(links[1].sample(v), (true, None));
+    assert_eq!(links[0].sample(v), (Some(1000), Some(500)));
+    assert_eq!(links[1].sample(v), (Some(500), None));
     assert_eq!(links[0].tab, 1);
     for (i, key, label, destination) in [
         (0, 'i', "Track info", "info"),
@@ -2282,8 +2282,8 @@ fn audio_areas_and_wrappers_bind_keyboard_links_without_a_video() {
     settle(&mut a, &d, 2000);
     let mut repeated = d.last_visual.get().unwrap();
     repeated.paused = Some((Pause::Show, repeated.started));
-    assert_eq!(links[0].sample(repeated), (false, Some(1000)));
-    assert_eq!(links[1].sample(repeated), (true, None));
+    assert_eq!(links[0].sample(repeated), (None, Some(1000)));
+    assert_eq!(links[1].sample(repeated), (Some(500), None));
 }
 
 #[test]
@@ -2342,8 +2342,8 @@ fn timed_wrapper_uses_parent_time_across_media_repeats_and_freeze() {
         visual.frozen_time = Some(0);
         visual.paused = Some((Pause::Show, visual.started));
         let areas = &scene.areas[&visual.node];
-        assert_eq!(areas[0].sample(visual), (false, None));
-        assert_eq!(areas[1].sample(visual), (active, next));
+        assert_eq!(areas[0].sample(visual), (None, None));
+        assert_eq!(areas[1].sample(visual), (active.then_some(1000), next));
     }
 }
 
@@ -2368,6 +2368,40 @@ fn timed_automatic_wrapper_rearms_with_par_and_skips_expired_joins() {
     let mut late = Active::new(&item, 0, Tick::MAX);
     assert_eq!(settle(&mut late, &d, 1000), Step::Wake(1200));
     assert_eq!(d.starts.borrow().len(), 2);
+}
+
+#[test]
+fn scheduled_link_restarts_fire_once_per_interval_across_late_joins() {
+    for source in [
+        r##"<a href="#offer" actuate="onLoad" begin="0;1s;2s;2s" dur="200ms" repeatCount="3"><brush dur="3s"/></a>"##,
+        r##"<brush dur="3s"><area href="#offer" actuate="onLoad" begin="0;1s;2s;2s" dur="200ms" repeatCount="3"/></brush>"##,
+    ] {
+        let item = parse(&format!(r#"<par dur="3s">{source}<img src="offer" id="offer" begin="indefinite" dur="100ms"/></par>"#)).unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for (now, next, count) in [
+            (0, 100, 1),
+            (100, 1000, 1),
+            (400, 1000, 1),
+            (1000, 1100, 2),
+            (1100, 2000, 2),
+            (2000, 2100, 3),
+            (2100, 3000, 3),
+        ] {
+            assert_eq!(
+                settle(&mut a, &d, now),
+                Step::Wake(next),
+                "{source} at {now}"
+            );
+            assert_eq!(d.starts.borrow().len(), count);
+        }
+        let mut late = Active::new(&item, 0, Tick::MAX);
+        settle(&mut late, &d, 1450);
+        assert_eq!(d.starts.borrow().len(), 4);
+        let mut gap = Active::new(&item, 0, Tick::MAX);
+        assert_eq!(settle(&mut gap, &d, 1600), Step::Wake(2000));
+        assert_eq!(d.starts.borrow().len(), 4);
+    }
 }
 
 #[test]
@@ -3309,10 +3343,10 @@ fn dynamic_link_snapshots_at_area_begin_and_clears_invalid_rebindings() {
 }
 
 #[test]
-fn dynamic_link_wrapper_binds_once_before_delayed_children() {
+fn dynamic_link_wrapper_rebinds_only_on_new_starts() {
     let xml = r##"<smil><head><state><data><pick>a</pick></data></state></head>
     <body><par dur="4s">
-      <a href="#{pick}"><brush begin="1s" dur="3s"/><brush begin="2s" dur="2s"/></a>
+      <a href="#{pick}" begin="0;3s" dur="1s" repeatCount="3"><brush begin="1s" dur="3s"/><brush begin="2s" dur="2s"/></a>
       <setvalue begin="500ms" ref="pick" value="'b'"/>
       <img id="a" src="a" begin="indefinite" dur="100ms"/>
       <img id="b" src="b" begin="indefinite" dur="100ms"/>
@@ -3331,6 +3365,10 @@ fn dynamic_link_wrapper_binds_once_before_delayed_children() {
     a.input(input, 2100);
     settle(&mut a, &d, 2100);
     assert_eq!(d.starts.borrow().last().unwrap().0, "file:///a");
+    settle(&mut a, &d, 3000);
+    a.input(input, 3100);
+    settle(&mut a, &d, 3100);
+    assert_eq!(d.starts.borrow().last().unwrap().0, "file:///b");
 }
 
 #[test]

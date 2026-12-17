@@ -633,8 +633,8 @@ impl Presentation {
                     for area in areas.iter().rev().filter(|a| a.temporal() && !a.nohref) {
                         let (active, wake) = area.sample(visual);
                         schedule(wake);
-                        if active {
-                            hits.push(Hit::link(area, visual, true));
+                        if let Some(at) = active {
+                            hits.push(Hit::link(area, visual.region.index, at, true));
                         }
                     }
                 }
@@ -807,9 +807,7 @@ impl Presentation {
                 for area in areas.iter().rev() {
                     let (active, wake) = area.sample(visual);
                     next = next.into_iter().chain(wake).min();
-                    if !active {
-                        continue;
-                    }
+                    let Some(at) = active else { continue };
                     let (bounds, inside) = area.geometry(surface, scale, pointer);
                     let visible = bounds.intersect(clip);
                     if !visible.is_positive() {
@@ -819,7 +817,7 @@ impl Presentation {
                         bounds: if inside { visible } else { egui::Rect::NOTHING },
                         visible,
                         captures: sensitive && inside,
-                        ..Hit::link(area, visual, false)
+                        ..Hit::link(area, region.index, at, false)
                     });
                 }
                 schedule(next);

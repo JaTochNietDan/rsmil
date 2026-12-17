@@ -33,14 +33,19 @@ impl Default for Hit {
 }
 
 impl Hit {
-    pub fn link(area: &crate::area::Area, visual: crate::transition::Visual, audio: bool) -> Self {
+    pub fn link(
+        area: &crate::area::Area,
+        region: usize,
+        activation: crate::timing::Tick,
+        audio: bool,
+    ) -> Self {
         Self {
             node: (!area.nohref).then_some(area.node),
             key: area.key,
             tab: area.tab,
             audio,
-            region: visual.region.index,
-            activation: area.activation(visual),
+            region,
+            activation,
             ..Self::default()
         }
     }

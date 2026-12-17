@@ -225,6 +225,7 @@ impl Default for Scene {
 #[derive(Default)]
 pub struct Layout {
     pub scene: Scene,
+    link_windows: HashMap<roxmltree::NodeId, crate::area::Windows>,
     motion_points: usize,
     points: Points,
     regions: HashMap<String, usize>,
@@ -662,7 +663,7 @@ impl Layout {
     ) -> Result<Region> {
         let mut areas = crate::area::Area::parse(n)?;
         // Explicit areas (including nohref masks) precede the enclosing link.
-        if let Some(link) = crate::area::Area::enclosing(n)? {
+        if let Some(link) = crate::area::Area::enclosing(n, &mut self.link_windows)? {
             areas.push(link);
         }
         if !areas.is_empty() {

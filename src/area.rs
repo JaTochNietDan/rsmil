@@ -1,9 +1,11 @@
 //! Timed spatial anchors in the media's scaled, uncropped display coordinates.
-use crate::timing::{Tick, clock};
+use crate::playlist::Restart;
+use crate::timing::{DurationSpec, Tick, clock};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Pos2, Rect, Vec2, vec2};
 use roxmltree::{Node, NodeId};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum Length {
@@ -49,8 +51,7 @@ pub struct Area {
     pub key: Option<char>,
     pub tab: u16,
     pub automatic: bool,
-    pub begin: Tick,
-    pub end: Tick,
+    pub windows: Windows,
     parent_clock: bool,
     shape: Shape,
     coords: Vec<Length>,
@@ -60,32 +61,56 @@ pub fn is_area(n: Node) -> bool {
     n.has_tag_name("area") || n.has_tag_name("anchor")
 }
 
-type Intervals<'a> = HashMap<&'a str, (Tick, Tick)>;
-fn offset(value: &str, intervals: &Intervals) -> Result<Tick> {
-    let v = value.trim();
-    if v == "indefinite" {
-        return Ok(Tick::MAX);
-    }
-    for marker in [".begin", ".end"] {
-        if let Some((id, tail)) = v.rsplit_once(marker) {
-            let &(begin, end) = intervals
+pub type Windows = Arc<[(Tick, Tick)]>;
+type Intervals<'a> = HashMap<&'a str, Windows>;
+const MAX_INSTANCES: usize = 8192;
+
+fn offsets(value: &str, intervals: &Intervals, budget: &mut usize) -> Result<Vec<Tick>> {
+    let mut times = Vec::new();
+    let mut insert = |time| -> Result<()> {
+        *budget = budget
+            .checked_sub(1)
+            .context("too many link timing instances")?;
+        times.push(time);
+        Ok(())
+    };
+    'values: for v in crate::timing::values(value).map(str::trim) {
+        for marker in [".begin", ".end"] {
+            let Some((id, tail)) = v.rsplit_once(marker) else {
+                continue;
+            };
+            let source = intervals
                 .get(id)
                 .context("area timing needs an earlier sibling")?;
-            let base = if marker == ".begin" { begin } else { end };
             let tail = tail.trim();
-            if tail.is_empty() {
-                return Ok(base);
-            }
-            ensure!(tail.starts_with(['+', '-']), "invalid area timing offset");
-            let delta = clock(tail[1..].trim())?;
-            return Ok(if tail.starts_with('-') {
-                base.saturating_sub(delta)
+            let delta = if tail.is_empty() {
+                0
             } else {
-                base.saturating_add(delta)
-            });
+                ensure!(tail.starts_with(['+', '-']), "invalid area timing offset");
+                let amount = clock(tail[1..].trim())?;
+                if tail.starts_with('-') {
+                    -amount
+                } else {
+                    amount
+                }
+            };
+            for &(begin, end) in source.iter() {
+                let base = if marker == ".begin" { begin } else { end };
+                if base != Tick::MAX {
+                    insert(base.saturating_add(delta))?;
+                }
+            }
+            continue 'values;
         }
+        insert(if v == "indefinite" {
+            Tick::MAX
+        } else {
+            clock(v)?
+        })?;
     }
-    clock(v)
+    times.sort_unstable();
+    times.dedup();
+    Ok(times)
 }
 
 pub fn dynamic(n: Node) -> bool {
@@ -132,22 +157,69 @@ fn automatic(n: Node) -> Result<bool> {
 }
 
 pub fn timed(n: Node) -> bool {
-    ["begin", "dur", "end"]
-        .iter()
-        .any(|key| n.has_attribute(*key))
+    [
+        "begin",
+        "dur",
+        "end",
+        "min",
+        "max",
+        "repeatCount",
+        "repeatDur",
+    ]
+    .iter()
+    .any(|key| n.has_attribute(*key))
 }
 
-fn interval(n: Node, intervals: &Intervals) -> Result<(Tick, Tick)> {
-    let begin = offset(n.attribute("begin").unwrap_or("0"), intervals)?;
-    let mut end = offset(n.attribute("end").unwrap_or("indefinite"), intervals)?;
-    if let Some(v) = n.attribute("dur").filter(|s| *s != "indefinite") {
-        end = end.min(begin.saturating_add(clock(v)?));
+// Compile scheduled intervals once. Repeat iterations extend one activation,
+// whereas a new begin can restart it and re-evaluate a dynamic destination.
+fn windows(n: Node, intervals: &Intervals, budget: &mut usize) -> Result<Windows> {
+    let starts = offsets(n.attribute("begin").unwrap_or("0"), intervals, budget)?;
+    let ends = offsets(
+        n.attribute("end").unwrap_or("indefinite"),
+        intervals,
+        budget,
+    )?;
+    let duration = DurationSpec::parse(n)?;
+    let restart = crate::playlist::restart(n)?;
+    let mut result: Vec<(Tick, Tick)> = Vec::new();
+    let mut ends = ends.into_iter().peekable();
+    for begin in starts.into_iter().take_while(|&t| t < Tick::MAX) {
+        if let Some((_, previous)) = result.last_mut() {
+            match restart {
+                Restart::Never => break,
+                Restart::WhenNotActive if begin < *previous => continue,
+                _ => {}
+            }
+            if *previous == begin && ends.peek() == Some(&begin) {
+                ends.next();
+            }
+            *previous = (*previous).min(begin);
+        }
+        while ends.peek().is_some_and(|&end| end < begin) {
+            ends.next();
+        }
+        let Some(&end) = ends.peek() else { break };
+        let available = if end == Tick::MAX {
+            Tick::MAX
+        } else {
+            end.saturating_sub(begin)
+        };
+        let span = duration.link_span(available);
+        result.push((
+            begin,
+            if span == Tick::MAX {
+                Tick::MAX
+            } else {
+                begin.saturating_add(span)
+            },
+        ));
     }
-    Ok((begin, end))
+    Ok(result.into())
 }
 
-pub fn wrapper_interval(n: Node) -> Result<(Tick, Tick)> {
-    interval(n, &Intervals::new())
+pub fn wrapper_windows(n: Node) -> Result<Windows> {
+    let mut budget = MAX_INSTANCES;
+    windows(n, &Intervals::new(), &mut budget)
 }
 
 pub fn validate_link(n: Node) -> Result<()> {
@@ -162,6 +234,8 @@ pub fn validate_link(n: Node) -> Result<()> {
             "actuate",
             "begin",
             "dur",
+            "repeatCount",
+            "repeatDur",
             "end",
             "fill",
         ],
@@ -179,7 +253,7 @@ pub fn validate_link(n: Node) -> Result<()> {
             n.parent_element().is_some_and(|p| p.has_tag_name("par")),
             "timed links require a direct par parent"
         );
-        wrapper_interval(n)?;
+        wrapper_windows(n)?;
     }
     ensure!(
         n.attribute("fill").unwrap_or("auto") == "auto",
@@ -193,7 +267,7 @@ impl Area {
         self.coords.is_empty()
     }
 
-    pub fn enclosing(media: Node) -> Result<Option<Self>> {
+    pub fn enclosing(media: Node, cache: &mut HashMap<NodeId, Windows>) -> Result<Option<Self>> {
         let Some(n) = media.ancestors().find(|a| a.has_tag_name("a")) else {
             return Ok(None);
         };
@@ -201,15 +275,17 @@ impl Area {
             return Ok(None);
         }
         let (key, tab) = controls(n)?;
-        let (begin, end) = wrapper_interval(n)?;
+        let windows = match cache.entry(n.id()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(wrapper_windows(n)?).clone(),
+        };
         Ok(Some(Self {
             automatic: false,
             node: n.id(),
             nohref: false,
             key,
             tab,
-            begin,
-            end,
+            windows,
             parent_clock: timed(n),
             shape: Shape::All,
             coords: Vec::new(),
@@ -218,6 +294,7 @@ impl Area {
 
     pub fn parse(parent: Node) -> Result<Vec<Self>> {
         let mut intervals = Intervals::new();
+        let mut budget = MAX_INSTANCES;
         let mut areas = Vec::new();
         for n in parent.children().filter(|&n| is_area(n)) {
             ensure!(
@@ -231,6 +308,8 @@ impl Area {
                     "begin",
                     "end",
                     "dur",
+                    "repeatCount",
+                    "repeatDur",
                     "shape",
                     "coords",
                     "alt",
@@ -242,13 +321,13 @@ impl Area {
                     "tabindex",
                 ],
             )?;
-            let (begin, end) = interval(n, &intervals)?;
+            let windows = windows(n, &intervals, &mut budget)?;
             if let Some(id) = n
                 .attribute("id")
                 .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
             {
                 ensure!(
-                    !id.is_empty() && intervals.insert(id, (begin, end)).is_none(),
+                    !id.is_empty() && intervals.insert(id, windows.clone()).is_none(),
                     "duplicate or empty area id"
                 );
             }
@@ -281,8 +360,7 @@ impl Area {
             areas.push(Self {
                 automatic,
                 node: n.id(),
-                begin,
-                end,
+                windows,
                 parent_clock: false,
                 shape,
                 coords,
@@ -294,34 +372,37 @@ impl Area {
         Ok(areas)
     }
 
-    // Compare logical starts, so rendering or decoder startup jitter cannot
-    // change the winner of two simultaneous shortcuts between frames.
-    pub fn activation(&self, visual: crate::transition::Visual) -> Tick {
-        let mut start = visual.simple_start;
-        if self.parent_clock {
-            start = start
-                .saturating_add(visual.simple_offset)
-                .saturating_sub(visual.link_offset);
-        }
-        start.saturating_add(self.begin)
-    }
-
-    pub fn sample(&self, visual: crate::transition::Visual) -> (bool, Option<Tick>) {
-        if self.parent_clock {
-            self.timing(visual.link_offset.saturating_add(visual.elapsed()))
+    // Use the logical start for keyboard priority, independent of decoder jitter.
+    pub fn sample(&self, visual: crate::transition::Visual) -> (Option<Tick>, Option<Tick>) {
+        let (start, time) = if self.parent_clock {
+            (
+                visual
+                    .simple_start
+                    .saturating_add(visual.simple_offset)
+                    .saturating_sub(visual.link_offset),
+                visual.link_offset.saturating_add(visual.elapsed()),
+            )
         } else {
-            let (active, wake) = self.timing(visual.simple_time());
-            (active, wake.filter(|_| visual.frozen_time.is_none()))
-        }
+            (visual.simple_start, visual.simple_time())
+        };
+        let (active, wake) = self.timing(time);
+        (
+            active.map(|begin| start.saturating_add(begin)),
+            wake.filter(|_| self.parent_clock || visual.frozen_time.is_none()),
+        )
     }
 
-    pub fn timing(&self, time: Tick) -> (bool, Option<Tick>) {
-        if time >= self.end {
-            return (false, None);
-        }
-        let active = time >= self.begin;
-        let next = if active { self.end } else { self.begin };
-        (active, (next != Tick::MAX).then_some(next - time))
+    fn timing(&self, time: Tick) -> (Option<Tick>, Option<Tick>) {
+        let index = self.windows.partition_point(|&(_, end)| end <= time);
+        let Some(&(begin, end)) = self.windows.get(index) else {
+            return (None, None);
+        };
+        let active = time >= begin;
+        let next = if active { end } else { begin };
+        (
+            active.then_some(begin),
+            (next != Tick::MAX).then(|| next.saturating_sub(time)),
+        )
     }
 
     pub fn geometry(&self, media: Rect, scale: f32, pointer: Option<Pos2>) -> (Rect, bool) {
@@ -421,11 +502,80 @@ mod tests {
           <anchor begin="intro.end" dur="10s" end="intro.begin+2s"/></video>"#,
         )
         .unwrap();
-        assert_eq!(list[0].timing(0), (false, Some(500)));
-        assert_eq!(list[0].timing(500), (true, Some(1000)));
-        assert_eq!(list[0].timing(1500), (false, None));
-        assert_eq!(list[1].timing(1500), (true, Some(1000)));
-        assert_eq!(list[1].timing(2500), (false, None));
+        assert_eq!(list[0].timing(0), (None, Some(500)));
+        assert_eq!(list[0].timing(500), (Some(500), Some(1000)));
+        assert_eq!(list[0].timing(1500), (None, None));
+        assert_eq!(list[1].timing(1500), (Some(1500), Some(1000)));
+        assert_eq!(list[1].timing(2500), (None, None));
+    }
+
+    #[test]
+    fn repeated_link_lengths_are_clipped_before_applying_min_max() {
+        let links = areas(
+            r#"<video>
+            <area begin="1s" dur="2s" repeatCount="1.25"/>
+            <area begin="1s" dur="2s" repeatCount="indefinite" repeatDur="3s" end="3.5s"/>
+            <area dur="1s" repeatDur="2.3s" max="2s"/>
+            <area dur="1s" repeatCount="2" end="1.5s" min="3s"/>
+            <area dur="1s" repeatCount="2" min="4s" max="1s"/>
+            <area dur="0s" repeatCount="indefinite"/>
+            <area dur="indefinite" repeatDur="3s"/>
+        </video>"#,
+        )
+        .unwrap();
+        for (link, span) in links.iter().zip([
+            (1000, 3500),
+            (1000, 3500),
+            (0, 2000),
+            (0, 3000),
+            (0, 2000),
+            (0, 0),
+            (0, 3000),
+        ]) {
+            assert_eq!(&*link.windows, &[span]);
+        }
+    }
+
+    #[test]
+    fn link_lists_follow_earlier_sibling_restarts_and_schedule_the_next_wake() {
+        let links = areas(
+            r#"<video>
+            <area id="a" begin="3s; 1s;1s; 2s" end="2s;4s" dur="2s"/>
+            <area id="b" begin="a.end-100ms" dur="50ms"/>
+            <area begin="b.begin+20ms" end="b.end"/>
+            <area begin="a.begin" dur="1500ms" restart="whenNotActive"/>
+            <area begin="a.begin" dur="1500ms" restart="never"/>
+        </video>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            &*links[0].windows,
+            &[(1000, 2000), (2000, 3000), (3000, 4000)]
+        );
+        assert_eq!(links[0].timing(2000), (Some(2000), Some(1000)));
+        assert_eq!(
+            &*links[1].windows,
+            &[(1900, 1950), (2900, 2950), (3900, 3950)]
+        );
+        assert_eq!(links[1].timing(1950), (None, Some(950)));
+        assert_eq!(
+            &*links[2].windows,
+            &[(1920, 1950), (2920, 2950), (3920, 3950)]
+        );
+        assert_eq!(&*links[3].windows, &[(1000, 2500), (3000, 4500)]);
+        assert_eq!(&*links[4].windows, &[(1000, 2500)]);
+    }
+
+    #[test]
+    fn link_timing_expansion_is_bounded_before_deduplication() {
+        let starts = (0..100)
+            .map(|i| format!("{i}ms"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let refs = vec!["a.begin"; 100].join(";");
+        let xml =
+            format!(r#"<audio><area id="a" begin="{starts}"/><area begin="{refs}"/></audio>"#);
+        assert!(areas(&xml).is_err());
     }
 
     #[test]
@@ -439,6 +589,10 @@ mod tests {
             "href='https://example.com'",
             "href='#missing' nohref='nohref'",
             "begin='other.end'",
+            "begin='1s;bad'",
+            "repeatCount='0'",
+            "repeatCount='NaN'",
+            "repeatDur='-2s'",
         ] {
             assert!(
                 areas(&format!("<img><area {attrs}/></img>")).is_err(),

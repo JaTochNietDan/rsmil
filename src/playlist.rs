@@ -3,7 +3,7 @@ mod interpolation;
 mod resources;
 mod sync;
 use crate::layout::{Layout, Region};
-use crate::timing::{Tick, Time, clock};
+use crate::timing::{DurationSpec, Tick, Time};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roxmltree::{Document, Node};
@@ -100,7 +100,7 @@ pub enum Restart {
     Never,
 }
 
-fn restart(n: Node) -> Result<Restart> {
+pub(crate) fn restart(n: Node) -> Result<Restart> {
     let parse = |value: &str| {
         Ok(match value {
             "always" => Restart::Always,
@@ -782,45 +782,13 @@ fn interval(
         "a seq child needs a nonnegative offset begin; use par for wallclock begins"
     );
     let end = timing("end")?;
-    let duration = |key| {
-        n.attribute(key)
-            .map(|v| match v.trim() {
-                "indefinite" => Ok(Tick::MAX),
-                value => clock(value),
-            })
-            .transpose()
-            .with_context(|| format!("invalid {key}"))
-    };
-    let mut dur = if n.attribute("dur") == Some("media") {
-        None
-    } else {
-        duration("dur")?
-    };
-    let bound = |key| n.attribute(key).and_then(|v| clock(v).ok());
-    let min = bound("min").unwrap_or(0);
-    let max = bound("max").filter(|m| *m > 0).unwrap_or(Tick::MAX);
-    let (min, max) = if min <= max {
-        (min, max)
-    } else {
-        (0, Tick::MAX)
-    };
-    let repeat_dur = duration("repeatDur")?;
-    let repetitions = match n.attribute("repeatCount").map(str::trim) {
-        None if repeat_dur.is_none() => Some(1.),
-        None | Some("indefinite") => None,
-        Some(value) => {
-            ensure!(
-                value.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
-                "invalid repeatCount"
-            );
-            let count = value.parse::<f64>()?;
-            ensure!(
-                count.is_finite() && count > 0.,
-                "repeatCount must be positive"
-            );
-            Some(count)
-        }
-    };
+    let DurationSpec {
+        mut dur,
+        min,
+        max,
+        repeat_dur,
+        repetitions,
+    } = DurationSpec::parse(n)?;
     if is_animation(n) && dur.is_none() {
         dur = Some(match name {
             "set" => Tick::MAX,
@@ -1265,19 +1233,19 @@ fn populate<'a, 'i>(
                 return true;
             }
             context.cued.insert(area.node, n.id());
-            cues.push(Cue {
+            cues.extend(area.windows.iter().map(|&(begin, end)| Cue {
                 node: area.node,
-                begin: area.begin,
-                end: area.end,
+                begin,
+                end,
                 wrapper: false,
-            });
+            }));
             !area.automatic
         });
         if areas.is_empty() {
             context.layout.scene.areas.remove(&n.id());
         }
     }
-    // A transparent wrapper has one begin, even if it encloses many siblings.
+    // A transparent wrapper shares one schedule across all its children.
     if let Some(link) = n
         .ancestors()
         .skip(1)
@@ -1286,14 +1254,17 @@ fn populate<'a, 'i>(
         && (link.attribute("actuate") == Some("onLoad") || crate::area::dynamic(link))
         && let std::collections::hash_map::Entry::Vacant(entry) = context.cued.entry(link.id())
     {
-        let (begin, end) = crate::area::wrapper_interval(link)?;
         entry.insert(n.id());
-        cues.push(Cue {
-            node: link.id(),
-            begin,
-            end,
-            wrapper: true,
-        });
+        cues.extend(
+            crate::area::wrapper_windows(link)?
+                .iter()
+                .map(|&(begin, end)| Cue {
+                    node: link.id(),
+                    begin,
+                    end,
+                    wrapper: true,
+                }),
+        );
     }
     cues.sort_by_key(|c| c.begin);
     timing.templates = templates;
