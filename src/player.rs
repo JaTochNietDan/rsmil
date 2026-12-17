@@ -23,6 +23,7 @@ pub trait Decoder {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
+        sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>>;
 }
@@ -349,6 +350,7 @@ impl<'a> Active<'a> {
                     clip,
                     clip_end,
                     media_type,
+                    sound,
                     region,
                     effects,
                 } => {
@@ -358,8 +360,14 @@ impl<'a> Active<'a> {
                         && self.item.end.is_none()
                     {
                         if self.item.fill != Fill::Remove {
-                            self.state =
-                                State::Media(decoder.start(src, 0, None, *media_type, visual)?);
+                            self.state = State::Media(decoder.start(
+                                src,
+                                0,
+                                None,
+                                *media_type,
+                                None,
+                                visual,
+                            )?);
                         }
                         return Ok(self.complete(self.start));
                     }
@@ -381,7 +389,7 @@ impl<'a> Active<'a> {
                     }
                     State::Media(
                         decoder
-                            .start(src, seek, *clip_end, *media_type, visual)
+                            .start(src, seek, *clip_end, *media_type, sound.clone(), visual)
                             .with_context(|| format!("opening {src}"))?,
                     )
                 }

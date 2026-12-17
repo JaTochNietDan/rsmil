@@ -1,5 +1,7 @@
 //! Resolve SMIL layout coordinates independently of the native window size.
 mod alignment;
+mod sound;
+pub use sound::Sound;
 mod animation;
 mod pan_zoom;
 use alignment::{Alignment, Points};
@@ -35,6 +37,7 @@ pub struct Region {
     bounds: Option<Rect>,
     pub z: i32,
     pub fit: Fit,
+    pub sound_db: f64,
     pub media_opacity: Option<f32>,
     pub index: usize,
     clip: Option<Rect>,
@@ -329,11 +332,11 @@ impl Layout {
         let mut roots = node
             .children()
             .filter(|c| c.is_element() && c.tag_name().name() == "root-layout");
-        let root = roots.next().context("layout requires root-layout")?;
+        let root = roots.next();
         ensure!(roots.next().is_none(), "duplicate root-layout");
         let size = vec2(
-            pixels(root.attribute("width").context("missing canvas width")?)?,
-            pixels(root.attribute("height").context("missing canvas height")?)?,
+            pixels(root.and_then(|r| r.attribute("width")).unwrap_or("960"))?,
+            pixels(root.and_then(|r| r.attribute("height")).unwrap_or("540"))?,
         );
         ensure!(size.x > 0. && size.y > 0., "invalid canvas dimensions");
         let mut result = Self::default();
@@ -343,7 +346,7 @@ impl Layout {
                 alignment: Some(Alignment::default()),
                 ..Default::default()
             },
-            background: color(root)?,
+            background: root.map(color).transpose()?.flatten(),
             ..Default::default()
         };
         let is_point = |n: &Node| {
@@ -355,7 +358,7 @@ impl Layout {
         for n in node
             .children()
             .filter(Node::is_element)
-            .filter(|n| *n != root && !is_point(n))
+            .filter(|n| Some(*n) != root && !is_point(n))
         {
             result.read_region(n, 0, 1)?;
         }
@@ -408,6 +411,11 @@ impl Layout {
             z: match n.attribute("z-index") {
                 Some("auto") | None => 0,
                 Some(v) => v.parse().context("invalid region z-index")?,
+            },
+            sound_db: if dynamic {
+                p.sound_db
+            } else {
+                sound::region_level(p.sound_db, n)?
             },
             media_opacity: if dynamic {
                 p.media_opacity

@@ -100,6 +100,7 @@ impl Decoder for Engine {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
+        sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
         if let Some(d) = &self.downloads
@@ -110,6 +111,7 @@ impl Decoder for Engine {
                 ticket,
                 engine: self.clone(),
                 media_type,
+                sound,
                 visual,
                 seek,
                 stop,
@@ -119,7 +121,7 @@ impl Decoder for Engine {
                 asset: None,
             }));
         }
-        self.open(src, seek, stop, media_type, visual)
+        self.open(src, seek, stop, media_type, sound, visual)
     }
 }
 
@@ -148,6 +150,7 @@ impl Playback for Prefetch {
 struct Pending {
     ticket: crate::downloads::Ticket,
     engine: Engine,
+    sound: Option<std::sync::Arc<crate::layout::Sound>>,
     media_type: MediaType,
     seek: Tick,
     stop: Option<Tick>,
@@ -205,6 +208,7 @@ impl Playback for Pending {
                 seek,
                 self.stop,
                 self.media_type,
+                self.sound.take(),
                 self.visual,
             )?);
             self.asset = Some(asset);
@@ -220,14 +224,13 @@ impl Engine {
         seek: Tick,
         stop: Option<Tick>,
         media_type: MediaType,
+        sound: Option<std::sync::Arc<crate::layout::Sound>>,
         visual: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
         let element = gst::ElementFactory::make("playbin3")
             .property("uri", src.as_str())
             .build()?;
-        if media_type == MediaType::Audio {
-            element.set_property_from_str("flags", "audio+soft-volume");
-        }
+        configure_audio(&element, media_type, sound, visual.simple_offset)?;
         if self.display.is_none() {
             for name in ["video-sink", "audio-sink"] {
                 let sink = gst::ElementFactory::make("fakesink")
@@ -461,6 +464,60 @@ impl Drop for Pipeline {
     }
 }
 
+fn configure_audio(
+    element: &gst::Element,
+    media_type: MediaType,
+    sound: Option<std::sync::Arc<crate::layout::Sound>>,
+    offset: Tick,
+) -> Result<()> {
+    if let Some(sound) = sound {
+        let flags = if media_type == MediaType::Audio {
+            "audio+soft-volume+force-filters"
+        } else {
+            "video+audio+text+soft-volume+buffering+deinterlace+soft-colorbalance+force-filters"
+        };
+        element.set_property_from_str("flags", flags);
+        element.set_property("audio-filter", volume_filter(sound, offset)?);
+    } else if media_type == MediaType::Audio {
+        element.set_property_from_str("flags", "audio+soft-volume");
+    }
+    Ok(())
+}
+
+// Apply changes to decoded PCM in stream time, before the audio sink queues
+// samples. No polling timer or system mixer access is needed.
+fn volume_filter(
+    sound: std::sync::Arc<crate::layout::Sound>,
+    offset: Tick,
+) -> Result<gst::Element> {
+    let filter = gst::ElementFactory::make("volume")
+        .property("volume", sound.gain(offset))
+        .build()?;
+    if sound.animated() {
+        let sink = filter.static_pad("sink").context("missing volume input")?;
+        let weak = filter.downgrade();
+        let last = std::sync::atomic::AtomicU64::new(sound.gain(offset).to_bits());
+        sink.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some(pts) = info.buffer().and_then(|b| b.pts())
+                && let Some(segment) = pad.sticky_event::<gst::event::Segment>(0)
+                && let Some(segment) = segment.segment().downcast_ref::<gst::ClockTime>()
+                && let Some(time) = segment.to_stream_time(pts)
+                && let Some(volume) = weak.upgrade()
+            {
+                let t = (time.mseconds() as Tick).saturating_sub(sound.clip).max(0);
+                let gain = sound.gain(t);
+                if last.swap(gain.to_bits(), std::sync::atomic::Ordering::Relaxed) != gain.to_bits()
+                {
+                    volume.set_property("volume", gain);
+                }
+            }
+            gst::PadProbeReturn::Ok
+        })
+        .context("installing soundLevel envelope")?;
+    }
+    Ok(filter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +530,71 @@ mod tests {
         watch_progress(&deadline, now, now).unwrap();
         assert_eq!(deadline.get(), Some(now + Duration::from_secs(1)));
         assert!(watch_progress(&deadline, earlier, now + Duration::from_secs(1)).is_err());
+    }
+    #[test]
+    fn playbin_filters_pcm_at_clip_relative_timestamps() -> Result<()> {
+        gst::init()?;
+        // One second of constant mono PCM. Only an appsink receives the samples.
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("levels.wav");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(96036u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend(96000u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(96000u32.to_le_bytes());
+        wav.extend(8192i16.to_le_bytes().repeat(48000));
+        std::fs::write(&file, wav)?;
+        let doc = roxmltree::Document::parse(
+            r#"<audio soundLevel="50%">
+            <set attributeName="soundLevel" begin="200ms" dur="200ms" to="0%"/>
+            <set attributeName="soundLevel" begin="400ms" to="200%"/>
+        </audio>"#,
+        )?;
+        let sound = crate::layout::Sound::parse(doc.root_element(), 0., 200)?.unwrap();
+        let sink = gstreamer_app::AppSink::builder()
+            .sync(false)
+            .caps(
+                &gst::Caps::builder("audio/x-raw")
+                    .field("format", "S16LE")
+                    .field("channels", 1i32)
+                    .build(),
+            )
+            .build();
+        let player = gst::ElementFactory::make("playbin3")
+            .property("uri", Url::from_file_path(file).unwrap().as_str())
+            .property("audio-sink", &sink)
+            .build()?;
+        configure_audio(&player, MediaType::Audio, Some(sound), 0)?;
+        let mut levels = Vec::new();
+        player.set_state(gst::State::Playing)?;
+        player.state(gst::ClockTime::from_seconds(3)).0?;
+        while let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_seconds(3)) {
+            let buffer = sample.buffer().unwrap();
+            let bytes = buffer.map_readable()?;
+            levels.push((
+                buffer.pts().unwrap().mseconds(),
+                i16::from_le_bytes([bytes[0], bytes[1]]),
+            ));
+        }
+        player.set_state(gst::State::Null)?;
+        assert!(levels.len() >= 5, "{levels:?}");
+        for &(time, level) in &levels {
+            assert_eq!(
+                level,
+                match time {
+                    0..400 => 4096,
+                    400..600 => 0,
+                    _ => 16384,
+                },
+                "{levels:?}"
+            );
+        }
+        assert!(levels.iter().any(|v| v.1 == 0) && levels.iter().any(|v| v.1 == 16384));
+        Ok(())
     }
 }

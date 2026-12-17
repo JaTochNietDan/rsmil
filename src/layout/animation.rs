@@ -340,7 +340,8 @@ impl Styles {
             );
             match target {
                 "panZoom" if matches!(n.tag_name().name(), "video" | "img") => continue,
-                "mediaOpacity" => styles
+                "soundLevel" if matches!(n.tag_name().name(), "video" | "audio") => continue,
+                "mediaOpacity" if !n.has_tag_name("audio") => styles
                     .opacity
                     .push(Track::parse(child, super::parse_opacity)?),
                 "color" if n.has_tag_name("brush") => {

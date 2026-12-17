@@ -62,6 +62,7 @@ impl Decoder for Fake {
         seek: Tick,
         _: Option<Tick>,
         _: playlist::MediaType,
+        _: Option<std::sync::Arc<crate::layout::Sound>>,
         _: crate::transition::Visual,
     ) -> Result<Box<dyn Playback>> {
         self.starts.borrow_mut().push((src.to_string(), seek));
@@ -1403,4 +1404,58 @@ fn nested_animation_targets_are_validated_in_context() {
     ] {
         assert!(parse(body).is_err(), "{body}");
     }
+}
+
+#[test]
+fn nested_sound_levels_accumulate_once_including_media_subregions() {
+    let xml = r#"<smil><head><layout><region soundLevel="50%"><region id="music" soundLevel="-6dB"/></region></layout></head>
+    <body><audio src="music" region="music"/><video src="spot" region="music" width="50%" soundLevel="200%"/></body></smil>"#;
+    let root = playlist::parse(xml, &Url::parse("file:///audio.smil").unwrap(), epoch()).unwrap();
+    let playlist::Kind::Seq(items) = root.kind else {
+        panic!()
+    };
+    for (item, expected) in items.iter().zip([0.2505936, 0.5011872]) {
+        let playlist::Kind::Media {
+            sound: Some(level), ..
+        } = &item.kind
+        else {
+            panic!()
+        };
+        assert!((level.gain(0) - expected).abs() < 0.000001);
+    }
+}
+
+#[test]
+fn sound_envelopes_use_their_declared_units() {
+    for (values, expected) in [
+        ("0%;100%", 0.5),
+        ("-20dB;+0dB", 0.31622777),
+        ("0%;0%", 0.),
+        ("100%;5000%", 10.),
+    ] {
+        let root=parse(&format!(r#"<video src="v"><animate attributeName="soundLevel" values="{values}" dur="2s"/></video>"#)).unwrap();
+        let playlist::Kind::Seq(items) = root.kind else {
+            panic!()
+        };
+        let playlist::Kind::Media {
+            sound: Some(level), ..
+        } = &items[0].kind
+        else {
+            panic!()
+        };
+        assert!((level.gain(1000) - expected).abs() < 0.000001);
+        assert_eq!(level.gain(2000), 1.);
+    }
+}
+
+#[test]
+fn sound_validation_rejects_invalid_units_and_unrelated_audio_children() {
+    for level in ["-1%", "100", "NaNdB", "inf%", "1e4%", "1 dB", "%"] {
+        assert!(parse(&format!(r#"<audio src="a" soundLevel="{level}"/>"#)).is_err());
+    }
+    assert!(
+        parse(r#"<audio src="a"><animate attributeName="mediaOpacity" dur="1s" to="0"/></audio>"#)
+            .is_err()
+    );
+    assert!(parse(r#"<img src="a" soundLevel="100%"/>"#).is_err());
 }

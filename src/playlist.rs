@@ -161,6 +161,7 @@ pub enum Kind {
         clip: Tick,
         clip_end: Option<Tick>,
         media_type: MediaType,
+        sound: Option<std::sync::Arc<crate::layout::Sound>>,
         region: Region,
         effects: crate::transition::Effects,
     },
@@ -688,15 +689,15 @@ fn item(
                 "regAlign",
                 "mediaAlign",
                 "panZoom",
+                "soundLevel",
                 "popName",
                 "popFileName",
                 "popTags",
             ],
         )?;
         ensure!(
-            name != "audio"
-                || (!n.has_attribute("panZoom") && n.children().all(|c| !c.is_element())),
-            "panZoom and nested content are unsupported on audio"
+            name != "audio" || !n.has_attribute("panZoom"),
+            "panZoom is unsupported on audio"
         );
         let src = media_url(n, base)?;
         let clip_time = |key| {
@@ -715,11 +716,22 @@ fn item(
             clip_end.is_none_or(|v| v > clip),
             "clipEnd must follow clipBegin"
         );
+        let region = context.layout.resolve(n)?;
+        let sound = if name == "img" {
+            ensure!(
+                !n.has_attribute("soundLevel"),
+                "soundLevel requires audio or video"
+            );
+            None
+        } else {
+            crate::layout::Sound::parse(n, region.sound_db, clip)?
+        };
         Kind::Media {
+            sound,
             src,
             clip,
             clip_end,
-            region: context.layout.resolve(n)?,
+            region,
             effects: context.transitions.resolve(n),
             media_type: match name {
                 "audio" => MediaType::Audio,
