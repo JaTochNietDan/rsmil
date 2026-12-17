@@ -212,7 +212,12 @@ fn redirected_network_playlist_resolves_relative_media_at_destination() {
     });
     let dir = tempfile::tempdir().unwrap();
     let cache = cache::Cache::at(dir.path().into(), cache::DEFAULT_CACHE_MIB).unwrap();
-    let (xml, base) = source::load(OsStr::new(&format!("{origin}/start")), &cache, false).unwrap();
+    let source::Document { xml, base, .. } = source::load(
+        OsStr::new(&format!("{origin}/start")),
+        &cache,
+        source::Mode::Start,
+    )
+    .unwrap();
     worker.join().unwrap();
     let parsed = playlist::parse(&xml, &base, epoch()).unwrap();
     let playlist::Kind::Seq(children) = parsed.kind else {
@@ -2836,4 +2841,95 @@ fn guarded_media_is_excluded_from_sequence_lookahead() {
         d.starts.borrow().as_slice(),
         &[("file:///demo/visible".into(), 0)]
     );
+}
+
+#[test]
+fn external_state_uses_xml_base_and_snapshots_data_for_replay() {
+    use source::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache::Cache::at(dir.path().join("cache"), 1).unwrap();
+    let file = dir.path().join("playlist.smil");
+    std::fs::write(
+        &file,
+        r#"<smil xmlns="http://www.w3.org/ns/SMIL" xml:base="assets/">
+        <head xml:base="data/"><state id="db" xml:base="../daily/" src="menu.xml">
+        <data xmlns=""><meal>breakfast</meal></data></state></head>
+        <body><switch><img expr="meal='lunch'" src="lunch" dur="1s"/>
+        <img expr="meal='dinner'" src="dinner" dur="1s"/>
+        <img src="breakfast" dur="1s"/></switch></body></smil>"#,
+    )
+    .unwrap();
+    let meal = |snapshot: &source::Document| {
+        let (item, _) = snapshot.parse(epoch()).unwrap();
+        let d = Fake::default();
+        assert_eq!(
+            Active::new(&item, 0, Tick::MAX).step(0, &d).unwrap(),
+            Step::Wake(1000)
+        );
+        let url = d.starts.borrow()[0].0.clone();
+        url.rsplit('/').next().unwrap().to_string()
+    };
+    let initial = source::load(file.as_os_str(), &cache, Mode::Start).unwrap();
+    assert!(initial.fallback);
+    assert_eq!(meal(&initial), "breakfast");
+    let data = dir.path().join("assets/daily/menu.xml");
+    std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+    std::fs::write(&data, "<data><meal>lunch</meal></data>").unwrap();
+    let lunch = source::load(file.as_os_str(), &cache, Mode::Refresh).unwrap();
+    assert!(!lunch.fallback);
+    assert_eq!(meal(&lunch), "lunch");
+    assert!(lunch == source::load(file.as_os_str(), &cache, Mode::Refresh).unwrap());
+    std::fs::write(&data, "<data><meal>dinner</meal></data>").unwrap();
+    let dinner = source::load(file.as_os_str(), &cache, Mode::Refresh).unwrap();
+    assert!(lunch != dinner);
+    assert_eq!(meal(&lunch), "lunch");
+    assert_eq!(meal(&dinner), "dinner");
+    for bad in [
+        "<broken>".into(),
+        "x".repeat(262145),
+        "<!DOCTYPE foo [<!ENTITY x 'y'>]><foo>&x;</foo>".into(),
+    ] {
+        std::fs::write(&data, bad).unwrap();
+        assert!(source::load(file.as_os_str(), &cache, Mode::Refresh).is_err());
+        assert_eq!(
+            meal(&source::load(file.as_os_str(), &cache, Mode::Start).unwrap()),
+            "breakfast"
+        );
+        assert_eq!(meal(&dinner), "dinner");
+    }
+}
+
+#[test]
+fn remote_state_rejects_unsafe_sources_before_io_and_ignores_payload_metadata() {
+    let base = Url::parse("https://example.org/playlist.smil").unwrap();
+    for attrs in [
+        r#"src="file:///private.xml""#,
+        r#"xml:base="file:///" src="a.xml""#,
+        r#"src="data:text/xml,hidden""#,
+        r#"src="a.xml#fragment""#,
+    ] {
+        let doc = format!(r#"<smil><head><state {attrs}><data/></state></head><body/></smil>"#);
+        assert!(
+            playlist::parse_with_state(&doc, &base, epoch(), |_| panic!("unexpected I/O")).is_err()
+        );
+    }
+    let doc = r#"<smil><head><state src="data.xml"/></head><body>
+        <setvalue ref="m:price" value="2"/>
+        <img expr="m:price=2" src="display" dur="1s"/></body></smil>"#;
+    let (item, scene) = playlist::parse_with_state(doc, &base, epoch(), |url| {
+        assert_eq!(url.as_str(), "https://example.org/data.xml");
+        Ok(Some(
+            r#"<data xmlns:m="urn:menu"><m:price>1</m:price>
+            <meta http-equiv="Refresh" content="10"/><img src="file:///private"/></data>"#
+                .into(),
+        ))
+    })
+    .unwrap();
+    assert!(item.refresh_seconds.is_none() && scene.info.title.is_empty());
+    let d = Fake::default();
+    assert_eq!(
+        Active::new(&item, 0, Tick::MAX).step(0, &d).unwrap(),
+        Step::Wake(1000)
+    );
+    assert_eq!(d.starts.borrow().len(), 1);
 }

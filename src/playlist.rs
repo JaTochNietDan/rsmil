@@ -289,6 +289,17 @@ pub fn parse_scene(
     base: &Url,
     epoch: DateTime<Utc>,
 ) -> Result<(Item, crate::layout::Scene)> {
+    parse_with_state(xml, base, epoch, |_| {
+        bail!("external state requires a source loader")
+    })
+}
+
+pub fn parse_with_state(
+    xml: &str,
+    base: &Url,
+    epoch: DateTime<Utc>,
+    mut load: impl FnMut(&Url) -> Result<Option<std::sync::Arc<str>>>,
+) -> Result<(Item, crate::layout::Scene)> {
     let doc = Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {
@@ -322,6 +333,7 @@ pub fn parse_scene(
     let mut transitions = crate::transition::Classes::default();
     let mut tests = crate::content::Tests::device();
     let mut schema = crate::state::Schema::default();
+    let mut resources = resources::Resources::new(base);
     let mut initial = None;
     for n in root.children().filter(crate::metadata::element) {
         ensure!(
@@ -341,7 +353,17 @@ pub fn parse_scene(
                     );
                     if meta.has_tag_name("state") {
                         ensure!(initial.is_none(), "duplicate state");
-                        initial = Some(Box::new(schema.read(meta)?));
+                        let data = if meta.has_attribute("src") {
+                            let url = resources.media_url(meta).context("invalid state source")?;
+                            ensure!(
+                                url.fragment().is_none(),
+                                "state source fragments are unsupported"
+                            );
+                            load(&url)?
+                        } else {
+                            None
+                        };
+                        initial = Some(Box::new(schema.read(meta, data.as_deref())?));
                         continue;
                     }
                     if meta.tag_name().name() == "customAttributes" {
@@ -421,7 +443,7 @@ pub fn parse_scene(
         timed,
         cross: false,
         schema,
-        resources: resources::Resources::new(base),
+        resources,
         epoch,
         layout: layout.unwrap_or_default(),
         transitions,

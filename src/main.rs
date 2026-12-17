@@ -95,8 +95,8 @@ fn main() -> Result<()> {
     let path = path.context(USAGE)?;
     if check {
         let cache = cache::Cache::open(cache_dir, cache_size)?;
-        let document = source::load(path.as_os_str(), &cache, false)?;
-        let (_, scene) = playlist::parse_scene(&document.0, &document.1, Utc::now())?;
+        let document = source::load(path.as_os_str(), &cache, source::Mode::Start)?;
+        let (_, scene) = document.parse(Utc::now())?;
         println!("Valid rsmil playlist");
         let summary = scene.info.summary();
         if !summary.is_empty() {
@@ -124,8 +124,16 @@ fn main() -> Result<()> {
                 stream,
                 continuous,
             )?;
-            let mut document = source::load(path.as_os_str(), &cache, retry)?;
-            let (updates, updated) = mpsc::channel::<Result<(String, url::Url)>>();
+            let mut document = source::load(
+                path.as_os_str(),
+                &cache,
+                if retry {
+                    source::Mode::Retry
+                } else {
+                    source::Mode::Start
+                },
+            )?;
+            let (updates, updated) = mpsc::channel::<Result<source::Document>>();
             let mut refresh_at = None;
             let mut refreshing = false;
             let controller = std::env::var_os("RSMIL_CONTROLLER").is_some();
@@ -141,7 +149,7 @@ fn main() -> Result<()> {
                 let (playlist, scene) = if let Some(parsed) = replay.take() {
                     parsed
                 } else {
-                    let (item, scene) = playlist::parse_scene(&document.0, &document.1, epoch)?;
+                    let (item, scene) = document.parse(epoch)?;
                     (item, Arc::new(scene))
                 };
                 let mut watch = clock_watch::Watch::new(&playlist, continuous, origin, epoch);
@@ -154,6 +162,9 @@ fn main() -> Result<()> {
                 }
                 if !ready && controller {
                     eprintln!("RSMIL_READY");
+                    if document.fallback {
+                        eprintln!("RSMIL_STATE_FALLBACK");
+                    }
                     ready = true;
                 }
                 let interval = refresh_override
@@ -170,7 +181,7 @@ fn main() -> Result<()> {
                     }
                     if let Ok(update) = updated.try_recv() {
                         refreshing = false;
-                        if controller && refresh_failed && update.is_ok() {
+                        if controller && (refresh_failed || document.fallback) && update.is_ok() {
                             eprintln!("RSMIL_READY");
                         }
                         refresh_failed = update.is_err();
@@ -199,10 +210,7 @@ fn main() -> Result<()> {
                             (path.clone(), cache.clone(), updates.clone(), tx.clone());
                         std::thread::spawn(move || {
                             let result =
-                                source::load(path.as_os_str(), &cache, true).and_then(|doc| {
-                                    playlist::parse(&doc.0, &doc.1, Utc::now())?;
-                                    Ok(doc)
-                                });
+                                source::load(path.as_os_str(), &cache, source::Mode::Refresh);
                             let _ = updates.send(result);
                             let _ = wake.try_send(());
                         });

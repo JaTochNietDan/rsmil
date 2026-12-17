@@ -31,6 +31,7 @@ pub struct Cache {
 pub enum Resource {
     Text,
     UncachedText,
+    State,
     Playlist,
     Media,
 }
@@ -77,6 +78,8 @@ impl Asset {
         Ok((xml, self.base))
     }
 }
+
+type Validate<'a> = dyn FnMut(&str, &Url) -> Result<()> + 'a;
 
 impl Cache {
     pub fn open(directory: Option<PathBuf>, size_mib: u32) -> Result<Self> {
@@ -149,7 +152,10 @@ impl Cache {
     }
 
     pub fn fetch(&self, url: &Url, kind: Resource, force: bool) -> Result<Asset> {
-        if matches!(kind, Resource::Text | Resource::UncachedText) {
+        if matches!(
+            kind,
+            Resource::Text | Resource::UncachedText | Resource::State
+        ) {
             let mut asset = if url.scheme() == "file" {
                 let path = url
                     .to_file_path()
@@ -162,7 +168,7 @@ impl Cache {
                     body: Body::Disk { path, _pin: file },
                 }
             } else {
-                self.fetch_http(url, kind, force)?
+                self.fetch_http(url, kind, force, None)?
             };
             // Read on the download worker. Release the pin before rendering.
             if let Body::Disk { _pin, .. } = &asset.body {
@@ -172,16 +178,34 @@ impl Cache {
                     text.len() as u64 <= TEXT_LIMIT,
                     "external text exceeds 256 KiB"
                 );
+                if kind == Resource::State && url.scheme() == "file" {
+                    crate::state::Schema::default()
+                        .external(&text)
+                        .context("validating local state")?;
+                }
                 asset.body = Body::Text(text);
             }
             return Ok(asset);
         }
-        self.fetch_http(url, kind, force)
+        self.fetch_http(url, kind, force, None)
     }
 
-    fn fetch_http(&self, url: &Url, kind: Resource, force: bool) -> Result<Asset> {
+    // Validate a new playlist with its external state before publishing
+    // the cache index. A cache hit still needs a separate state check.
+    pub fn playlist(&self, url: &Url, force: bool, validate: &mut Validate<'_>) -> Result<Asset> {
+        self.fetch_http(url, Resource::Playlist, force, Some(validate))
+    }
+
+    fn fetch_http(
+        &self,
+        url: &Url,
+        kind: Resource,
+        force: bool,
+        validate: Option<&mut Validate<'_>>,
+    ) -> Result<Asset> {
         let prefix = match kind {
             Resource::Playlist => "xml",
+            Resource::State => "state",
             Resource::Media => "media",
             Resource::Text | Resource::UncachedText => "text",
         };
@@ -204,6 +228,10 @@ impl Cache {
                 body: Body::Stream,
             });
         }
+        // Optional menu data must not hold the idle screen for the full
+        // video transfer timeout. Share the allowance across redirects.
+        let state_deadline =
+            (kind == Resource::State).then(|| Instant::now() + Duration::from_secs(8));
         let mut current = url.clone();
         let mut permit_storage = true;
         for _ in 0..10 {
@@ -228,6 +256,11 @@ impl Cache {
                 }
             }
             let mut get = self.agent.get(current.as_str());
+            if let Some(deadline) = state_deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ensure!(!left.is_zero(), "state request timed out");
+                get = get.timeout(left);
+            }
             for (name, value) in request.headers() {
                 get = get.set(name.as_str(), value.to_str()?);
             }
@@ -399,6 +432,7 @@ impl Cache {
             }
             let limit = match kind {
                 Resource::Playlist => XML_LIMIT,
+                Resource::State => crate::state::MAX_BYTES as u64,
                 Resource::Media => MEDIA_LIMIT,
                 Resource::Text | Resource::UncachedText => TEXT_LIMIT,
             };
@@ -413,7 +447,13 @@ impl Cache {
                     "incomplete or oversized text document"
                 );
                 let xml = String::from_utf8(bytes)?;
-                if kind == Resource::Playlist {
+                if kind == Resource::State {
+                    crate::state::Schema::default()
+                        .external(&xml)
+                        .context("validating downloaded state")?;
+                } else if let Some(validate) = validate {
+                    validate(&xml, &current).context("validating downloaded playlist")?;
+                } else if kind == Resource::Playlist {
                     crate::playlist::parse(&xml, &current, chrono::Utc::now())
                         .context("validating downloaded playlist")?;
                 }
@@ -907,6 +947,59 @@ mod tests {
                 .playback_url()
                 .unwrap(),
             first
+        );
+    }
+
+    #[test]
+    fn unchanged_playlist_still_loads_a_changed_state_source() {
+        use crate::source::{Mode, load};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), 1).unwrap();
+        let xml = r#"<smil><head><state xml:base="data/" src="menu.xml"/></head><body/></smil>"#;
+        let unchanged = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n";
+        let (url, server) = serve(vec![
+            ok("max-age=3600", xml),
+            ok("no-store", "<data>lunch</data>"),
+            unchanged.into(),
+            ok("no-store", "<data>dinner</data>"),
+        ]);
+        let source = std::ffi::OsStr::new(url.as_str());
+        let first = load(source, &cache, Mode::Start).unwrap();
+        let next = load(source, &cache, Mode::Refresh).unwrap();
+        assert!(first != next && first.xml == next.xml);
+        let requests = server.join().unwrap();
+        assert!(requests[2].contains("if-none-match: \"v1\""));
+        assert!(requests[1].starts_with("get /data/menu.xml "));
+        assert!(requests[3].starts_with("get /data/menu.xml "));
+        assert!(requests[3].contains("cache-control: no-cache"));
+    }
+
+    #[test]
+    fn state_revalidates_and_preserves_last_valid_offline_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path().into(), 1).unwrap();
+        let original = "<data><price>42</price></data>";
+        let (url, server) = serve(vec![ok("max-age=0", original), ok("max-age=0", "<broken>")]);
+        assert_eq!(
+            cache
+                .fetch(&url, Resource::State, false)
+                .unwrap()
+                .document()
+                .unwrap()
+                .0,
+            original
+        );
+        assert!(cache.fetch(&url, Resource::State, true).is_err());
+        assert!(server.join().unwrap()[1].contains("if-none-match: \"v1\""));
+        let reopened = Cache::at(dir.path().into(), 1).unwrap();
+        assert_eq!(
+            reopened
+                .fetch(&url, Resource::State, false)
+                .unwrap()
+                .document()
+                .unwrap()
+                .0,
+            original
         );
     }
 

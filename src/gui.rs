@@ -52,6 +52,7 @@ struct PlaybackStatus {
     info: crate::metadata::Info,
     visible: bool,
     loaded: bool,
+    state_fallback: bool,
     failure: Option<String>,
     media_warning: Option<std::time::Instant>,
     cache_warning: Option<std::time::Instant>,
@@ -63,8 +64,10 @@ impl PlaybackStatus {
         match line {
             "RSMIL_READY" => {
                 self.loaded = true;
+                self.state_fallback = false;
                 self.failure = None;
             }
+            "RSMIL_STATE_FALLBACK" => self.state_fallback = true,
             "RSMIL_VISIBLE" => self.visible = true,
             "RSMIL_IDLE" => self.visible = false,
             "RSMIL_STALE" => {
@@ -112,6 +115,9 @@ impl PlaybackStatus {
             {
                 return (message, true, Some(remaining));
             }
+        }
+        if self.state_fallback {
+            return ("External data unavailable · Using inline state", true, None);
         }
         let message = if !self.loaded {
             "Opening playlist…"
@@ -515,6 +521,22 @@ impl eframe::App for Window {
 mod tests {
     use super::*;
     use std::time::Instant;
+    #[test]
+    fn external_state_fallback_survives_frame_changes_and_clears_on_recovery() {
+        let mut status = PlaybackStatus::default();
+        for signal in [
+            "RSMIL_READY",
+            "RSMIL_STATE_FALLBACK",
+            "RSMIL_IDLE",
+            "RSMIL_VISIBLE",
+        ] {
+            assert!(status.receive(signal));
+        }
+        assert!(status.message(Instant::now()).0.contains("inline"));
+        status.receive("RSMIL_READY");
+        assert!(!status.message(Instant::now()).1);
+    }
+
     #[test]
     fn schedule_readiness_does_not_claim_a_frame_was_displayed() {
         let mut s = PlaybackStatus::default();

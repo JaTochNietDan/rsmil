@@ -6,7 +6,7 @@ pub use expression::Expression;
 use oxml::{Document, NodeId, NodeKind, xpath::Value};
 use roxmltree::Node;
 
-const MAX_BYTES: usize = 256 * 1024;
+pub const MAX_BYTES: usize = 256 * 1024;
 const MAX_NODES: usize = 4096;
 const MAX_DEPTH: usize = 48;
 
@@ -27,8 +27,8 @@ pub struct Schema {
 }
 
 impl Schema {
-    pub fn read(&mut self, state: Node) -> Result<Model> {
-        crate::playlist::attributes(state, &["language"])?;
+    pub fn read(&mut self, state: Node, external: Option<&str>) -> Result<Model> {
+        crate::playlist::attributes(state, &["language", "src"])?;
         ensure!(
             state
                 .attribute("language")
@@ -41,11 +41,31 @@ impl Schema {
             .attribute("id")
             .or_else(|| state.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
             .map(str::to_owned);
+        if let Some(xml) = external {
+            return self.external(xml);
+        }
         let mut roots = state.children().filter(Node::is_element);
         let Some(root) = roots.next() else {
             return Ok(Model::empty());
         };
         ensure!(roots.next().is_none(), "state needs a single XML root");
+        self.read_root(root)
+    }
+
+    pub fn external(&mut self, xml: &str) -> Result<Model> {
+        ensure!(xml.len() <= MAX_BYTES, "state exceeds 256 KiB");
+        let doc = roxmltree::Document::parse_with_options(
+            xml,
+            roxmltree::ParsingOptions {
+                nodes_limit: (MAX_NODES + 1) as u32,
+                ..Default::default()
+            },
+        )
+        .context("invalid state XML")?;
+        self.read_root(doc.root_element())
+    }
+
+    fn read_root(&mut self, root: Node) -> Result<Model> {
         ensure!(
             root.range().len() <= MAX_BYTES && root.descendants().len() <= MAX_NODES,
             "state exceeds size limit"
