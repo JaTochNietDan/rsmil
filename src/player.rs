@@ -37,6 +37,7 @@ pub(crate) enum Signal<'a> {
 }
 
 pub trait Decoder {
+    fn area_changed(&self, _node: roxmltree::NodeId, _span: crate::area::events::Span) {}
     fn continuous(&self) -> bool {
         false
     }
@@ -148,6 +149,7 @@ pub struct Active<'a> {
     transition_end: Option<Tick>,
     iteration: u64,
     sequence_cues: Option<Box<SequenceCues>>,
+    area_clocks: Vec<crate::area::events::Clock<'a>>,
     next_cue: usize,
     cue_repeats: Option<Box<Repeats>>,
     observed: Option<u64>,
@@ -233,6 +235,7 @@ impl<'a> Active<'a> {
             period: None,
             iteration: 0,
             sequence_cues: None,
+            area_clocks: Vec::new(),
             next_cue: 0,
             cue_repeats: None,
             observed: None,
@@ -351,6 +354,22 @@ impl<'a> Active<'a> {
         if now < self.start || now >= self.limit || matches!(self.state, State::Done(_)) {
             return;
         }
+        for clock in &mut self.area_clocks {
+            for &(trigger, end, offset) in &clock.plan.triggers {
+                let delta = match input {
+                    Signal::User(event) => (trigger == event).then_some(0),
+                    Signal::Automatic(batch) => batch.signals.get(&trigger).copied(),
+                };
+                if let Some(delta) = delta {
+                    clock.insert(
+                        end,
+                        now.saturating_sub(clock.origin)
+                            .saturating_add(delta)
+                            .saturating_add(offset),
+                    );
+                }
+            }
+        }
         for (end, t) in self.item.times() {
             if end
                 && let crate::timing::Time::Input(trigger, offset) = t
@@ -458,7 +477,13 @@ impl<'a> Active<'a> {
                     .as_ref()
                     .and_then(|q| q.due.peek())
                     .map(|entry| entry.0.0);
-                Step::Wake(sequence.map_or(next, |t| t.min(next)))
+                let next = sequence.map_or(next, |t| t.min(next));
+                Step::Wake(
+                    self.area_clocks
+                        .iter()
+                        .filter_map(|clock| clock.next())
+                        .fold(next, Tick::min),
+                )
             }
             other => other,
         };
@@ -576,6 +601,24 @@ impl<'a> Active<'a> {
         first.into_iter().chain(repeat).min()
     }
 
+    fn advance_link(
+        clock: &mut crate::area::events::Clock,
+        now: Tick,
+        decoder: &dyn Decoder,
+        pending: &mut Traversals,
+    ) {
+        let (activated, changed) = clock.advance(now);
+        let plan = clock.plan;
+        if activated && plan.cue {
+            pending.traverse(plan.node);
+        }
+        if plan.manual
+            && let Some(span) = changed
+        {
+            decoder.area_changed(plan.node, span);
+        }
+    }
+
     fn fire_cues(&mut self, elapsed: Tick, pending: &mut Traversals) {
         while let Some((at, index)) = self.cue_deadline() {
             if at > elapsed {
@@ -679,7 +722,19 @@ impl<'a> Active<'a> {
         }
         // Exclusive pause subtracts suspended time before reaching this point.
         // Late joins skip expired areas. Retrying a decoder never rewinds cues.
-        self.fire_cues(now.saturating_sub(self.start), pending);
+        let elapsed = now.saturating_sub(self.start);
+        if self.area_clocks.is_empty() {
+            self.area_clocks.extend(
+                self.item
+                    .event_links
+                    .iter()
+                    .map(|plan| crate::area::events::Clock::new(plan, self.start)),
+            );
+        }
+        for clock in &mut self.area_clocks {
+            Self::advance_link(clock, now, decoder, pending);
+        }
+        self.fire_cues(elapsed, pending);
         if let Some(queue) = &mut self.sequence_cues
             && let Kind::Seq(items) = &self.item.kind
         {
@@ -878,6 +933,11 @@ impl<'a> Active<'a> {
                     let entering = child.is_none();
                     if entering && let Some(link) = &item.sequence_link {
                         *link_start = Some(*cursor);
+                        if let Some(plan) = link.events.as_deref() {
+                            let mut clock = crate::area::events::Clock::new(plan, *cursor);
+                            Self::advance_link(&mut clock, now, decoder, pending);
+                            self.area_clocks.push(clock);
+                        }
                         if !link.windows.is_empty() {
                             self.sequence_cues
                                 .get_or_insert_with(Default::default)
@@ -1096,6 +1156,7 @@ impl<'a> Active<'a> {
         }
         self.iteration = iteration;
         self.sequence_cues = None;
+        self.area_clocks.clear();
         self.next_cue = 0;
         if let Some(queue) = &mut self.cue_repeats {
             queue.clear();

@@ -130,6 +130,7 @@ pub struct Cue {
 // Only the first selected child carries the wrapper's sequence syncbase.
 // The sequence owns its clock, including during gaps and child repeats.
 pub struct SequenceLink {
+    pub events: Option<Box<crate::area::events::Plan>>,
     pub node: roxmltree::NodeId,
     pub windows: crate::area::Windows,
 }
@@ -140,6 +141,7 @@ pub struct Item {
     pub guard: Option<Box<crate::state::Expression>>,
     pub publish: Option<Box<sync::Publish>>,
     pub cues: Box<[Cue]>,
+    pub event_links: Box<[crate::area::events::Plan]>,
     pub link_clock: bool,
     pub sequence_link: Option<Box<SequenceLink>>,
     pub node: roxmltree::NodeId,
@@ -457,7 +459,7 @@ pub fn parse_with_state(
     }
     let mut context = ParseContext {
         cued: Default::default(),
-        sequence_links: Default::default(),
+        scheduled_links: Default::default(),
         media_ids,
         timed,
         cross: false,
@@ -592,7 +594,7 @@ fn check_traversals(
 }
 
 struct ParseContext<'a, 'doc, 'input> {
-    sequence_links: std::collections::HashSet<roxmltree::NodeId>,
+    scheduled_links: std::collections::HashSet<roxmltree::NodeId>,
     cued: HashMap<roxmltree::NodeId, roxmltree::NodeId>,
     styles: crate::smil_text::Styles<'doc, 'input>,
     cross: bool,
@@ -833,6 +835,22 @@ fn direct_link<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     crate::content::timing_parent(n).filter(|a| a.has_tag_name("a"))
 }
 
+fn event_plan(link: Node, context: &mut ParseContext) -> Result<crate::area::events::Plan> {
+    crate::area::events::Plan::parse(link, |v| {
+        if let Some(change) = context.schema.change(v)? {
+            return Ok(change);
+        }
+        Time::scoped(
+            v,
+            context.epoch,
+            None,
+            link.id(),
+            &context.timed,
+            &context.media_ids,
+        )
+    })
+}
+
 fn populate<'a, 'i>(
     n: Node<'a, 'i>,
     context: &mut ParseContext,
@@ -862,6 +880,7 @@ fn populate<'a, 'i>(
         };
     let dynamic_url = templates.as_ref().is_some_and(|t| t.source.is_some());
     let mut cues = Vec::new();
+    let mut plans = Vec::new();
     let kind = if is_animation(n) {
         ensure!(
             n.parent_element().is_some_and(|p| p.has_tag_name("par")),
@@ -1238,6 +1257,18 @@ fn populate<'a, 'i>(
                 child,
                 targeted.remove(&c.id()).unwrap_or_default(),
             )?;
+            if concurrent
+                && !branch
+                && let Some(link) = direct_link(c)
+                && crate::area::events::uses(link)
+                && context.scheduled_links.insert(link.id())
+            {
+                let plan = event_plan(link, context)?;
+                if plan.cue {
+                    context.cued.insert(link.id(), n.id());
+                }
+                plans.push(plan);
+            }
             // Parallel links and explicitly timed exclusive links run on
             // the container clock, independent of individual child starts.
             if concurrent && child.cues.iter().any(|c| c.wrapper) {
@@ -1265,7 +1296,13 @@ fn populate<'a, 'i>(
             Kind::Seq(children)
         }
     };
-    if let Some(areas) = context.layout.scene.areas.get_mut(&n.id()) {
+    if let Some(mut areas) = context.layout.scene.areas.remove(&n.id()) {
+        for area in areas.iter().filter(|a| a.event_timed) {
+            let link = n.document().get_node(area.node).unwrap();
+            if crate::area::is_area(link) {
+                plans.push(event_plan(link, context)?);
+            }
+        }
         areas.retain(|area| {
             let link = n.document().get_node(area.node).unwrap();
             if !area.automatic && (link.has_tag_name("a") || !crate::area::dynamic(link)) {
@@ -1279,13 +1316,16 @@ fn populate<'a, 'i>(
             }));
             !area.automatic
         });
-        if areas.is_empty() {
-            context.layout.scene.areas.remove(&n.id());
+        if !areas.is_empty() {
+            context.layout.scene.areas.insert(n.id(), areas);
         }
     }
     // Conditional links own their cues so unselected branches cannot
     // resolve state templates or send automatic navigation events.
     if name == "a" {
+        if crate::area::events::uses(n) {
+            plans.push(event_plan(n, context)?);
+        }
         if n.attribute("actuate") == Some("onLoad") || crate::area::dynamic(n) {
             context.cued.insert(n.id(), n.id());
             cues.extend(crate::area::wrapper_windows(n)?.iter().map(|&window| Cue {
@@ -1302,7 +1342,7 @@ fn populate<'a, 'i>(
             .filter(|p| p.has_tag_name("seq") || p.has_tag_name("body"))
             && crate::area::timed(link)
         {
-            if context.sequence_links.insert(link.id()) {
+            if context.scheduled_links.insert(link.id()) {
                 let windows = if scheduled {
                     context.cued.insert(link.id(), parent.id());
                     crate::area::wrapper_windows(link)?
@@ -1310,11 +1350,17 @@ fn populate<'a, 'i>(
                     std::sync::Arc::from([])
                 };
                 timing.sequence_link = Some(Box::new(SequenceLink {
+                    events: if crate::area::events::uses(link) {
+                        Some(Box::new(event_plan(link, context)?))
+                    } else {
+                        None
+                    },
                     node: link.id(),
                     windows,
                 }));
             }
         } else if scheduled
+            && !crate::area::events::uses(link)
             && let std::collections::hash_map::Entry::Vacant(entry) = context.cued.entry(link.id())
         {
             entry.insert(n.id());
@@ -1332,6 +1378,7 @@ fn populate<'a, 'i>(
     cues.sort_by_key(|c| c.window.begin);
     timing.templates = templates;
     timing.cues = cues.into_boxed_slice();
+    timing.event_links = plans.into_boxed_slice();
     timing.end_sync = sync;
     timing.dur = dur;
     timing.kind = kind;
@@ -1347,6 +1394,7 @@ impl Item {
             initial: None,
             publish: None,
             cues: Box::default(),
+            event_links: Box::default(),
             link_clock: false,
             sequence_link: None,
             node,
@@ -1424,6 +1472,18 @@ impl Item {
     pub fn inputs(&self, inputs: &mut std::collections::HashSet<crate::timing::Input>) {
         if let Some(routes) = self.initial.as_ref().and_then(|m| m.links.as_ref()) {
             inputs.extend(routes.inputs());
+        }
+        for plan in self.event_links.iter().chain(
+            self.sequence_link
+                .as_ref()
+                .and_then(|link| link.events.as_deref()),
+        ) {
+            inputs.extend(
+                plan.triggers
+                    .iter()
+                    .map(|&(trigger, _, _)| trigger)
+                    .filter(|t| !matches!(t, crate::timing::Input::StateChange(_))),
+            );
         }
         for (_, time) in self.times() {
             if let Time::Input(input, _) = time

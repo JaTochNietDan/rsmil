@@ -15,6 +15,7 @@ struct Fake {
     prefetches: RefCell<Vec<Url>>,
     last_inline: Cell<Option<crate::transition::Visual>>,
     last_visual: Cell<Option<crate::transition::Visual>>,
+    event_span: Cell<Option<crate::area::events::Span>>,
     last_sound: RefCell<Option<std::sync::Arc<crate::layout::Sound>>>,
     media: RefCell<Vec<(playlist::MediaType, timing::Clip, bool)>>,
     eof: Rc<Cell<bool>>,
@@ -37,6 +38,9 @@ impl Playback for Handle {
     }
 }
 impl Decoder for Fake {
+    fn area_changed(&self, _node: roxmltree::NodeId, span: crate::area::events::Span) {
+        self.event_span.set(Some(span));
+    }
     fn continuous(&self) -> bool {
         self.signage
     }
@@ -2627,6 +2631,191 @@ fn legacy_wrapper_skips_missed_copies_and_rebinds_on_the_next_start() {
     assert_eq!(
         &*d.starts.borrow(),
         &[("file:///first".into(), 0), ("file:///second".into(), 0)]
+    );
+}
+
+#[test]
+fn invalid_event_link_inputs_fail_before_playback() {
+    for start in [
+        "missing.activateEvent",
+        "accesskey(abc)",
+        "unknown.stateChange(meal)",
+        "accesskey(q);oops",
+    ] {
+        let xml = format!(r#"<brush dur="1s"><area begin="{start}"/></brush>"#);
+        assert!(parse(&xml).is_err(), "{xml}");
+    }
+    let xml = r#"<brush dur="2s"><area id="live" begin="accesskey(k)"/><area begin="live.end+1s"/></brush>"#;
+    let error = parse(xml).err().unwrap();
+    assert!(format!("{error:#}").contains("event-driven area"));
+}
+
+#[test]
+fn event_areas_rearm_after_end_and_discard_pending_instances_on_repeat() {
+    let item=parse(r##"<par dur="3s"><brush dur="1s" repeatCount="2">
+        <area begin="accesskey(m)+100ms" end="accesskey(x)" dur="500ms" restart="whenNotActive" actuate="onLoad" href="#offer"/>
+    </brush><img id="offer" begin="indefinite" dur="50ms" src="offer"/></par>"##).unwrap();
+    let mut triggers = std::collections::HashSet::new();
+    item.inputs(&mut triggers);
+    assert!(triggers.contains(&timing::Input::Key('m')));
+    assert!(triggers.contains(&timing::Input::Key('x')));
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    for (key, at) in [
+        ('m', 100),
+        ('m', 190),
+        ('x', 300),
+        ('m', 310),
+        ('m', 950),
+        ('m', 1250),
+        ('m', 1950),
+    ] {
+        a.input(timing::Input::Key(key), at);
+        settle(&mut a, &d, at);
+        if key == 'm' && at != 100 {
+            if at == 190 {
+                settle(&mut a, &d, 200);
+            }
+            settle(&mut a, &d, at + 100);
+        }
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn event_areas_mix_fixed_starts_and_input_with_delays_and_skip_expired_joins() {
+    let item = parse(
+        r##"<par dur="3s"><audio src="song" dur="3s">
+        <area begin="100ms;accesskey(;)+200ms;2s" dur="100ms" actuate="onLoad" href="#offer"/>
+    </audio><img id="offer" src="offer" begin="indefinite" dur="50ms"/></par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 500), Step::Wake(2000));
+    a.input(timing::Input::Key(';'), 510);
+    assert_eq!(settle(&mut a, &d, 510), Step::Wake(710));
+    assert_eq!(settle(&mut a, &d, 710), Step::Wake(760));
+    assert_eq!(settle(&mut a, &d, 760), Step::Wake(2000));
+    assert_eq!(settle(&mut a, &d, 2000), Step::Wake(2050));
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn pointer_and_focus_events_update_the_visible_hotspot_in_media_time() {
+    let item=parse(r##"<par><brush id="card" begin="500ms" dur="2s">
+        <area begin="card.inBoundsEvent+200ms;card.focusInEvent" end="card.outOfBoundsEvent;card.focusOutEvent" min="300ms" max="1s" href="#offer"/>
+    </brush><img id="offer" src="offer" begin="indefinite" dur="50ms"/></par>"##).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 500);
+    let mut v = d.last_inline.get().unwrap();
+    let mut triggers = std::collections::HashSet::new();
+    item.inputs(&mut triggers);
+    assert!(triggers.contains(&timing::Input::Focus(v.node)));
+    a.input(timing::Input::Enter(v.node), 600);
+    assert_eq!(settle(&mut a, &d, 600), Step::Wake(800));
+    assert!(d.event_span.get().is_none());
+    settle(&mut a, &d, 800);
+    v.paused = Some((Pause::Show, v.started));
+    v.simple_offset = 300;
+    assert_eq!(
+        d.event_span.get().unwrap().sample(v),
+        (Some(800), Some(1000))
+    );
+    a.input(timing::Input::Leave(v.node), 850);
+    settle(&mut a, &d, 850);
+    v.simple_offset = 350;
+    assert_eq!(
+        d.event_span.get().unwrap().sample(v),
+        (Some(800), Some(250))
+    );
+    v.simple_offset = 600;
+    assert_eq!(d.event_span.get().unwrap().sample(v), (None, None));
+    a.input(timing::Input::Focus(v.node), 1300);
+    settle(&mut a, &d, 1300);
+    v.simple_offset = 800;
+    assert_eq!(
+        d.event_span.get().unwrap().sample(v),
+        (Some(1300), Some(1000))
+    );
+    v.simple_start = 2500;
+    assert_eq!(d.event_span.get().unwrap().sample(v), (None, None));
+}
+
+#[test]
+fn area_state_change_resolves_dynamic_destination_at_activation() {
+    let xml = r##"<smil><head><state id="db"><data><meal>menu</meal></data></state></head><body><par dur="2s">
+        <brush dur="2s"><area begin="db.stateChange(meal)+150ms" href="#{meal}" actuate="onLoad" dur="1s" restart="never"/></brush>
+        <setvalue ref="meal" value="'special'" begin="200ms"/>
+        <setvalue ref="meal" value="'menu'" begin="600ms"/>
+        <img id="special" src="special" begin="indefinite" dur="100ms"/>
+        <img id="menu" src="menu" begin="indefinite" dur="100ms"/>
+    </par></body></smil>"##;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(200));
+    assert_eq!(settle(&mut a, &d, 200), Step::Wake(350));
+    for at in [350, 450, 600, 750] {
+        settle(&mut a, &d, at);
+    }
+    assert_eq!(
+        d.starts.borrow().as_slice(),
+        &[("file:///special".into(), 0)]
+    );
+}
+
+#[test]
+fn event_wrappers_resolve_once_across_children_and_rearm_on_parent_repeat() {
+    for source in [
+        r##"<a begin="accesskey(g)+100ms" href="#offer" actuate="onLoad"><brush begin="500ms" dur="500ms"/><brush dur="1s"/></a>"##,
+        r##"<seq><a begin="accesskey(g)+100ms" href="#offer" actuate="onLoad"><brush dur="400ms"/><brush dur="600ms"/></a></seq>"##,
+        r##"<switch><a expr="true()" begin="accesskey(g)+100ms" href="#offer" actuate="onLoad"><brush dur="1s"/></a></switch>"##,
+        r##"<excl dur="1s"><a begin="accesskey(g)+100ms" href="#offer" actuate="onLoad"><brush begin="0" dur="1s"/></a></excl>"##,
+    ] {
+        let item=parse(&format!(r#"<par dur="1s" repeatCount="2">{source}<img id="offer" src="offer" begin="indefinite" dur="50ms"/></par>"#)).unwrap();
+        let mut inputs = std::collections::HashSet::new();
+        item.inputs(&mut inputs);
+        assert!(inputs.contains(&timing::Input::Key('g')));
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        let d = Fake::default();
+        for base in [0, 1000] {
+            settle(&mut a, &d, base);
+            a.input(timing::Input::Key('g'), base + 100);
+            assert_eq!(
+                settle(&mut a, &d, base + 100),
+                Step::Wake(base + 200),
+                "{source}"
+            );
+            assert_eq!(settle(&mut a, &d, base + 200), Step::Wake(base + 250));
+            settle(&mut a, &d, base + 600);
+        }
+        assert_eq!(d.starts.borrow().len(), 2);
+    }
+}
+
+#[test]
+fn sequence_hotspot_event_time_is_shared_after_the_first_child() {
+    let item=parse(r##"<par dur="2s"><seq><brush dur="300ms"/>
+        <a href="#offer" begin="accesskey(x)+100ms" dur="600ms"><brush dur="300ms"/><brush dur="500ms"/></a>
+        </seq><brush id="offer" begin="indefinite" dur="1s"/></par>"##).unwrap();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    settle(&mut a, &d, 0);
+    a.input(timing::Input::Key('x'), 100);
+    settle(&mut a, &d, 300);
+    assert!(d.event_span.get().is_none());
+    a.input(timing::Input::Key('x'), 400);
+    assert_eq!(settle(&mut a, &d, 400), Step::Wake(500));
+    settle(&mut a, &d, 500);
+    settle(&mut a, &d, 600);
+    let mut visual = d.last_inline.get().unwrap();
+    visual.paused = Some((Pause::Show, visual.started));
+    assert_eq!(
+        d.event_span.get().unwrap().sample(visual),
+        (Some(500), Some(500))
     );
 }
 

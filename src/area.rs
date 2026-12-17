@@ -1,4 +1,5 @@
 //! Timed spatial anchors in the media's scaled, uncropped display coordinates.
+pub mod events;
 use crate::playlist::Restart;
 use crate::timing::{DurationSpec, Point, Tick, clock, offset};
 use anyhow::{Context, Result, bail, ensure};
@@ -51,6 +52,7 @@ pub struct Area {
     pub key: Option<char>,
     pub tab: u16,
     pub automatic: bool,
+    pub event_timed: bool,
     pub windows: Windows,
     parent_clock: bool,
     shape: Shape,
@@ -93,7 +95,7 @@ impl Window {
 }
 
 pub type Windows = Arc<[Window]>;
-type Intervals<'a> = HashMap<&'a str, Windows>;
+type Intervals<'a> = HashMap<&'a str, Option<Windows>>;
 const MAX_INSTANCES: usize = 8192;
 
 fn offsets(value: &str, intervals: &Intervals, budget: &mut usize) -> Result<Vec<Tick>> {
@@ -124,7 +126,9 @@ fn offsets(value: &str, intervals: &Intervals, budget: &mut usize) -> Result<Vec
         };
         let source = intervals
             .get(id)
-            .context("area timing needs an earlier sibling")?;
+            .context("area timing needs an earlier sibling")?
+            .as_ref()
+            .context("cannot use an event-driven area as a static syncbase")?;
         for w in source.iter() {
             let base = if point == Point::Begin {
                 w.begin
@@ -265,6 +269,9 @@ fn windows(n: Node, intervals: &Intervals, budget: &mut usize) -> Result<Windows
 }
 
 pub fn wrapper_windows(n: Node) -> Result<Windows> {
+    if events::uses(n) {
+        return Ok(Arc::from([]));
+    }
     let mut budget = MAX_INSTANCES;
     windows(n, &Intervals::new(), &mut budget)
 }
@@ -313,6 +320,20 @@ pub fn validate_link(n: Node) -> Result<()> {
     Ok(())
 }
 
+fn clock_for(visual: crate::transition::Visual, parent: bool) -> (Tick, Tick) {
+    if parent {
+        (
+            visual
+                .simple_start
+                .saturating_add(visual.simple_offset)
+                .saturating_sub(visual.link_offset),
+            visual.link_offset.saturating_add(visual.elapsed()),
+        )
+    } else {
+        (visual.simple_start, visual.simple_time())
+    }
+}
+
 impl Area {
     pub fn temporal(&self) -> bool {
         self.coords.is_empty()
@@ -332,6 +353,7 @@ impl Area {
         };
         Ok(Some(Self {
             automatic: false,
+            event_timed: events::uses(n),
             node: n.id(),
             nohref: false,
             key,
@@ -373,13 +395,29 @@ impl Area {
                     "tabindex",
                 ],
             )?;
-            let windows = windows(n, &intervals, &mut budget)?;
+            let event_timed = events::uses(n);
+            let windows = if event_timed {
+                for key in ["begin", "end"] {
+                    let count = n
+                        .attribute(key)
+                        .map_or(1, |v| crate::timing::values(v).count());
+                    budget = budget
+                        .checked_sub(count)
+                        .context("too many link timing instances")?;
+                }
+                Arc::from([])
+            } else {
+                windows(n, &intervals, &mut budget)?
+            };
             if let Some(id) = n
                 .attribute("id")
                 .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")))
             {
                 ensure!(
-                    !id.is_empty() && intervals.insert(id, windows.clone()).is_none(),
+                    !id.is_empty()
+                        && intervals
+                            .insert(id, (!event_timed).then(|| windows.clone()))
+                            .is_none(),
                     "duplicate or empty area id"
                 );
             }
@@ -411,6 +449,7 @@ impl Area {
             let automatic = automatic(n)?;
             areas.push(Self {
                 automatic,
+                event_timed,
                 node: n.id(),
                 windows,
                 parent_clock: false,
@@ -426,17 +465,7 @@ impl Area {
 
     // Use the logical start for keyboard priority, independent of decoder jitter.
     pub fn sample(&self, visual: crate::transition::Visual) -> (Option<Tick>, Option<Tick>) {
-        let (start, time) = if self.parent_clock {
-            (
-                visual
-                    .simple_start
-                    .saturating_add(visual.simple_offset)
-                    .saturating_sub(visual.link_offset),
-                visual.link_offset.saturating_add(visual.elapsed()),
-            )
-        } else {
-            (visual.simple_start, visual.simple_time())
-        };
+        let (start, time) = clock_for(visual, self.parent_clock);
         let (active, wake) = self.timing(time);
         (
             active.map(|begin| start.saturating_add(begin)),

@@ -37,6 +37,7 @@ struct State {
     scene: Arc<Scene>,
     layers: Vec<Weak<Layer>>,
     router: Option<Router>,
+    event_areas: std::collections::HashMap<roxmltree::NodeId, crate::area::events::Span>,
 }
 
 struct Caption {
@@ -134,6 +135,23 @@ impl Drop for Output {
 }
 
 impl Display {
+    pub fn area_changed(&self, node: roxmltree::NodeId, span: crate::area::events::Span) {
+        self.state.lock().unwrap().event_areas.insert(node, span);
+        self.ctx.request_repaint();
+    }
+
+    fn sample_area(&self, area: &crate::area::Area, visual: Visual) -> (Option<i64>, Option<i64>) {
+        if !area.event_timed {
+            return area.sample(visual);
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .event_areas
+            .get(&area.node)
+            .map_or((None, None), |span| span.sample(visual))
+    }
+
     pub fn install(
         &self,
         scene: Arc<Scene>,
@@ -150,6 +168,7 @@ impl Display {
             run: state.run.wrapping_add(1),
             scene,
             layers: Vec::new(),
+            event_areas: Default::default(),
             router,
         };
         drop(state);
@@ -633,7 +652,7 @@ impl Presentation {
                     && let Some(areas) = self.scene.areas.get(&visual.node)
                 {
                     for area in areas.iter().rev().filter(|a| a.temporal() && !a.nohref) {
-                        let (active, wake) = area.sample(visual);
+                        let (active, wake) = self.display.sample_area(area, visual);
                         schedule(wake);
                         if let Some(at) = active {
                             hits.push(Hit::link(area, visual.region.index, at, true));
@@ -818,7 +837,7 @@ impl Presentation {
                 let mut next = None;
                 // The router searches back to front. Earlier areas win overlaps.
                 for area in areas.iter().rev() {
-                    let (active, wake) = area.sample(visual);
+                    let (active, wake) = self.display.sample_area(area, visual);
                     next = next.into_iter().chain(wake).min();
                     let Some(at) = active else { continue };
                     let (bounds, inside) = area.geometry(surface, scale, pointer);

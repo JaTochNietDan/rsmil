@@ -66,6 +66,11 @@ struct Pipeline {
 }
 
 impl Decoder for Engine {
+    fn area_changed(&self, node: roxmltree::NodeId, span: crate::area::events::Span) {
+        if let Some(display) = &self.display {
+            display.area_changed(node, span);
+        }
+    }
     fn continuous(&self) -> bool {
         self.continuous
     }
