@@ -507,7 +507,7 @@ impl Presentation {
                 continue;
             }
             let painter = ui.painter().with_clip_rect(clip);
-            let draw = visual.sample(clip);
+            let draw = visual.sample();
             if let Some(ms) = draw.wake_ms {
                 if ms == 0 {
                     ui.ctx().request_repaint();
@@ -519,6 +519,7 @@ impl Presentation {
             if let Some(color) = draw.color {
                 painter.rect_filled(rect, 0., color);
             }
+            let mut caption = None;
             for visible in draw.visible_rects(clip) {
                 let mut painter = painter.with_clip_rect(visible);
                 painter.set_opacity(draw.opacity);
@@ -537,13 +538,17 @@ impl Presentation {
                     }
                     Content::Text(text) => {
                         let (_, scale) = region.bounds(screen);
-                        text.content.paint(
-                            &painter,
-                            rect,
-                            scale,
-                            text.elapsed(visual),
-                            text.frozen.get().is_none() && visual.paused.is_none(),
-                        )
+                        let (bounds, shape) = caption.get_or_insert_with(|| {
+                            text.content.prepare(
+                                &painter,
+                                rect,
+                                scale,
+                                text.elapsed(visual),
+                                text.frozen.get().is_none() && visual.paused.is_none(),
+                            )
+                        });
+                        painter.add(shape.clone());
+                        *bounds
                     }
                 }
                 .intersect(clip);

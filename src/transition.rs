@@ -5,7 +5,7 @@ use crate::{
     timing::{Tick, clock},
 };
 use anyhow::{Context, Result, bail, ensure};
-use eframe::egui::{Color32, Rect};
+use eframe::egui::{Color32, Rect, vec2};
 use roxmltree::Node;
 use std::{collections::HashMap, time::Instant};
 
@@ -13,7 +13,8 @@ use std::{collections::HashMap, time::Instant};
 enum Effect {
     Fade(Option<Color32>),
     Bar { vertical: bool },
-    Box { right: bool, bottom: bool },
+    Box { anchor: [f32; 2] },
+    FourBox { inward: bool },
     Barn { vertical: bool },
     Iris,
 }
@@ -22,6 +23,7 @@ enum Effect {
 pub struct Transition {
     effect: Effect,
     reverse: bool,
+    grid: [u16; 2],
     pub duration: Tick,
     from: f32,
     to: f32,
@@ -52,12 +54,23 @@ impl Classes {
             ("barWipe", "" | "leftToRight" | "topToBottom") => Some(Effect::Bar {
                 vertical: subtype == "topToBottom",
             }),
-            ("boxWipe", "" | "topLeft" | "topRight" | "bottomLeft" | "bottomRight") => {
-                Some(Effect::Box {
-                    right: subtype.ends_with("Right"),
-                    bottom: subtype.starts_with("bottom"),
-                })
+            ("boxWipe", side) => {
+                let anchor = match side {
+                    "" | "topLeft" => Some([0., 0.]),
+                    "topRight" => Some([1., 0.]),
+                    "bottomLeft" => Some([0., 1.]),
+                    "bottomRight" => Some([1., 1.]),
+                    "topCenter" => Some([0.5, 0.]),
+                    "bottomCenter" => Some([0.5, 1.]),
+                    "leftCenter" => Some([0., 0.5]),
+                    "rightCenter" => Some([1., 0.5]),
+                    _ => None,
+                };
+                anchor.map(|anchor| Effect::Box { anchor })
             }
+            ("fourBoxWipe", "" | "cornersIn" | "cornersOut") => Some(Effect::FourBox {
+                inward: subtype != "cornersOut",
+            }),
             ("barnDoorWipe", "" | "vertical" | "horizontal") => Some(Effect::Barn {
                 vertical: subtype != "horizontal",
             }),
@@ -71,12 +84,35 @@ impl Classes {
             from >= 0. && to <= 1. && from <= to,
             "invalid transition progress range"
         );
-        let class = effect.map(|effect| Transition {
-            effect,
-            reverse,
-            duration,
-            from,
-            to,
+        // Collapse equivalent stripes before bounding the per-frame clip count.
+        // Excessive repetition leaves the next transIn/transOut choice available.
+        let count = |key| {
+            n.attribute(key)
+                .unwrap_or("1")
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+        };
+        let class = effect.and_then(|effect| {
+            let mut grid = [count("horzRepeat")?, count("vertRepeat")?];
+            match effect {
+                Effect::Fade(_) => grid = [1, 1],
+                Effect::Bar { vertical } => grid[usize::from(!vertical)] = 1,
+                Effect::Barn { vertical } => grid[usize::from(vertical)] = 1,
+                _ => {}
+            }
+            if grid[0].saturating_mul(grid[1]) > 64 {
+                return None;
+            }
+            Some(Transition {
+                grid,
+                effect,
+                reverse,
+                duration,
+                from,
+                to,
+            })
         });
         ensure!(
             self.0.insert(id.to_owned(), class).is_none(),
@@ -119,8 +155,10 @@ pub struct Visual {
 }
 
 pub struct Draw {
-    pub clip: Rect,
-    pub outside: bool,
+    clip: Rect,
+    grid: [u16; 2],
+    four_box: Option<bool>,
+    outside: bool,
     pub opacity: f32,
     pub color: Option<Color32>,
     pub wake_ms: Option<Tick>,
@@ -128,7 +166,31 @@ pub struct Draw {
 
 impl Draw {
     pub fn visible_rects(&self, bounds: Rect) -> impl Iterator<Item = Rect> {
-        let hole = self.clip;
+        let [cols, rows] = self.grid;
+        let quadrants = if self.four_box.is_some() { 2 } else { 1 };
+        let (cols, rows) = (cols * quadrants, rows * quadrants);
+        (0..cols * rows).flat_map(move |index| {
+            let (col, row) = (index % cols, index / cols);
+            let point =
+                |x, y| bounds.lerp_inside(vec2(x as f32 / cols as f32, y as f32 / rows as f32));
+            let cell = Rect::from_min_max(point(col, row), point(col + 1, row + 1));
+            let mut mask = self.clip;
+            if self.four_box == Some(true) {
+                // Grow from the outer corner of each quadrant.
+                let anchor = vec2((col % 2) as f32, (row % 2) as f32);
+                let min = anchor * (vec2(1., 1.) - mask.size());
+                mask = Rect::from_min_size(min.to_pos2(), mask.size());
+            }
+            let hole = Rect::from_min_max(
+                cell.min + cell.size() * mask.min.to_vec2(),
+                cell.min + cell.size() * mask.max.to_vec2(),
+            )
+            .intersect(cell);
+            self.pieces(cell, hole)
+        })
+    }
+
+    fn pieces(&self, bounds: Rect, hole: Rect) -> impl Iterator<Item = Rect> {
         let mut pieces = [Rect::NOTHING; 4];
         if self.outside {
             pieces[0] = Rect::from_x_y_ranges(bounds.x_range(), bounds.top()..=hole.top());
@@ -155,9 +217,9 @@ impl Visual {
             .as_millis() as Tick
     }
 
-    pub fn sample(self, clip: Rect) -> Draw {
+    pub fn sample(self) -> Draw {
         let elapsed = self.offset.saturating_add(self.elapsed());
-        let mut draw = self.effects.at(clip, elapsed, self.duration);
+        let mut draw = self.effects.at(elapsed, self.duration);
         draw.opacity *= self.region.media_opacity.unwrap_or(1.);
         if let Some((mode, _)) = self.paused {
             draw.wake_ms = None;
@@ -170,9 +232,11 @@ impl Visual {
 }
 
 impl Effects {
-    pub fn at(self, clip: Rect, elapsed: Tick, duration: Tick) -> Draw {
+    pub fn at(self, elapsed: Tick, duration: Tick) -> Draw {
         let mut draw = Draw {
-            clip,
+            clip: Rect::from_min_max(eframe::egui::Pos2::ZERO, eframe::egui::pos2(1., 1.)),
+            grid: [1, 1],
+            four_box: None,
             outside: false,
             opacity: 1.,
             color: None,
@@ -208,8 +272,13 @@ impl Transition {
         let fraction = (elapsed as f32 / self.duration as f32).clamp(0., 1.);
         let p = self.from + fraction * (self.to - self.from);
         if elapsed < self.duration {
-            draw.wake_ms = Some(0);
+            draw.wake_ms = Some(if self.from == self.to {
+                self.duration - elapsed
+            } else {
+                0
+            });
         }
+        draw.grid = self.grid;
         let bounds = draw.clip;
         // Reversing a geometric wipe exchanges inside and outside while the
         // aperture contracts. At exit the background is the destination.
@@ -225,23 +294,19 @@ impl Transition {
                 let axis = usize::from(vertical);
                 draw.clip.max[axis] = bounds.min[axis] + bounds.size()[axis] * extent;
             }
-            Effect::Box { right, bottom } => {
-                let size = bounds.size() * extent;
-                let mut origin = bounds.min;
-                if right {
-                    origin.x = bounds.max.x - size.x;
-                }
-                if bottom {
-                    origin.y = bounds.max.y - size.y;
-                }
-                draw.clip = Rect::from_min_size(origin, size);
+            Effect::Box { anchor } => {
+                let origin = bounds.min + vec2(anchor[0], anchor[1]) * (1. - extent);
+                draw.clip = Rect::from_min_size(origin, bounds.size() * extent);
             }
             Effect::Barn { vertical } => {
                 let mut size = bounds.size();
                 size[usize::from(!vertical)] *= extent;
                 draw.clip = Rect::from_center_size(bounds.center(), size);
             }
-            Effect::Iris => {
+            Effect::Iris | Effect::FourBox { .. } => {
+                if let Effect::FourBox { inward } = self.effect {
+                    draw.four_box = Some(inward);
+                }
                 let size = bounds.size() * extent;
                 draw.clip = Rect::from_center_size(bounds.center(), size);
             }
@@ -270,10 +335,10 @@ mod tests {
             <transition id="b" type="fade" subtype="fadeToColor" fadeColor="blue" dur="2s"/>
         </img>"#,
         );
-        assert_eq!(e.at(Rect::ZERO, 1000, 3000).opacity, 0.5);
-        assert_eq!(e.at(Rect::ZERO, 2500, 3000).opacity, 1.);
-        assert_eq!(e.at(Rect::ZERO, 2000, 6000).wake_ms, Some(2000));
-        let exit = e.at(Rect::ZERO, 5000, 6000);
+        assert_eq!(e.at(1000, 3000).opacity, 0.5);
+        assert_eq!(e.at(2500, 3000).opacity, 1.);
+        assert_eq!(e.at(2000, 6000).wake_ms, Some(2000));
+        let exit = e.at(5000, 6000);
         assert_eq!(exit.opacity, 0.5);
         assert_eq!(exit.color, Some(Color32::BLUE));
     }
@@ -287,17 +352,118 @@ mod tests {
         </img>"#,
         );
         let bounds = Rect::from_min_size(pos2(100., 50.), vec2(200., 100.));
-        let halfway = e.at(bounds, 500, 4000);
+        let halfway = e.at(500, 4000);
         let visible = halfway.visible_rects(bounds).next().unwrap();
         assert_eq!(visible.min, pos2(220., 50.));
         assert_eq!(visible.max, bounds.max);
         assert_eq!(
-            e.at(bounds, 3500, 4000)
-                .visible_rects(bounds)
-                .next()
-                .unwrap()
-                .min,
+            e.at(3500, 4000).visible_rects(bounds).next().unwrap().min,
             pos2(100., 100.)
         );
+    }
+
+    #[test]
+    fn edge_centers_and_four_box_quadrants() {
+        let bounds = Rect::from_min_size(pos2(8., 16.), vec2(80., 40.));
+        for (kind, side, origins, size) in [
+            ("boxWipe", "topCenter", vec![(28., 16.)], vec2(40., 20.)),
+            ("boxWipe", "bottomCenter", vec![(28., 36.)], vec2(40., 20.)),
+            ("boxWipe", "leftCenter", vec![(8., 26.)], vec2(40., 20.)),
+            ("boxWipe", "rightCenter", vec![(48., 26.)], vec2(40., 20.)),
+            (
+                "fourBoxWipe",
+                "cornersIn",
+                vec![(8., 16.), (68., 16.), (8., 46.), (68., 46.)],
+                vec2(20., 10.),
+            ),
+            (
+                "fourBoxWipe",
+                "cornersOut",
+                vec![(18., 21.), (58., 21.), (18., 41.), (58., 41.)],
+                vec2(20., 10.),
+            ),
+        ] {
+            let e = effects(&format!(
+                r#"<img transIn="a"><transition id="a" type="{kind}" subtype="{side}"/></img>"#
+            ));
+            let parts = e.at(500, 3000).visible_rects(bounds).collect::<Vec<_>>();
+            assert_eq!(
+                parts,
+                origins
+                    .into_iter()
+                    .map(|(x, y)| Rect::from_min_size(pos2(x, y), size))
+                    .collect::<Vec<_>>(),
+                "{side}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_masks_partition_the_region_on_entry_and_exit() {
+        let bounds = Rect::from_min_size(pos2(10., 50.), vec2(240., 120.));
+        for kind in [
+            "boxWipe",
+            "fourBoxWipe",
+            "irisWipe",
+            "barnDoorWipe",
+            "barWipe",
+        ] {
+            for direction in ["forward", "reverse"] {
+                let e = effects(&format!(
+                    r#"<img transIn="t" transOut="t"><transition id="t" type="{kind}" direction="{direction}" horzRepeat="3" vertRepeat="2"/></img>"#
+                ));
+                let enter = e.at(250, 3000);
+                let exit = e.at(2250, 3000);
+                let mut parts = enter.visible_rects(bounds).collect::<Vec<_>>();
+                let expected = match kind {
+                    "barWipe" | "barnDoorWipe" => 3,
+                    "fourBoxWipe" => 24,
+                    _ => 6,
+                };
+                if direction == "forward" {
+                    assert_eq!(parts.len(), expected);
+                }
+                parts.extend(exit.visible_rects(bounds));
+                for (i, r) in parts.iter().enumerate() {
+                    assert!(bounds.contains_rect(*r));
+                    assert!(
+                        parts[..i]
+                            .iter()
+                            .all(|other| !r.intersect(*other).is_positive())
+                    );
+                }
+                assert_eq!(parts.iter().map(Rect::area).sum::<f32>(), bounds.area());
+                assert_eq!(
+                    e.at(1500, 3000).visible_rects(bounds).collect::<Vec<_>>(),
+                    [bounds]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn excessive_wipe_repetition_uses_the_next_supported_class() {
+        let e = effects(
+            r#"<img transIn="huge;invalid;ok">
+        <transition id="huge" type="irisWipe" horzRepeat="65535" vertRepeat="65535"/>
+        <transition id="invalid" type="boxWipe" vertRepeat="0"/>
+        <transition id="ok" type="fade" horzRepeat="500" vertRepeat="500"/>
+        </img>"#,
+        );
+        let sample = e.at(500, 2000);
+        assert_eq!(sample.opacity, 0.5);
+        assert_eq!(sample.grid, [1, 1]);
+    }
+
+    #[test]
+    fn fixed_progress_sleeps_until_the_transition_boundary() {
+        let e = effects(
+            r#"<img transIn="a" transOut="a">
+            <transition id="a" type="fourBoxWipe" horzRepeat="3" vertRepeat="2" startProgress="0.5" endProgress="0.5"/>
+        </img>"#,
+        );
+        assert_eq!(e.at(250, 4000).wake_ms, Some(750));
+        assert_eq!(e.at(1000, 4000).wake_ms, Some(2000));
+        assert_eq!(e.at(3250, 4000).wake_ms, Some(750));
     }
 }

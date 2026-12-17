@@ -463,14 +463,14 @@ impl Text {
         (job, self.fragments.get(end).map(|f| f.at - elapsed))
     }
 
-    pub fn paint(
+    pub fn prepare(
         &self,
         painter: &Painter,
         bounds: Rect,
         scale: f32,
         elapsed: Tick,
         running: bool,
-    ) -> Rect {
+    ) -> (Rect, egui::Shape) {
         let (job, wake) = self.job(elapsed, bounds.width(), scale);
         if running && let Some(ms) = wake {
             painter
@@ -521,8 +521,7 @@ impl Text {
         }
         let origin = bounds.min + egui::vec2(x, y);
         let painted = galley.rect.translate(origin.to_vec2());
-        painter.galley(origin, galley, self.style.fg);
-        painted
+        (painted, egui::Shape::galley(origin, galley, self.style.fg))
     }
 }
 
@@ -642,7 +641,7 @@ mod tests {
             let output = ctx.run(Default::default(), |ctx| {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 let bounds = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 50.));
-                text.paint(&painter, bounds, 1., ms, true);
+                painter.add(text.prepare(&painter, bounds, 1., ms, true).1);
             });
             output
                 .shapes
