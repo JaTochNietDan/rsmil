@@ -1444,6 +1444,31 @@ fn populate<'a, 'i>(
 }
 
 impl Item {
+    // A known controlling child gives an upper bound for every parallel
+    // branch, including negative syncbase offsets before the group ends.
+    pub fn parallel_limit(&self, items: &[Self], base: Tick, limit: Tick) -> Tick {
+        if self.dur.is_some() || self.end.is_some() {
+            return limit;
+        }
+        let bound = |child: &Self| {
+            if child.guard.is_some()
+                || !child.extra_times.is_empty()
+                || !matches!(child.begin, Time::Offset(_))
+                || !matches!(child.end, None | Some(Time::Offset(_)))
+            {
+                return None;
+            }
+            crate::player::Active::scheduled_end(child, base, limit)
+                .filter(|end| *end > child.begin.resolve(base))
+        };
+        match self.end_sync {
+            EndSync::Child(i) => bound(&items[i]),
+            EndSync::First => items.iter().filter_map(bound).min(),
+            _ => None,
+        }
+        .unwrap_or(limit)
+    }
+
     // A structural group has no media timing of its own.
     fn group(node: roxmltree::NodeId) -> Self {
         Self {

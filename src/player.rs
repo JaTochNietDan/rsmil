@@ -500,6 +500,48 @@ impl<'a> Active<'a> {
         Ok(step)
     }
 
+    // A container can stop or repeat without stepping its children at
+    // the cutoff. Notify external dependents before releasing the subtree.
+    // The deadline is in the caller's clock. A suspended child has no
+    // running local clock with which to shorten that deadline.
+    pub(crate) fn interrupt(
+        &mut self,
+        at: Tick,
+        now: Tick,
+        delay: Option<Tick>,
+        pending: &mut Traversals,
+    ) {
+        if self.rejected || matches!(self.state, State::Done(_)) {
+            return;
+        }
+        let at = match delay {
+            Some(shift) => self
+                .boundary(true, false)
+                .map_or(at, |end| at.min(end.saturating_add(shift))),
+            None => at,
+        };
+        self.end_children(at, now, delay, pending);
+        if self.observed.is_some() {
+            self.publish(&Step::Done(at), now, pending);
+        }
+    }
+
+    fn end_children(&mut self, at: Tick, now: Tick, delay: Option<Tick>, pending: &mut Traversals) {
+        match &mut self.state {
+            State::Seq {
+                child: Some(child), ..
+            } => child.interrupt(at, now, delay, pending),
+            State::Par { children, .. } => {
+                for child in children.iter_mut().flatten() {
+                    child.interrupt(at, now, delay, pending);
+                }
+            }
+            State::Exclusive(group) => group.interrupt(at, now, delay, pending),
+            State::Priority(group) => group.interrupt(at, now, delay, pending),
+            _ => {}
+        }
+    }
+
     // Keep predictions with the source until a particular offset falls
     // due. A pause, restart or early end can move all remaining deadlines
     // without leaving stale start or end instances in other containers.
@@ -683,6 +725,9 @@ impl<'a> Active<'a> {
     ) -> Result<Step> {
         if let State::Done(t) = self.state {
             return Ok(Step::Done(t));
+        }
+        if now >= self.limit {
+            self.end_children(self.limit, now, Some(0), pending);
         }
         // Resolve before late-join arithmetic so progress, repeats and
         // syncbase listeners all use the measured panel, even on frame one.
@@ -898,19 +943,20 @@ impl<'a> Active<'a> {
                     let Kind::Par(items, order) = &self.item.kind else {
                         unreachable!()
                     };
+                    let child_limit = self.item.parallel_limit(items, self.start, self.limit);
                     if order.is_empty() {
                         State::Par {
                             children: items
                                 .iter()
-                                .map(|i| Some(Self::new(i, self.start, self.limit)))
+                                .map(|i| Some(Self::new(i, self.start, child_limit)))
                                 .collect(),
                             events: None,
                         }
                     } else {
                         let mut children: Vec<_> = items.iter().map(|_| None).collect();
                         let mut events =
-                            Box::new(events::Events::new(items, self.start, self.limit));
-                        events.bind(&mut children, items, order, now, true);
+                            Box::new(events::Events::new(items, self.start, child_limit));
+                        events.bind(&mut children, items, order, now, true, pending);
                         State::Par {
                             children,
                             events: Some(events),
@@ -1061,7 +1107,10 @@ impl<'a> Active<'a> {
                 )? {
                     Step::Wake(t) => return Ok(Step::Wake(t.min(self.limit))),
                     Step::Done(_) if fixed => return Ok(Step::Wake(self.limit)),
-                    Step::Done(t) => t,
+                    Step::Done(t) => {
+                        running.interrupt(t, now, Some(0), pending);
+                        t
+                    }
                 }
             }
             State::Priority(running) => {
@@ -1112,10 +1161,11 @@ impl<'a> Active<'a> {
                         || (!done && matches!(child.state, State::Done(_)));
                 }
                 if let Some(end) = cutoff {
+                    self.end_children(end, now, Some(0), pending);
                     return Ok(self.complete(end.max(self.start)));
                 }
                 if let Some(events) = events
-                    && (events.bind(children, items, order, now, boundaries_changed)
+                    && (events.bind(children, items, order, now, boundaries_changed, pending)
                         || events.awaits(pending))
                 {
                     return Ok(Step::Wake(now));

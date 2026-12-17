@@ -1053,6 +1053,195 @@ fn restart_delivers_end_and_begin_to_siblings_and_nested_listeners() {
 }
 
 #[test]
+fn nested_cutoff_only_ends_observed_children_once() {
+    for group in [
+        r#"<excl><seq begin="0"><par>{items}</par></seq><brush begin="1s" dur="1s"/></excl>"#,
+        r#"<seq dur="1s"><par>{items}</par></seq>"#,
+        r#"<par endsync="first"><brush dur="1s"/><par>{items}</par></par>"#,
+        r#"<par dur="1s"><excl><priorityClass peers="pause"><par begin="0">{items}</par><brush begin="500ms" dur="2s"/></priorityClass></excl></par>"#,
+    ] {
+        let group = group.replace(
+            "{items}",
+            r#"<video id="running" src="live" dur="5s"/>
+            <brush id="done" dur="200ms" fill="freeze"/>
+            <brush id="future" begin="2s" dur="1s"/>
+            <brush id="guarded" expr="false()" dur="5s"/>"#,
+        );
+        let item = parse(&format!(
+            r#"<par dur="4s">{group}
+            <img src="finished" begin="done.endEvent+50ms" dur="50ms"/>
+            <img src="alert" begin="running.endEvent+100ms" dur="50ms"/>
+            <img src="next" begin="running.end+200ms" dur="50ms"/>
+            <img src="unexpected" begin="future.endEvent;guarded.endEvent" dur="100ms"/>
+        </par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for t in [0, 200, 250, 300, 500] {
+            settle(&mut a, &d, t);
+        }
+        assert_eq!(settle(&mut a, &d, 1050), Step::Wake(1100), "{group}");
+        for t in [1100, 1150, 1200, 2000, 3000] {
+            settle(&mut a, &d, t);
+        }
+        assert_eq!(
+            d.starts
+                .borrow()
+                .iter()
+                .map(|(url, _)| url.rsplit('/').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["live", "finished", "alert", "next"],
+            "{group}"
+        );
+    }
+}
+
+#[test]
+fn controlling_child_clips_nested_media_and_negative_offsets() {
+    for sync in ["first", "stop"] {
+        let item = parse(&format!(
+            r#"<par dur="5s">
+            <par endsync="{sync}"><seq><video src="movie" id="clip" dur="8s"/></seq>
+              <brush id="stop" dur="1s"/>
+            </par>
+            <img src="countdown" begin="clip.end-250ms" dur="100ms"/>
+            <img src="after" begin="clip.end+250ms" dur="100ms"/>
+        </par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        for (at, next) in [
+            (0, 750),
+            (750, 850),
+            (850, 1000),
+            (1000, 1250),
+            (1250, 1350),
+        ] {
+            assert_eq!(settle(&mut a, &d, at), Step::Wake(next), "{sync} {at}");
+        }
+        assert_eq!(d.starts.borrow().len(), 3);
+    }
+}
+
+#[test]
+fn keypress_ending_a_sequence_updates_its_nested_syncbase() {
+    let item = parse(
+        r#"<par dur="5s">
+        <seq end="accesskey(x)"><video src="movie" id="clip" dur="4s"/></seq>
+        <img src="after" begin="clip.end+250ms" dur="100ms"/>
+    </par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    settle(&mut a, &d, 0);
+    a.input(timing::Input::Key('x'), 1000);
+    assert_eq!(settle(&mut a, &d, 1030), Step::Wake(1250));
+    assert_eq!(settle(&mut a, &d, 1250), Step::Wake(1350));
+    assert_eq!(settle(&mut a, &d, 1350), Step::Wake(5000));
+}
+
+#[test]
+fn restarting_a_group_and_repeating_it_end_each_child_iteration() {
+    for (attrs, key) in [
+        (r#"begin="0;accesskey(r)" dur="2s""#, true),
+        (r#"dur="1s" repeatCount="3""#, false),
+    ] {
+        let item = parse(&format!(
+            r#"<par dur="4s"><seq {attrs}>
+          <video id="movie" src="movie" dur="6s"/>
+        </seq><img src="caption" begin="movie.endEvent+100ms" dur="50ms"/></par>"#
+        ))
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        settle(&mut a, &d, 0);
+        if key {
+            a.input(timing::Input::Key('r'), 1000);
+        }
+        for t in [1050, 1100, 1150, 2000, 2100, 2150, 3000, 3100, 3150] {
+            settle(&mut a, &d, t);
+        }
+        assert_eq!(
+            d.starts
+                .borrow()
+                .iter()
+                .filter(|(url, _)| url.ends_with("caption"))
+                .count(),
+            if key { 2 } else { 3 },
+            "{attrs}"
+        );
+    }
+}
+
+#[test]
+fn suspended_sequence_expires_on_parent_clock_and_releases_nested_cues() {
+    let item = parse(
+        r#"<par dur="5s"><excl><priorityClass peers="pause">
+        <seq begin="0" end="2s"><video id="movie" src="movie" dur="1s"/></seq>
+        <brush begin="500ms" dur="3s"/>
+    </priorityClass></excl>
+    <img src="caption" begin="movie.endEvent+100ms" dur="50ms"/>
+    <img src="overlay" begin="movie.end+200ms" dur="50ms"/></par>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (now, next) in [
+        (0, 500),
+        (500, 2000),
+        (2050, 2100),
+        (2100, 2150),
+        (2150, 2200),
+        (2200, 2250),
+        (2250, 3500),
+    ] {
+        assert_eq!(settle(&mut a, &d, now), Step::Wake(next), "{now}");
+    }
+    assert_eq!(d.starts.borrow().len(), 3);
+}
+
+#[test]
+fn daily_window_clips_fallback_cues_to_the_scheduled_flip() {
+    use chrono::{Local, TimeZone};
+    let epoch = Local
+        .with_ymd_and_hms(2026, 12, 10, 14, 42, 59)
+        .single()
+        .unwrap()
+        .to_utc();
+    let xml = r#"<smil><body><par dur="65s"><excl>
+      <priorityClass><seq begin="wallclock(R/2026-01-01T14:43:00/P1D)" end="wallclock(R/2026-01-01T14:44:00/P1D)" repeatCount="indefinite"><video src="menu" id="menu" dur="90s"/></seq></priorityClass>
+      <priorityClass><seq repeatCount="indefinite"><video id="ad" src="ad" dur="30s"/></seq></priorityClass>
+      </excl><img src="early" begin="ad.end-200ms" dur="50ms"/>
+      <img src="caption" begin="ad.endEvent+100ms;menu.endEvent+100ms" dur="50ms"/></par></body></smil>"#;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for (t, next) in [
+        (0, 800),
+        (800, 850),
+        (850, 1000),
+        (1050, 1100),
+        (1100, 1150),
+        (1150, 61000),
+        (61040, 61100),
+        (61100, 61150),
+    ] {
+        assert_eq!(settle(&mut a, &d, t), Step::Wake(next), "{t}");
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|(url, _)| url.rsplit('/').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["ad", "early", "menu", "caption", "ad", "caption"]
+    );
+}
+
+#[test]
 fn exclusive_interruptions_and_paused_expiry_publish_end_to_other_containers() {
     for (policy, deadline) in [("stop", 1000), ("pause", 1500)] {
         let item = parse(&format!(

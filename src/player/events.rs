@@ -302,6 +302,7 @@ impl Events {
         order: &[usize],
         now: Tick,
         boundaries_changed: bool,
+        pending: &mut super::Traversals,
     ) -> bool {
         if !boundaries_changed && !self.dirty && self.next.is_none_or(|t| t > now) {
             return false;
@@ -345,7 +346,7 @@ impl Events {
                     times.begins.clear();
                     break;
                 }
-                if let Some(current) = slot.as_ref() {
+                if let Some(current) = slot.as_mut() {
                     if at <= current.anchor {
                         times.begins.pop_first();
                         continue;
@@ -382,14 +383,15 @@ impl Events {
                         && item.restart == Restart::Always
                         && !matches!(current.state, State::Done(_))
                         && (current.iteration > 0 || !matches!(current.state, State::New))
-                        && (self.sources.contains_key(&i) || item.publish.is_some())
                     {
-                        let current = slot.as_mut().unwrap();
-                        current.earliest_end = current.earliest_end.min(at);
-                        current.finish(at);
-                        changed = true;
-                        self.dirty = true;
-                        break;
+                        current.end_children(at, now, Some(0), pending);
+                        if self.sources.contains_key(&i) || item.publish.is_some() {
+                            current.earliest_end = current.earliest_end.min(at);
+                            current.finish(at);
+                            changed = true;
+                            self.dirty = true;
+                            break;
+                        }
                     }
                     if current.boundary(true, false) == Some(at) {
                         times.ends.remove(&at);

@@ -1,7 +1,7 @@
 //! Resolve references outside a sibling group after switch selection. Project
 //! deterministic boundaries into the target parent's clock. Dynamic boundaries
 //! and actual events are delivered only to live containers at runtime.
-use super::{Item, Kind, Time};
+use super::{EndSync, Item, Kind, Time};
 use crate::timing::{Event, Input, Point, Tick};
 use anyhow::{Result, ensure};
 use roxmltree::NodeId;
@@ -25,6 +25,8 @@ struct Clock {
     base: Option<Tick>,
     begin: Option<Tick>,
     end: Option<Tick>,
+    child_scope: NodeId,
+    origin: Option<Tick>,
 }
 
 #[derive(Default)]
@@ -82,11 +84,19 @@ impl Index {
                 }
             }
         }
-        let (child_scope, origin, cutoff) = if item.repetitions != Some(1.) || begin.is_none() {
-            (item.node, Some(0), item.dur.unwrap_or(Tick::MAX))
-        } else {
-            (scope, begin, end.unwrap_or(limit))
-        };
+        // The current child can be clipped before its authored duration
+        // by another branch or an event ending the container. Outside
+        // listeners then need the runtime boundary, even for fixed media.
+        let may_cut_short = matches!(item.end_sync, EndSync::First | EndSync::Child(_))
+            && item.dur.is_none()
+            && item.end.is_none()
+            || !matches!(item.end, None | Some(Time::Offset(_)));
+        let (child_scope, origin, cutoff) =
+            if item.repetitions != Some(1.) || begin.is_none() || may_cut_short {
+                (item.node, Some(0), item.dur.unwrap_or(Tick::MAX))
+            } else {
+                (scope, begin, end.unwrap_or(limit))
+            };
         match &item.kind {
             Kind::Seq(items) => {
                 let mut cursor = origin;
@@ -103,17 +113,13 @@ impl Index {
                     end = cursor.map(|t| t.max(start.saturating_add(item.min)).min(limit));
                 }
             }
-            Kind::Par(items, _) | Kind::Exclusive(items, _) => {
-                let base = if matches!(item.kind, Kind::Exclusive(..)) {
-                    None
-                } else {
-                    origin
-                };
+            Kind::Par(items, _) => {
+                let cutoff = origin.map_or(cutoff, |at| item.parallel_limit(items, at, cutoff));
                 for child in items {
-                    self.visit(child, items, child_scope, base, cutoff);
+                    self.visit(child, items, child_scope, origin, cutoff);
                 }
             }
-            Kind::Choice(items) => {
+            Kind::Choice(items) | Kind::Exclusive(items, _) => {
                 for child in items {
                     self.visit(child, items, child_scope, None, cutoff);
                 }
@@ -132,6 +138,8 @@ impl Index {
                 base,
                 begin,
                 end,
+                child_scope,
+                origin,
             },
         );
         end
@@ -206,13 +214,8 @@ impl Index {
         {
             self.resolve_time(time, target.scope, target.base);
         }
-        let (scope, base) = if item.repetitions != Some(1.) || target.begin.is_none() {
-            (item.node, Some(0))
-        } else {
-            (target.scope, target.begin)
-        };
         for plan in &mut item.event_links {
-            self.resolve_link(plan, scope, base);
+            self.resolve_link(plan, target.child_scope, target.origin);
         }
         if let Some(plan) = item
             .sequence_link

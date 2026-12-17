@@ -171,7 +171,32 @@ impl<'a> Running<'a> {
         });
         self.queue.insert(pos, entry);
     }
-    fn close(&mut self, mut current: Playing<'a>, at: Tick, now: Tick, pending: &mut Traversals) {
+    pub(super) fn interrupt(
+        &mut self,
+        at: Tick,
+        now: Tick,
+        delay: Option<Tick>,
+        pending: &mut Traversals,
+    ) {
+        if let Some(p) = &mut self.current {
+            p.child
+                .interrupt(at, now, delay.map(|d| d.saturating_add(p.delay)), pending);
+        }
+        for entry in &mut self.queue {
+            if let Some(p) = &mut entry.suspended {
+                p.child.interrupt(at, now, None, pending);
+            }
+        }
+    }
+
+    fn close(
+        &mut self,
+        mut current: Playing<'a>,
+        at: Tick,
+        now: Tick,
+        paused: bool,
+        pending: &mut Traversals,
+    ) {
         self.ended[current.index] = true;
         self.last = self.last.max(at);
         self.events.observe(
@@ -183,13 +208,16 @@ impl<'a> Running<'a> {
         );
         // Arbitration and expiration can end a child without stepping it.
         // Publish the boundary in the same clock as the enclosing excl.
+        current
+            .child
+            .end_children(at, now, (!paused).then_some(current.delay), pending);
         if current.child.item.publish.is_some() {
             current.child.publish(&Step::Done(at), now, pending);
         }
     }
     fn finish(&mut self, at: Tick, now: Tick, pending: &mut Traversals) {
         let current = self.current.take().unwrap();
-        self.close(*current, at, now, pending);
+        self.close(*current, at, now, false, pending);
     }
     fn request(
         &mut self,
@@ -262,7 +290,7 @@ impl<'a> Running<'a> {
                 if end <= cutoff {
                     let entry = self.queue.remove(i).unwrap();
                     if let Some(p) = entry.suspended {
-                        self.close(*p, end, now, pending);
+                        self.close(*p, end, now, true, pending);
                     }
                     continue;
                 }

@@ -1,6 +1,6 @@
 //! Daily signage schedules with one looping sequence per priority class.
 use crate::{
-    player::{Active, Decoder, Step},
+    player::{Active, Decoder, Step, Traversals},
     playlist::Item,
     timing::{Tick, deadline, local_datetime},
 };
@@ -76,6 +76,7 @@ impl Window {
 pub struct Running<'a> {
     selected: Option<usize>,
     iteration_start: Tick,
+    selected_until: Tick,
     child: Option<Box<Active<'a>>>,
 }
 impl<'a> Running<'a> {
@@ -88,6 +89,18 @@ impl<'a> Running<'a> {
     pub fn input(&mut self, input: crate::player::Signal, now: Tick) {
         if let Some(child) = &mut self.child {
             child.dispatch(input, now);
+        }
+    }
+
+    pub(crate) fn interrupt(
+        &mut self,
+        at: Tick,
+        now: Tick,
+        delay: Option<Tick>,
+        pending: &mut Traversals,
+    ) {
+        if let Some(child) = &mut self.child {
+            child.interrupt(at, now, delay, pending);
         }
     }
 
@@ -117,14 +130,20 @@ impl<'a> Running<'a> {
             selected = Some(index);
             break;
         }
-        if selected != self.selected {
+        if selected != self.selected || now >= self.selected_until {
+            self.interrupt(self.selected_until.min(now), now, Some(0), pending);
             self.child = None;
             self.selected = selected;
         }
+        self.selected_until = boundary;
         if let Some(index) = selected {
             let child = self.child.get_or_insert_with(|| {
                 self.iteration_start = now;
-                Box::new(Active::new(&schedule.classes[index].sequence, now, limit))
+                Box::new(Active::new(
+                    &schedule.classes[index].sequence,
+                    now,
+                    boundary,
+                ))
             });
             match child.step_inner(now, decoder, pending)? {
                 Step::Wake(t) => boundary = boundary.min(t),
