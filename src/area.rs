@@ -300,9 +300,9 @@ pub fn validate_link(n: Node) -> Result<()> {
         ensure!(
             crate::content::timing_parent(n).is_some_and(|p| matches!(
                 p.tag_name().name(),
-                "body" | "seq" | "par" | "excl" | "priorityClass"
+                "body" | "seq" | "par" | "excl" | "priorityClass" | "switch"
             )),
-            "timed links require a time container or priority class"
+            "timed links require a time container, priority class or switch"
         );
         wrapper_windows(n)?;
     }

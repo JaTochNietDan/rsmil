@@ -2,7 +2,7 @@
 //! The enclosing exclusive timeline continues to advance while it waits.
 use super::{Active, Decoder, Step, events::Events};
 use crate::{
-    playlist::{EndSync, Item, Restart},
+    playlist::{EndSync, Item, Kind, Restart},
     timing::Tick,
 };
 use anyhow::{Result, bail};
@@ -261,7 +261,7 @@ impl<'a> Running<'a> {
         let mut wake = self.limit;
         // An interval ending at the requested start no longer arbitrates
         // against that request, including after a late join.
-        for (at, index) in self.events.due(now) {
+        'requests: for (at, index) in self.events.due(now) {
             if let Some(p) = &mut self.current {
                 let scheduled = p.deadline(&mut self.events);
                 let end = p
@@ -275,6 +275,18 @@ impl<'a> Running<'a> {
                     self.expire(end);
                     self.resume(end)?;
                 }
+            }
+            // Reject an inactive branch before it can stop, pause, or
+            // displace the currently playing peer.
+            let mut candidate = &self.items[index];
+            if !pending.accepts(candidate) {
+                continue;
+            }
+            while let Kind::Choice(branches) = &candidate.kind {
+                let Some(selected) = branches.iter().find(|branch| pending.accepts(branch)) else {
+                    continue 'requests;
+                };
+                candidate = selected;
             }
             self.request(index, at)?;
         }

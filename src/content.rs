@@ -294,8 +294,12 @@ impl Tests {
             {
                 // A link is transparent to seq, par, excl and sibling syncbases.
                 // Check ancestry before descending, even across timing containers.
-                crate::area::validate_link(node)?;
-                nodes.extend(self.children(node)?);
+                if conditional_link(node) {
+                    nodes.push(node);
+                } else {
+                    crate::area::validate_link(node)?;
+                    nodes.extend(self.children(node)?);
+                }
             } else if node.tag_name().name() != "switch" {
                 nodes.push(node);
             }
@@ -308,6 +312,11 @@ pub(crate) fn timing_parent<'a, 'i>(link: Node<'a, 'i>) -> Option<Node<'a, 'i>> 
     link.ancestors()
         .skip(1)
         .find(|a| !a.has_tag_name("switch") || dynamic_switch(*a))
+}
+
+pub(crate) fn conditional_link(link: Node) -> bool {
+    link.has_attribute("expr")
+        || timing_parent(link).is_some_and(|parent| parent.has_tag_name("switch"))
 }
 
 fn dynamic_switch(node: Node) -> bool {

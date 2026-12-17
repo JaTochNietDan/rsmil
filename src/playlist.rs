@@ -664,28 +664,8 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
         classes.push(Class {
             window,
             sequence: Item {
-                templates: None,
-                guard: None,
-                initial: None,
-                publish: None,
-                cues: Box::default(),
-                link_clock: false,
-                sequence_link: None,
-                node: seq.id(),
-                restart: Restart::Always,
-                fill: Fill::Remove,
-                end_sync: EndSync::Last,
-                min: 0,
-                max: Tick::MAX,
-                begin: Time::Offset(0),
-                end: None,
-                extra_times: Box::default(),
-                dur: None,
-                legacy_repeat: false,
-                repetitions: Some(1.),
-                repeat_dur: None,
-                refresh_seconds: None,
                 kind: Kind::Seq(children),
+                ..Item::group(seq.id())
             },
         });
     }
@@ -753,6 +733,16 @@ fn interval(
     sequential: bool,
     siblings: Option<&HashMap<&str, usize>>,
 ) -> Result<Item> {
+    // A link selected at runtime needs one guarded branch. Its begin,
+    // duration and repeats affect only link activity, never child media.
+    if n.has_tag_name("a") {
+        crate::area::validate_link(n)?;
+        return Ok(Item {
+            guard: context.schema.guard(n),
+            fill: Fill::Freeze,
+            ..Item::group(n.id())
+        });
+    }
     let epoch = context.epoch;
     let name = n.tag_name().name();
     let mut extra_times = Vec::new();
@@ -815,20 +805,11 @@ fn interval(
         });
     }
     Ok(Item {
-        templates: None,
         guard: context.schema.guard(n),
-        initial: None,
-        publish: None,
-        cues: Box::default(),
-        link_clock: false,
-        sequence_link: None,
-        node: n.id(),
         restart: restart(n)?,
         min,
         max,
         fill: fill_behavior(n)?,
-        end_sync: EndSync::Last,
-        refresh_seconds: None,
         begin,
         end,
         extra_times: extra_times.into_boxed_slice(),
@@ -836,7 +817,7 @@ fn interval(
         legacy_repeat: legacy.is_some(),
         repetitions,
         repeat_dur,
-        kind: Kind::Seq(Vec::new()),
+        ..Item::group(n.id())
     })
 }
 
@@ -1139,22 +1120,34 @@ fn populate<'a, 'i>(
         attributes(n, &["begin", "end", "dur"])?;
         priority_schedule(n, context, depth)?
     } else {
-        ensure!(
-            matches!(name, "body" | "seq" | "par" | "excl"),
-            "unsupported element <{name}>"
-        );
-        attributes(
-            n,
-            &[
-                "begin",
-                "end",
-                "dur",
-                "repeat",
-                "repeatCount",
-                "repeatDur",
-                "endsync",
-            ],
-        )?;
+        let branch = name == "a";
+        let name = if branch {
+            // A switch does not change the time container of a link's
+            // children. Keep their order, offsets and sibling syncbases.
+            n.ancestors()
+                .skip(1)
+                .map(|a| a.tag_name().name())
+                .find(|name| matches!(*name, "seq" | "body" | "par" | "excl"))
+                .context("missing link time container")?
+        } else {
+            ensure!(
+                matches!(name, "body" | "seq" | "par" | "excl"),
+                "unsupported element <{name}>"
+            );
+            attributes(
+                n,
+                &[
+                    "begin",
+                    "end",
+                    "dur",
+                    "repeat",
+                    "repeatCount",
+                    "repeatDur",
+                    "endsync",
+                ],
+            )?;
+            name
+        };
         let mut selected = context.tests.children(n)?;
         let mut policies = Vec::new();
         let concurrent = matches!(name, "par" | "excl");
@@ -1205,7 +1198,10 @@ fn populate<'a, 'i>(
                 "unexpected child of <{name}>"
             );
             let mut child = interval(c, context, !concurrent, concurrent.then_some(&ids))?;
-            if name == "excl" && !c.has_attribute("begin") {
+            if name == "excl"
+                && !c.has_attribute("begin")
+                && !matches!(c.tag_name().name(), "switch" | "a")
+            {
                 child.begin = Time::Indefinite;
             }
             children.push(child);
@@ -1227,12 +1223,13 @@ fn populate<'a, 'i>(
         } else {
             HashMap::new()
         };
-        timing.link_clock = concurrent
-            && selected
-                .iter()
-                .copied()
-                .filter_map(direct_link)
-                .any(crate::area::timed);
+        timing.link_clock = (branch && crate::area::timed(n))
+            || concurrent
+                && selected
+                    .iter()
+                    .copied()
+                    .filter_map(direct_link)
+                    .any(crate::area::timed);
         for (c, child) in selected.into_iter().zip(&mut children) {
             populate(
                 c,
@@ -1286,8 +1283,20 @@ fn populate<'a, 'i>(
             context.layout.scene.areas.remove(&n.id());
         }
     }
-    // A transparent wrapper shares one schedule across all its children.
-    if let Some(link) = direct_link(n) {
+    // Conditional links own their cues so unselected branches cannot
+    // resolve state templates or send automatic navigation events.
+    if name == "a" {
+        if n.attribute("actuate") == Some("onLoad") || crate::area::dynamic(n) {
+            context.cued.insert(n.id(), n.id());
+            cues.extend(crate::area::wrapper_windows(n)?.iter().map(|&window| Cue {
+                node: n.id(),
+                window,
+                wrapper: false,
+            }));
+        }
+    } else if let Some(link) = direct_link(n)
+        && !crate::content::conditional_link(link)
+    {
         let scheduled = link.attribute("actuate") == Some("onLoad") || crate::area::dynamic(link);
         if let Some(parent) = crate::content::timing_parent(link)
             .filter(|p| p.has_tag_name("seq") || p.has_tag_name("body"))
@@ -1330,6 +1339,34 @@ fn populate<'a, 'i>(
 }
 
 impl Item {
+    // A structural group has no media timing of its own.
+    fn group(node: roxmltree::NodeId) -> Self {
+        Self {
+            templates: None,
+            guard: None,
+            initial: None,
+            publish: None,
+            cues: Box::default(),
+            link_clock: false,
+            sequence_link: None,
+            node,
+            restart: Restart::Always,
+            fill: Fill::Remove,
+            end_sync: EndSync::Last,
+            min: 0,
+            max: Tick::MAX,
+            begin: Time::Offset(0),
+            end: None,
+            extra_times: Box::default(),
+            dur: None,
+            legacy_repeat: false,
+            repetitions: Some(1.),
+            repeat_dur: None,
+            refresh_seconds: None,
+            kind: Kind::Seq(Vec::new()),
+        }
+    }
+
     pub fn repeat_delay(&self) -> Tick {
         match self.begin {
             Time::Offset(v) if self.legacy_repeat => v.max(0),

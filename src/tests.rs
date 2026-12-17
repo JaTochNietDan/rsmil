@@ -2631,6 +2631,127 @@ fn legacy_wrapper_skips_missed_copies_and_rebinds_on_the_next_start() {
 }
 
 #[test]
+fn conditional_links_select_one_schedule_per_iteration_and_keep_child_durations() {
+    let xml = r##"<smil><head><state><data><count>0</count></data></state></head>
+        <body><par dur="3s"><seq repeatCount="2">
+          <setvalue ref="count" value="count + 1"/>
+          <switch>
+            <a expr="count=1" href="#first" actuate="onLoad" begin="100ms;700ms" dur="50ms">
+              <brush begin="200ms" dur="400ms"/><brush dur="400ms"/>
+            </a>
+            <a href="#second" actuate="onLoad" begin="300ms" dur="100ms"><brush dur="1s"/></a>
+            <a href="#bad" actuate="onLoad"><img src="bad" dur="9s"/></a>
+          </switch>
+        </seq>
+        <img id="first" begin="indefinite" dur="50ms" src="first"/>
+        <img id="second" begin="indefinite" dur="50ms" src="second"/>
+        <img id="bad" begin="indefinite" dur="50ms" src="bad"/>
+        </par></body></smil>"##;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let mut active = Active::new(&item, 0, Tick::MAX);
+    let d = Fake::default();
+    for (now, next) in [
+        (0, 100),
+        (100, 150),
+        (150, 200),
+        (200, 600),
+        (600, 700),
+        (700, 750),
+        (750, 1000),
+        (1000, 1300),
+        (1300, 1350),
+        (1350, 2000),
+    ] {
+        assert_eq!(settle(&mut active, &d, now), Step::Wake(next), "at {now}");
+    }
+    assert_eq!(
+        d.starts.borrow().as_slice(),
+        &[
+            ("file:///first".into(), 0),
+            ("file:///first".into(), 0),
+            ("file:///second".into(), 0)
+        ]
+    );
+}
+
+#[test]
+fn conditional_link_keeps_parallel_media_and_local_syncbases_on_one_clock() {
+    let xml = r##"<smil><body><par dur="3s">
+        <switch>
+          <brush expr="false()" dur="2s"/>
+          <a href="#offer" begin="200ms" dur="700ms" accesskey="x">
+            <img src="first" id="first" dur="400ms"/>
+            <img src="second" begin="first.end" dur="600ms"/>
+            <brush begin="100ms" dur="1s"/>
+          </a>
+        </switch>
+        <img id="offer" begin="indefinite" dur="200ms" src="offer"/>
+    </par></body></smil>"##;
+    let (item, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 0), Step::Wake(100));
+    let link = scene.areas[&d.last_visual.get().unwrap().node][0].node;
+    assert_eq!(settle(&mut a, &d, 100), Step::Wake(400));
+    assert_eq!(d.last_inline.get().unwrap().link_offset, 100);
+    assert_eq!(settle(&mut a, &d, 400), Step::Wake(1000));
+    let mut visual = d.last_visual.get().unwrap();
+    visual.paused = Some((Pause::Show, visual.started));
+    let area = &scene.areas[&visual.node][0];
+    assert_eq!(area.node, link);
+    assert_eq!(area.sample(visual), (Some(200), Some(500)));
+    a.input(timing::Input::Activate(link), 400);
+    assert_eq!(settle(&mut a, &d, 400), Step::Wake(600));
+    assert_eq!(d.starts.borrow()[2].0, "file:///offer");
+}
+
+#[test]
+fn excluded_link_branches_do_not_interrupt_exclusive_playback() {
+    for branch in [
+        r##"<switch><a expr="false()" href="#offer" begin="100ms" actuate="onLoad"><brush begin="0" dur="1s"/></a></switch>"##,
+        r##"<a expr="false()" href="#offer" begin="100ms" actuate="onLoad"><brush begin="0" dur="1s"/></a>"##,
+    ] {
+        let item=parse(&format!(r#"<par dur="3s"><excl><video begin="0" src="main" dur="2s"/>{branch}</excl><img id="offer" begin="indefinite" src="offer" dur="1s"/></par>"#)).unwrap();
+        let d = Fake::default();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        assert_eq!(settle(&mut active, &d, 0), Step::Wake(2000));
+        assert_eq!(
+            d.starts.borrow().as_slice(),
+            &[("file:///demo/main".into(), 0)]
+        );
+    }
+}
+
+#[test]
+fn conditional_links_validate_wrappers_and_do_not_activate_hidden_children() {
+    for source in [
+        r##"<a href="#offer" expr="false()" actuate="onLoad"><img src="hidden" dur="1s"/></a>"##,
+        r##"<switch><a href="#offer" expr="false()" actuate="onLoad"><img src="hidden" dur="1s"/></a></switch>"##,
+        r##"<switch><a expr="true()" systemRequired="bogus" href="#missing" actuate="onLoad"><img src="hidden" dur="1s"/></a><brush dur="1s"/></switch>"##,
+    ] {
+        let item=parse(&format!(r#"<par dur="2s">{source}<img id="offer" src="offer" begin="indefinite" dur="300ms"/></par>"#)).unwrap();
+        let mut active = Active::new(&item, 0, Tick::MAX);
+        let d = Fake::default();
+        settle(&mut active, &d, 0);
+        assert!(d.starts.borrow().is_empty());
+    }
+    for source in [
+        r#"<a expr="true()"><brush/></a>"#,
+        r##"<a href="#offer" expr="true()" begin="bad"><brush/></a>"##,
+        r##"<a href="#offer" expr="true()"><a href="#offer"><brush/></a></a>"##,
+        r##"<a href="#offer" expr="true()" actuate="invalid"><brush/></a>"##,
+    ] {
+        assert!(
+            parse(&format!(
+                r#"<par><switch>{source}</switch><brush id="offer" begin="indefinite"/></par>"#
+            ))
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn timed_sequence_link_shares_one_cursor_across_delays_repeats_and_switches() {
     let xml = r##"<smil><body><par dur="6s">
       <seq dur="3s" repeatCount="2"><brush dur="500ms"/>
