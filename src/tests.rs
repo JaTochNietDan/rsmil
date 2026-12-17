@@ -2563,6 +2563,74 @@ fn scheduled_link_restarts_fire_once_per_interval_across_late_joins() {
 }
 
 #[test]
+fn legacy_link_copies_merge_with_one_shot_cues_and_reset_with_parent() {
+    let item = parse(
+        r##"<par dur="1500ms" repeatCount="2">
+      <brush dur="1500ms">
+        <area href="#a" begin="100ms" end="400ms" repeat="indefinite" actuate="onLoad"/>
+        <area href="#b" begin="200ms" dur="300ms" repeat="2" actuate="onLoad"/>
+        <area href="#c" begin="600ms" actuate="onLoad"/>
+      </brush>
+      <img id="a" src="a" begin="indefinite" dur="20ms"/>
+      <img id="b" src="b" begin="indefinite" dur="20ms"/>
+      <img id="c" src="c" begin="indefinite" dur="20ms"/>
+    </par>"##,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for base in [0, 1500] {
+        assert_eq!(settle(&mut a, &d, base), Step::Wake(base + 100));
+        for (time, file, next) in [
+            (100, "a", 200),
+            (200, "b", 500),
+            (500, "a", 600),
+            (600, "c", 700),
+            (700, "b", 900),
+            (900, "a", 1300),
+            (1300, "a", 1500),
+        ] {
+            assert_eq!(
+                settle(&mut a, &d, base + time),
+                Step::Wake(base + time + 20)
+            );
+            assert!(d.starts.borrow().last().unwrap().0.ends_with(file));
+            assert_eq!(
+                settle(&mut a, &d, base + time + 20),
+                Step::Wake(base + next)
+            );
+        }
+    }
+    assert_eq!(settle(&mut a, &d, 3000), Step::Done(3000));
+    assert_eq!(d.starts.borrow().len(), 14);
+}
+
+#[test]
+fn legacy_wrapper_skips_missed_copies_and_rebinds_on_the_next_start() {
+    let xml = r##"<smil><head><state><data><pick>a</pick></data></state></head>
+      <body><par dur="indefinite">
+        <a href="#{pick}" begin="200ms" dur="800ms" repeat="indefinite" actuate="onLoad">
+          <brush dur="indefinite"/><brush dur="indefinite"/>
+        </a>
+        <setvalue ref="pick" value="'b'" begin="86400.7s"/>
+        <img id="a" src="first" begin="indefinite" dur="50ms"/>
+        <img id="b" src="second" begin="indefinite" dur="50ms"/>
+      </par></body></smil>"##;
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(settle(&mut a, &d, 86_400_100), Step::Wake(86_400_200));
+    assert!(d.starts.borrow().is_empty());
+    assert_eq!(settle(&mut a, &d, 86_400_300), Step::Wake(86_400_350));
+    assert_eq!(settle(&mut a, &d, 86_400_700), Step::Wake(86_401_200));
+    assert_eq!(settle(&mut a, &d, 86_401_200), Step::Wake(86_401_250));
+    assert_eq!(
+        &*d.starts.borrow(),
+        &[("file:///first".into(), 0), ("file:///second".into(), 0)]
+    );
+}
+
+#[test]
 fn timed_wrapper_rejects_unsupported_clocks_and_parents() {
     for body in [
         r##"<a href="#x" begin="1s"><brush/></a>"##,

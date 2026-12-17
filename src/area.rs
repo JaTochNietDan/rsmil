@@ -1,6 +1,6 @@
 //! Timed spatial anchors in the media's scaled, uncropped display coordinates.
 use crate::playlist::Restart;
-use crate::timing::{DurationSpec, Tick, clock};
+use crate::timing::{DurationSpec, Point, Tick, clock, offset};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Pos2, Rect, Vec2, vec2};
 use roxmltree::{Node, NodeId};
@@ -61,7 +61,38 @@ pub fn is_area(n: Node) -> bool {
     n.has_tag_name("area") || n.has_tag_name("anchor")
 }
 
-pub type Windows = Arc<[(Tick, Tick)]>;
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub begin: Tick,
+    end: Tick,
+    span: Tick,
+    cycle: Tick,
+}
+
+impl Window {
+    /// Current copy's begin and the next scheduled begin, in parent time.
+    /// Skip expired copies in constant time even after a long suspension.
+    pub fn starts(self, time: Tick) -> (Option<Tick>, Option<Tick>) {
+        if time >= self.end || self.span == 0 {
+            return (None, None);
+        }
+        if time < self.begin {
+            return (None, Some(self.begin));
+        }
+        if self.cycle == Tick::MAX {
+            return (Some(self.begin), None);
+        }
+        let phase = time.saturating_sub(self.begin) % self.cycle;
+        let start = time - phase;
+        let next = start.saturating_add(self.cycle);
+        (
+            (phase < self.span).then_some(start),
+            (next < self.end).then_some(next),
+        )
+    }
+}
+
+pub type Windows = Arc<[Window]>;
 type Intervals<'a> = HashMap<&'a str, Windows>;
 const MAX_INSTANCES: usize = 8192;
 
@@ -74,39 +105,36 @@ fn offsets(value: &str, intervals: &Intervals, budget: &mut usize) -> Result<Vec
         times.push(time);
         Ok(())
     };
-    'values: for v in crate::timing::values(value).map(str::trim) {
-        for marker in [".begin", ".end"] {
-            let Some((id, tail)) = v.rsplit_once(marker) else {
-                continue;
-            };
-            let source = intervals
-                .get(id)
-                .context("area timing needs an earlier sibling")?;
-            let tail = tail.trim();
-            let delta = if tail.is_empty() {
-                0
-            } else {
-                ensure!(tail.starts_with(['+', '-']), "invalid area timing offset");
-                let amount = clock(tail[1..].trim())?;
-                if tail.starts_with('-') {
-                    -amount
-                } else {
-                    amount
-                }
-            };
-            for &(begin, end) in source.iter() {
-                let base = if marker == ".begin" { begin } else { end };
-                if base != Tick::MAX {
-                    insert(base.saturating_add(delta))?;
-                }
-            }
-            continue 'values;
-        }
-        insert(if v == "indefinite" {
-            Tick::MAX
+    for v in crate::timing::values(value).map(str::trim) {
+        let (id, point, delta) = if v.starts_with("id(") {
+            crate::timing::legacy_syncbase(v)?
+        } else if let Some((id, tail)) = v.rsplit_once(".begin") {
+            (id, Point::Begin, offset(tail)?)
+        } else if let Some((id, tail)) = v.rsplit_once(".end") {
+            (id, Point::End, offset(tail)?)
         } else {
-            clock(v)?
-        })?;
+            insert(if v == "indefinite" {
+                Tick::MAX
+            } else if v.starts_with(['+', '-']) {
+                offset(v)?
+            } else {
+                clock(v)?
+            })?;
+            continue;
+        };
+        let source = intervals
+            .get(id)
+            .context("area timing needs an earlier sibling")?;
+        for w in source.iter() {
+            let base = if point == Point::Begin {
+                w.begin
+            } else {
+                w.end
+            };
+            if base != Tick::MAX {
+                insert(base.saturating_add(delta))?;
+            }
+        }
     }
     times.sort_unstable();
     times.dedup();
@@ -163,6 +191,7 @@ pub fn timed(n: Node) -> bool {
         "end",
         "min",
         "max",
+        "repeat",
         "repeatCount",
         "repeatDur",
     ]
@@ -170,8 +199,8 @@ pub fn timed(n: Node) -> bool {
     .any(|key| n.has_attribute(*key))
 }
 
-// Compile scheduled intervals once. Repeat iterations extend one activation,
-// whereas a new begin can restart it and re-evaluate a dynamic destination.
+// Modern repeatCount and repeatDur extend a single activation. Legacy
+// repeat creates distinct copies and includes the original start delay.
 fn windows(n: Node, intervals: &Intervals, budget: &mut usize) -> Result<Windows> {
     let starts = offsets(n.attribute("begin").unwrap_or("0"), intervals, budget)?;
     let ends = offsets(
@@ -181,10 +210,16 @@ fn windows(n: Node, intervals: &Intervals, budget: &mut usize) -> Result<Windows
     )?;
     let duration = DurationSpec::parse(n)?;
     let restart = crate::playlist::restart(n)?;
-    let mut result: Vec<(Tick, Tick)> = Vec::new();
+    let legacy = crate::timing::legacy_repeat(n)?;
+    let delay = n
+        .attribute("begin")
+        .and_then(|v| clock(v.trim().trim_start_matches('+')).ok())
+        .unwrap_or(0);
+    let mut result: Vec<Window> = Vec::new();
     let mut ends = ends.into_iter().peekable();
     for begin in starts.into_iter().take_while(|&t| t < Tick::MAX) {
-        if let Some((_, previous)) = result.last_mut() {
+        if let Some(last) = result.last_mut() {
+            let previous = &mut last.end;
             match restart {
                 Restart::Never => break,
                 Restart::WhenNotActive if begin < *previous => continue,
@@ -205,14 +240,26 @@ fn windows(n: Node, intervals: &Intervals, budget: &mut usize) -> Result<Windows
             end.saturating_sub(begin)
         };
         let span = duration.link_span(available);
-        result.push((
+        let (total, cycle) = match legacy {
+            Some(copies) if span > 0 && span < Tick::MAX => {
+                let total = copies.map_or(Tick::MAX, |count| {
+                    crate::timing::legacy_span(span, delay, count)
+                });
+                (total, span.saturating_add(delay))
+            }
+            _ => (span, Tick::MAX),
+        };
+        let end = if total == Tick::MAX {
+            Tick::MAX
+        } else {
+            begin.saturating_add(total)
+        };
+        result.push(Window {
             begin,
-            if span == Tick::MAX {
-                Tick::MAX
-            } else {
-                begin.saturating_add(span)
-            },
-        ));
+            end,
+            span,
+            cycle,
+        });
     }
     Ok(result.into())
 }
@@ -234,6 +281,7 @@ pub fn validate_link(n: Node) -> Result<()> {
             "actuate",
             "begin",
             "dur",
+            "repeat",
             "repeatCount",
             "repeatDur",
             "end",
@@ -308,6 +356,7 @@ impl Area {
                     "begin",
                     "end",
                     "dur",
+                    "repeat",
                     "repeatCount",
                     "repeatDur",
                     "shape",
@@ -393,15 +442,26 @@ impl Area {
     }
 
     fn timing(&self, time: Tick) -> (Option<Tick>, Option<Tick>) {
-        let index = self.windows.partition_point(|&(_, end)| end <= time);
-        let Some(&(begin, end)) = self.windows.get(index) else {
+        let index = self.windows.partition_point(|w| w.end <= time);
+        let Some(window) = self.windows.get(index) else {
             return (None, None);
         };
-        let active = time >= begin;
-        let next = if active { end } else { begin };
+        let (active, next) = window.starts(time);
+        let boundary = active
+            .map(|start| {
+                if window.cycle == Tick::MAX {
+                    window.end
+                } else {
+                    start.saturating_add(window.span).min(window.end)
+                }
+            })
+            .or(next)
+            .or_else(|| self.windows.get(index + 1).map(|w| w.begin));
         (
-            active.then_some(begin),
-            (next != Tick::MAX).then(|| next.saturating_sub(time)),
+            active,
+            boundary
+                .filter(|&at| at != Tick::MAX)
+                .map(|at| at.saturating_sub(time)),
         )
     }
 
@@ -509,6 +569,10 @@ mod tests {
         assert_eq!(list[1].timing(2500), (None, None));
     }
 
+    fn bounds(link: &Area) -> Vec<(Tick, Tick)> {
+        link.windows.iter().map(|w| (w.begin, w.end)).collect()
+    }
+
     #[test]
     fn repeated_link_lengths_are_clipped_before_applying_min_max() {
         let links = areas(
@@ -532,7 +596,7 @@ mod tests {
             (0, 0),
             (0, 3000),
         ]) {
-            assert_eq!(&*link.windows, &[span]);
+            assert_eq!(bounds(link), [span]);
         }
     }
 
@@ -549,21 +613,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            &*links[0].windows,
+            bounds(&links[0]),
             &[(1000, 2000), (2000, 3000), (3000, 4000)]
         );
         assert_eq!(links[0].timing(2000), (Some(2000), Some(1000)));
         assert_eq!(
-            &*links[1].windows,
+            bounds(&links[1]),
             &[(1900, 1950), (2900, 2950), (3900, 3950)]
         );
         assert_eq!(links[1].timing(1950), (None, Some(950)));
         assert_eq!(
-            &*links[2].windows,
+            bounds(&links[2]),
             &[(1920, 1950), (2920, 2950), (3920, 3950)]
         );
-        assert_eq!(&*links[3].windows, &[(1000, 2500), (3000, 4500)]);
-        assert_eq!(&*links[4].windows, &[(1000, 2500)]);
+        assert_eq!(bounds(&links[3]), &[(1000, 2500), (3000, 4500)]);
+        assert_eq!(bounds(&links[4]), &[(1000, 2500)]);
+    }
+
+    #[test]
+    fn legacy_copies_define_distinct_shortcut_windows_and_a_single_syncbase_end() {
+        let list = areas(
+            r#"<audio>
+            <anchor id="offer" begin="+100ms" end="400ms" repeat="3"/>
+            <area begin="id(offer)(end)" dur="50ms"/>
+            <area begin="id(offer)(50ms)" end="id(offer)(end)" repeat="2"/>
+            <area begin="100ms" dur="300ms" repeat="bad" repeatCount="3"/>
+        </audio>"#,
+        )
+        .unwrap();
+        assert_eq!(bounds(&list[0]), [(100, 1200)]);
+        for (at, start, wait) in [
+            (0, None, Some(100)),
+            (100, Some(100), Some(300)),
+            (400, None, Some(100)),
+            (500, Some(500), Some(300)),
+            (999, Some(900), Some(201)),
+            (1200, None, None),
+        ] {
+            assert_eq!(list[0].timing(at), (start, wait), "at {at}");
+        }
+        assert_eq!(bounds(&list[1]), [(1200, 1250)]);
+        assert_eq!(bounds(&list[2]), [(150, 2250)]);
+        assert_eq!(list[2].timing(1200), (Some(1200), Some(1050)));
+        assert_eq!(list[3].timing(400), (Some(100), Some(600)));
+    }
+
+    #[test]
+    fn indefinite_and_large_legacy_repeat_counts_do_not_expand_windows() {
+        let list = areas(
+            r#"<video>
+            <area begin="1ms" dur="1ms" repeat="indefinite"/>
+            <area begin="1ms" dur="1ms" repeat="1000000000"/>
+            <area begin="-200ms" dur="1s" repeat="2"/>
+        </video>"#,
+        )
+        .unwrap();
+        assert_eq!(list[0].windows.len(), 1);
+        assert_eq!(list[1].windows.len(), 1);
+        assert_eq!(list[0].timing(2_000_000_000), (None, Some(1)));
+        assert_eq!(list[1].timing(2_000_000_000), (None, None));
+        assert_eq!(list[2].timing(0), (Some(-200), Some(800)));
+        assert_eq!(list[2].timing(800), (Some(800), Some(1000)));
     }
 
     #[test]
@@ -590,6 +700,8 @@ mod tests {
             "href='#missing' nohref='nohref'",
             "begin='other.end'",
             "begin='1s;bad'",
+            "repeat='0'",
+            "repeat='1.5'",
             "repeatCount='0'",
             "repeatCount='NaN'",
             "repeatDur='-2s'",

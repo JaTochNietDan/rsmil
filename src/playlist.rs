@@ -123,8 +123,7 @@ pub(crate) fn restart(n: Node) -> Result<Restart> {
 
 pub struct Cue {
     pub node: roxmltree::NodeId,
-    pub begin: Tick,
-    pub end: Tick,
+    pub window: crate::area::Window,
     pub wrapper: bool,
 }
 
@@ -1252,10 +1251,9 @@ fn populate<'a, 'i>(
                 return true;
             }
             context.cued.insert(area.node, n.id());
-            cues.extend(area.windows.iter().map(|&(begin, end)| Cue {
+            cues.extend(area.windows.iter().map(|&window| Cue {
                 node: area.node,
-                begin,
-                end,
+                window,
                 wrapper: false,
             }));
             !area.automatic
@@ -1277,15 +1275,14 @@ fn populate<'a, 'i>(
         cues.extend(
             crate::area::wrapper_windows(link)?
                 .iter()
-                .map(|&(begin, end)| Cue {
+                .map(|&window| Cue {
                     node: link.id(),
-                    begin,
-                    end,
+                    window,
                     wrapper: true,
                 }),
         );
     }
-    cues.sort_by_key(|c| c.begin);
+    cues.sort_by_key(|c| c.window.begin);
     timing.templates = templates;
     timing.cues = cues.into_boxed_slice();
     timing.end_sync = sync;

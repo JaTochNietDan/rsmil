@@ -232,7 +232,7 @@ pub fn values(value: &str) -> impl Iterator<Item = &str> {
 
 // SMIL 1.0 syncbase syntax names a begin, an end, or an offset from
 // the source begin. Resolve it through the same graph as modern references.
-fn legacy_syncbase(s: &str) -> Result<(&str, Point, Tick)> {
+pub(crate) fn legacy_syncbase(s: &str) -> Result<(&str, Point, Tick)> {
     let (id, point) = s
         .strip_prefix("id(")
         .and_then(|s| s.strip_suffix(')'))
@@ -247,6 +247,14 @@ fn legacy_syncbase(s: &str) -> Result<(&str, Point, Tick)> {
         "end" => (id, Point::End, 0),
         value => (id, Point::Begin, clock(value)?),
     })
+}
+
+/// Total duration from the first start to the last end, with a begin
+/// delay between successive copies. The initial delay precedes this span.
+pub fn legacy_span(duration: Tick, delay: Tick, count: f64) -> Tick {
+    let copies = count as Tick;
+    let gaps = delay.saturating_mul(copies - 1);
+    duration.saturating_mul(copies).saturating_add(gaps)
 }
 
 pub fn legacy_repeat(n: roxmltree::Node) -> Result<Option<Option<f64>>> {

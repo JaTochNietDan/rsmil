@@ -3,6 +3,7 @@ mod events;
 pub mod exclusive;
 use crate::timing::{Input, Tick};
 use anyhow::{Context, Result};
+use std::{cmp::Reverse, collections::BinaryHeap};
 use url::Url;
 pub(crate) struct Traversals {
     link_offset: Tick,
@@ -73,6 +74,10 @@ pub enum Step {
     Wake(Tick),
 }
 
+// Original cue starts stay sorted on the immutable playlist. Allocate
+// a queue only for links which actually schedule additional copies.
+type Repeats = BinaryHeap<Reverse<(Tick, usize)>>;
+
 /// One interval, with offsets resolved into document time when its syncbase is known.
 pub struct Active<'a> {
     item: &'a Item,
@@ -88,6 +93,7 @@ pub struct Active<'a> {
     transition_end: Option<Tick>,
     iteration: u64,
     next_cue: usize,
+    cue_repeats: Option<Box<Repeats>>,
     observed: Option<u64>,
     predicted: bool,
     start: Tick,
@@ -170,6 +176,7 @@ impl<'a> Active<'a> {
             period: None,
             iteration: 0,
             next_cue: 0,
+            cue_repeats: None,
             observed: None,
             predicted: false,
             active_end,
@@ -209,9 +216,7 @@ impl<'a> Active<'a> {
             && let Some(count) = self.item.repetitions
         {
             let span = if self.item.legacy_repeat {
-                let copies = count as Tick;
-                let gaps = self.item.repeat_delay().saturating_mul(copies - 1);
-                period.saturating_mul(copies).saturating_add(gaps)
+                crate::timing::legacy_span(period, self.item.repeat_delay(), count)
             } else {
                 (period as f64 * count) as Tick
             };
@@ -388,10 +393,8 @@ impl<'a> Active<'a> {
             Step::Done(t) if now < t => Step::Wake(t),
             Step::Wake(t) if !matches!(self.state, State::New | State::Done(_)) => {
                 let next = self
-                    .item
-                    .cues
-                    .get(self.next_cue)
-                    .map_or(t, |cue| self.start.saturating_add(cue.begin).min(t));
+                    .cue_deadline()
+                    .map_or(t, |(at, _)| self.start.saturating_add(at).min(t));
                 Step::Wake(next)
             }
             other => other,
@@ -496,6 +499,53 @@ impl<'a> Active<'a> {
         }
     }
 
+    fn cue_deadline(&self) -> Option<(Tick, usize)> {
+        let first = self
+            .item
+            .cues
+            .get(self.next_cue)
+            .map(|cue| (cue.window.begin, self.next_cue));
+        let repeat = self
+            .cue_repeats
+            .as_ref()
+            .and_then(|queue| queue.peek())
+            .map(|entry| entry.0);
+        first.into_iter().chain(repeat).min()
+    }
+
+    fn fire_cues(&mut self, elapsed: Tick, pending: &mut Traversals) {
+        while let Some((at, index)) = self.cue_deadline() {
+            if at > elapsed {
+                break;
+            }
+            if index == self.next_cue {
+                self.next_cue += 1;
+            } else if let Some(queue) = &mut self.cue_repeats {
+                queue.pop();
+            }
+            let cue = &self.item.cues[index];
+            if cue.wrapper && self.iteration != 0 {
+                continue;
+            }
+            let (active, next) = cue.window.starts(elapsed);
+            if let Some(next) = next {
+                self.cue_repeats
+                    .get_or_insert_with(Default::default)
+                    .push(Reverse((next, index)));
+            }
+            if active.is_none() {
+                continue;
+            }
+            let target = match pending.model.as_mut() {
+                Some(model) => model.cue_link(cue.node),
+                None => Some(cue.node),
+            };
+            if let Some(target) = target {
+                pending.signals.insert(Input::Traverse(target), 0);
+            }
+        }
+    }
+
     fn advance(
         &mut self,
         now: Tick,
@@ -572,22 +622,7 @@ impl<'a> Active<'a> {
         }
         // Exclusive pause subtracts suspended time before reaching this point.
         // Late joins skip expired areas. Retrying a decoder never rewinds cues.
-        while let Some(cue) = self.item.cues.get(self.next_cue) {
-            let elapsed = now.saturating_sub(self.start);
-            if elapsed < cue.begin {
-                break;
-            }
-            self.next_cue += 1;
-            if elapsed < cue.end && (!cue.wrapper || self.iteration == 0) {
-                let target = match pending.model.as_mut() {
-                    Some(model) => model.cue_link(cue.node),
-                    None => Some(cue.node),
-                };
-                if let Some(target) = target {
-                    pending.signals.insert(Input::Traverse(target), 0);
-                }
-            }
-        }
+        self.fire_cues(now.saturating_sub(self.start), pending);
         let retrying = if let State::Retry(at) = self.state {
             if now < at {
                 return Ok(Step::Wake(at));
@@ -985,6 +1020,9 @@ impl<'a> Active<'a> {
         }
         self.iteration = iteration;
         self.next_cue = 0;
+        if let Some(queue) = &mut self.cue_repeats {
+            queue.clear();
+        }
         self.start = start;
         self.state = State::New;
     }
