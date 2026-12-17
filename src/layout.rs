@@ -653,13 +653,13 @@ impl Layout {
             );
             self.scene.areas.insert(n.id(), areas);
         }
-        let mut index = match n.attribute("region") {
-            Some(name) => *self
-                .regions
-                .get(name)
-                .with_context(|| format!("unknown region {name}"))?,
-            None => 0,
-        };
+        // BasicLayout falls back to default formatting when the selected
+        // layout has no rendering surface for this reference.
+        let mut index = n
+            .attribute("region")
+            .and_then(|name| self.regions.get(name))
+            .copied()
+            .unwrap_or(0);
         let moving = n.children().filter(crate::metadata::element).any(|c| {
             c.has_tag_name("animateMotion")
                 || (index != 0

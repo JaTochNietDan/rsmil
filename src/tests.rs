@@ -349,13 +349,24 @@ fn parallel_regions_scale_inside_a_stable_window() {
     assert_eq!(right.left(), left.right());
     assert_eq!(cropped.size(), vec2(800., 400.));
     assert!(region(1).z > region(0).z);
-    assert!(
-        playlist::parse(
-            &xml.replace("region=\"right\"", "region=\"missing\""),
-            &base,
-            epoch()
-        )
-        .is_err()
+    let fallback = playlist::parse(
+        &xml.replace(r#"region="right""#, r#"region="missing""#),
+        &base,
+        epoch(),
+    )
+    .unwrap();
+    let playlist::Kind::Seq(body) = fallback.kind else {
+        panic!()
+    };
+    let playlist::Kind::Par(children, _) = &body[0].kind else {
+        panic!()
+    };
+    let playlist::Kind::Media { region, .. } = children[1].kind else {
+        panic!()
+    };
+    assert_eq!(
+        region.rects(screen, media).0,
+        Rect::from_min_max(pos2(0., 200.), pos2(800., 600.))
     );
 }
 
@@ -2377,4 +2388,63 @@ fn metadata_payloads_never_become_playable_content_or_link_targets() {
     assert_eq!(d.starts.borrow()[1].0, "https://example.org/offer.png");
     assert!(parse(r#"<par><metadata><img id="ghost"/></metadata><img src="x" begin="ghost.activateEvent"/></par>"#).is_err());
     assert!(parse(r#"<x:metadata xmlns:x="urn:not-smil"/>"#).is_err());
+}
+
+#[test]
+fn alternate_layouts_select_only_supported_matching_regions() {
+    let base = Url::parse("file:///show.smil").unwrap();
+    let xml = r#"<smil xmlns="http://www.w3.org/ns/SMIL"><head>
+      <switch>
+        <layout type="text/css">#content { width: 30%; }</layout>
+        <layout systemScreenDepth="48"><root-layout width="bad"/></layout>
+        <layout type="Text/SMIL-Basic-Layout" customTest="menu">
+          <root-layout width="640" height="360"/><region id="content" width="50%"/>
+        </layout>
+        <layout><root-layout width="1080" height="1920"/><region id="content"/></layout>
+      </switch>
+      <customAttributes><customTest id="menu" defaultState="true"/></customAttributes>
+    </head><body><img src="a" region="content"/></body></smil>"#;
+    for (enabled, width, height) in [("true", 320., 360.), ("false", 1080., 1920.)] {
+        let (_, scene) =
+            playlist::parse_scene(&xml.replace("true", enabled), &base, epoch()).unwrap();
+        assert_eq!(
+            scene.region(1).logical_size(),
+            eframe::egui::vec2(width, height)
+        );
+    }
+    assert!(playlist::parse(&xml.replace("640", "bad"), &base, epoch()).is_err());
+}
+
+#[test]
+fn unsupported_and_unmatched_layouts_use_the_default_canvas() {
+    let base = Url::parse("file:///show.smil").unwrap();
+    for head in [
+        r#"<layout type="text/css">.item { color: blue; }</layout>"#,
+        r#"<switch><layout systemScreenDepth="48"><bogus/></layout></switch>"#,
+        r#"<layout systemScreenDepth="48"><bogus/></layout>"#,
+    ] {
+        let xml = format!(
+            r#"<smil><head>{head}</head><body><brush region="missing" dur="1s"/></body></smil>"#
+        );
+        let (_, scene) = playlist::parse_scene(&xml, &base, epoch()).unwrap();
+        let screen = eframe::egui::Rect::from_min_size(
+            eframe::egui::Pos2::ZERO,
+            eframe::egui::vec2(800., 600.),
+        );
+        assert_eq!(scene.region(0).canvas(screen), screen);
+    }
+    for head in [
+        "<switch><video/></switch>",
+        "<layout/><switch/>",
+        "<switch allowReorder='maybe'/>",
+    ] {
+        assert!(
+            playlist::parse(
+                &format!("<smil><head>{head}</head><body/></smil>"),
+                &base,
+                epoch()
+            )
+            .is_err()
+        );
+    }
 }

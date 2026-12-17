@@ -318,6 +318,8 @@ pub fn parse_scene(
             "head" if !saw_head && body.is_none() => {
                 saw_head = true;
                 attributes(n, &[])?;
+                // A layout may refer to a custom test declared later in the head.
+                let mut layout_source = None;
                 for meta in n.children().filter(crate::metadata::element) {
                     ensure!(
                         meta.tag_name().namespace() == root.tag_name().namespace(),
@@ -335,13 +337,17 @@ pub fn parse_scene(
                         transitions.declare(meta)?;
                         continue;
                     }
-                    if meta.tag_name().name() == "layout" {
-                        ensure!(layout.is_none(), "duplicate layout");
-                        layout = Some(Layout::parse(meta)?);
-                        styles.regions(meta);
+                    if matches!(meta.tag_name().name(), "layout" | "switch") {
+                        ensure!(layout_source.replace(meta).is_none(), "duplicate layout");
                         continue;
                     }
                     bail!("unsupported head element <{}>", meta.tag_name().name());
+                }
+                if let Some(source) = layout_source
+                    && let Some(selected) = tests.layout(source)?
+                {
+                    layout = Some(Layout::parse(selected)?);
+                    styles.regions(selected);
                 }
             }
             "body" if body.is_none() => body = Some(n),

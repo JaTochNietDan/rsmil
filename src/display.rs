@@ -411,6 +411,7 @@ struct Presentation {
     blank_idle: bool,
     controller: bool,
     last_visible: Option<bool>,
+    worker: Option<Box<dyn FnOnce() + Send>>,
     finished: std::sync::mpsc::Receiver<()>,
 }
 
@@ -830,6 +831,16 @@ impl eframe::App for Presentation {
         if self.fullscreen {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
+        // CreationContext precedes native viewport input. Take a single
+        // monitor snapshot on the first frame, before parsing the playlist.
+        if let Some(worker) = self.worker.take() {
+            if let Some(size) = ctx.input(|i| i.viewport().monitor_size) {
+                let pixels = size * ctx.pixels_per_point();
+                let _ =
+                    crate::content::SCREEN.set([pixels.x.round() as u32, pixels.y.round() as u32]);
+            }
+            std::thread::spawn(worker);
+        }
         if self.finished.try_recv().is_ok() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -869,11 +880,6 @@ pub fn run(
                 cc.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
-            if let Some(size) = cc.egui_ctx.input(|i| i.viewport().monitor_size) {
-                let pixels = size * cc.egui_ctx.pixels_per_point();
-                let _ =
-                    crate::content::SCREEN.set([pixels.x.round() as u32, pixels.y.round() as u32]);
-            }
             let display = Display {
                 ctx: cc.egui_ctx.clone(),
                 state: Default::default(),
@@ -881,7 +887,7 @@ pub fn run(
             let output = display.clone();
             let ctx = display.ctx.clone();
             let (send, finished) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let worker = Box::new(move || {
                 let _ = report.send(play(output));
                 let _ = send.send(());
                 ctx.request_repaint();
@@ -907,6 +913,7 @@ pub fn run(
                 blank_idle,
                 controller: std::env::var_os("RSMIL_CONTROLLER").is_some(),
                 last_visible: None,
+                worker: Some(worker),
                 finished,
             }))
         }),

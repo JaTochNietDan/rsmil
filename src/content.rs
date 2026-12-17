@@ -91,18 +91,27 @@ impl Tests {
         Ok(())
     }
 
+    fn language_rank(&self, value: &str) -> Option<usize> {
+        value
+            .split(',')
+            .filter_map(|tag| {
+                let tag = tag.trim().to_ascii_lowercase();
+                if tag.is_empty() {
+                    return None;
+                }
+                self.languages.iter().position(|lang| {
+                    lang == &tag
+                        || lang
+                            .strip_prefix(&tag)
+                            .is_some_and(|suffix| suffix.starts_with('-'))
+                })
+            })
+            .min()
+    }
+
     fn matches(&self, key: &str, value: &str) -> bool {
         match key {
-            "systemLanguage" | "system-language" => value.split(',').any(|tag| {
-                let tag = tag.trim().to_ascii_lowercase();
-                !tag.is_empty()
-                    && self.languages.iter().any(|lang| {
-                        lang == &tag
-                            || lang
-                                .strip_prefix(&tag)
-                                .is_some_and(|suffix| suffix.starts_with('-'))
-                    })
-            }),
+            "systemLanguage" | "system-language" => self.language_rank(value).is_some(),
             "systemBitrate" | "system-bitrate" => value
                 .parse::<u64>()
                 .is_ok_and(|required| required > 0 && self.bitrate.is_some_and(|n| n >= required)),
@@ -153,6 +162,66 @@ impl Tests {
             .all(|a| self.matches(a.name(), a.value().trim()))
     }
 
+    fn basic_layout(node: Node) -> bool {
+        node.attribute("type").is_none_or(|mime| {
+            mime.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("text/smil-basic-layout")
+        })
+    }
+
+    pub fn layout<'a, 'i>(&self, node: Node<'a, 'i>) -> Result<Option<Node<'a, 'i>>> {
+        if !self.accepts(node) {
+            return Ok(None);
+        }
+        if node.has_tag_name("layout") {
+            return Ok(Self::basic_layout(node).then_some(node));
+        }
+        self.choice(node, true)
+    }
+
+    fn choice<'a, 'i>(&self, switch: Node<'a, 'i>, layouts: bool) -> Result<Option<Node<'a, 'i>>> {
+        crate::playlist::attributes(switch, &["allowReorder"])?;
+        let order = switch.attribute("allowReorder").unwrap_or("no").trim();
+        ensure!(matches!(order, "yes" | "no"), "invalid allowReorder");
+        let mut best = None;
+        let mut rank = usize::MAX;
+        for child in switch.children().filter(crate::metadata::element) {
+            if layouts {
+                ensure!(
+                    child.has_tag_name("layout")
+                        && child.tag_name().namespace() == switch.tag_name().namespace(),
+                    "head switch requires layout alternatives"
+                );
+                if !Self::basic_layout(child) {
+                    continue;
+                }
+            }
+            if !self.accepts(child) {
+                continue;
+            }
+            if order == "no" {
+                return Ok(Some(child));
+            }
+            // Preserve author order for ties, with an untagged fallback last.
+            let priority = child
+                .attribute("systemLanguage")
+                .or_else(|| child.attribute("system-language"))
+                .and_then(|tags| self.language_rank(tags))
+                .unwrap_or(usize::MAX);
+            if best.is_none() || priority < rank {
+                best = Some(child);
+                rank = priority;
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(best)
+    }
+
     pub fn children<'a, 'input>(&self, parent: Node<'a, 'input>) -> Result<Vec<Node<'a, 'input>>> {
         let mut nodes = Vec::new();
         for mut node in parent.children().filter(crate::metadata::element) {
@@ -162,12 +231,7 @@ impl Tests {
             while node.tag_name().name() == "switch"
                 && node.tag_name().namespace() == parent.tag_name().namespace()
             {
-                crate::playlist::attributes(node, &["allowReorder"])?;
-                let Some(choice) = node
-                    .children()
-                    .filter(crate::metadata::element)
-                    .find(|n| self.accepts(*n))
-                else {
+                let Some(choice) = self.choice(node, false)? else {
                     break;
                 };
                 node = choice;
@@ -206,5 +270,36 @@ mod tests {
         assert!(!device.matches("systemScreenSize", "1920X1080"));
         assert!(device.matches("systemBitrate", "4000000"));
         assert!(!device.matches("systemBitrate", "4000001"));
+    }
+
+    #[test]
+    fn language_preference_requires_opt_in_and_preserves_ties() {
+        let mut device = Tests::device();
+        device.languages = vec!["fr-ca".into(), "en-us".into()];
+        for (order, expected) in [
+            ("", "first"),
+            ("allowReorder='no'", "first"),
+            ("allowReorder='yes'", "best"),
+        ] {
+            let xml = format!(
+                r#"<body><switch {order}>
+              <img systemLanguage="en" id="first"/>
+              <img systemLanguage="fr" systemScreenDepth="48" id="ineligible"/>
+              <img system-language="de, FR" id="best"/>
+              <img systemLanguage="fr-CA" id="tied"/>
+              <img id="fallback"/>
+            </switch></body>"#
+            );
+            let document = roxmltree::Document::parse(&xml).unwrap();
+            let selected = |tests: &Tests| {
+                tests.children(document.root_element()).unwrap()[0]
+                    .attribute("id")
+                    .unwrap()
+            };
+            assert_eq!(selected(&device), expected);
+            let mut other = Tests::device();
+            other.languages = vec!["es".into()];
+            assert_eq!(selected(&other), "fallback");
+        }
     }
 }
