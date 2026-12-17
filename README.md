@@ -32,7 +32,7 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Area | Current support |
 | --- | --- |
 | Structure and scheduling | Sequential `body` and `seq`, parallel `par`, and nested containers. Concurrent media share a single presentation surface. |
-| Layout | Flat named regions in a fixed-size root layout. Supports pixel and percentage placement, stacking, background colors, and centered `meet`, `slice`, `fill`, `hidden` and `meetBest` fits. |
+| [Layout](https://www.w3.org/TR/SMIL3/smil-layout.html) | Fixed-size root canvas, nested regions up to 64 levels, and media subregions inside named regions. Pixel and percentage offsets resolve against the parent. Children clip to their ancestors and stack by local `z-index` and activation order. Supports background colors, `showBackground`, and `meet`, `slice`, `fill`, `hidden` and `meetBest` fits. |
 | Timing and synchronization | `begin`, `end`, `dur`, clock offsets, and `wallclock(...)` with local time, UTC, or a numeric offset. Put absolute starts inside a `par`. Supports `repeatDur`, fractional and indefinite `repeatCount`, and natural-duration loops. A fractional first iteration requires a known duration. |
 | Active duration | Clock-based `min` and `max`. A parallel group can end on the first child, the last child, all children, or a named child using `endsync`. |
 | Fill behavior | `fill` and inherited `fillDefault` support `auto`, `remove`, `freeze`, and `hold`. In a sequence, freeze covers the gap before the next item. Hold keeps the layer until the sequence ends. |
@@ -43,7 +43,7 @@ RSMIL implements a signage-focused subset of SMIL 3.0. Full W3C Language Profile
 | Content delivery | Whole-resource `prefetch` hints. Partial and bandwidth-limited hints are declined. |
 | Inline text | `smilText` supports timed `tev` and `clear` markers with `begin` or `next`, append and replace modes, `br`, `p`, `div`, `span`, and reusable `textStyle` declarations. Supports colors, pixel and percentage font sizes, italics, proportional and monospace fonts, wrapping, alignment, and vertical placement. |
 | [Text motion](https://www.w3.org/TR/SMIL3/smil-text.html) | Left-to-right crawl, upward scroll, and line-based jump. Set `textMode`, `textRate`, and `textConceal` on the region, style, or caption. Automatic crawl and scroll fit the full text to the simple duration and ignore cue timing. Use an integer rate in canvas pixels per second for timed fragments. |
-| Outside current coverage | Nested regions, inline transition filters, animation, vertical and right-to-left writing, linking, state, general exclusive-container arbitration, and event and syncbase timing. |
+| Outside current coverage | Multiple top-level viewports, registration points, inline transition filters, animation, vertical and right-to-left writing, linking, state, general exclusive-container arbitration, and event and syncbase timing. |
 
 For predictable ticker timing, set a finite `dur` and use `textConceal="both"` to enter and leave the screen completely. Without a finite duration, automatic motion defaults to 40 canvas pixels per second. Intrinsic timing uses the final text layout and assumes a 960 × 540 canvas when no layout is declared. Jump mode uses whole rendered rows, with best-effort concealment.
 

@@ -185,6 +185,14 @@ pub(crate) fn attributes(node: Node, allowed: &[&str]) -> Result<()> {
 }
 
 pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
+    Ok(parse_scene(xml, base, epoch)?.0)
+}
+
+pub fn parse_scene(
+    xml: &str,
+    base: &Url,
+    epoch: DateTime<Utc>,
+) -> Result<(Item, crate::layout::Scene)> {
     let doc = Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {
@@ -271,7 +279,7 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
             name => bail!("unsupported or duplicate <{name}>"),
         }
     }
-    let context = ParseContext {
+    let mut context = ParseContext {
         base,
         epoch,
         layout: layout.unwrap_or_default(),
@@ -279,9 +287,9 @@ pub fn parse(xml: &str, base: &Url, epoch: DateTime<Utc>) -> Result<Item> {
         styles,
         tests,
     };
-    let mut root = item(body.context("missing body")?, &context, false, 0)?;
+    let mut root = item(body.context("missing body")?, &mut context, false, 0)?;
     root.refresh_seconds = refresh_seconds;
-    Ok(root)
+    Ok((root, context.layout.scene))
 }
 
 struct ParseContext<'a, 'doc, 'input> {
@@ -293,7 +301,7 @@ struct ParseContext<'a, 'doc, 'input> {
     tests: crate::content::Tests,
 }
 
-fn priority_schedule(n: Node, context: &ParseContext, depth: usize) -> Result<Kind> {
+fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Result<Kind> {
     use crate::priority::{Class, Schedule, Window};
     let mut classes = Vec::new();
     let mut fallback = false;
@@ -376,7 +384,7 @@ fn media_url(n: Node, base: &Url) -> Result<Url> {
     Ok(src)
 }
 
-fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Result<Item> {
+fn item(n: Node, context: &mut ParseContext, sequential: bool, depth: usize) -> Result<Item> {
     let base = context.base;
     let epoch = context.epoch;
     let mut sync = EndSync::Last;
@@ -489,6 +497,14 @@ fn item(n: Node, context: &ParseContext, sequential: bool, depth: usize) -> Resu
                 "transIn",
                 "transOut",
                 "region",
+                "top",
+                "left",
+                "width",
+                "height",
+                "bottom",
+                "right",
+                "backgroundColor",
+                "z-index",
                 "fit",
                 "popName",
                 "popFileName",

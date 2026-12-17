@@ -122,7 +122,7 @@ fn align(s: &str) -> Result<Align> {
 
 impl<'a, 'input> Styles<'a, 'input> {
     pub fn regions(&mut self, layout: Node<'a, 'input>) {
-        for n in layout.children().filter(|n| n.has_tag_name("region")) {
+        for n in layout.descendants().filter(|n| n.has_tag_name("region")) {
             for key in [
                 n.attribute("id"),
                 n.attribute(("http://www.w3.org/XML/1998/namespace", "id")),

@@ -1,5 +1,8 @@
 //! The presentation owns the native window. Decoders publish only their latest frame.
-use crate::transition::Visual;
+use crate::{
+    layout::{Paint, Scene},
+    transition::Visual,
+};
 use anyhow::{Context, Result, ensure};
 use eframe::{
     egui,
@@ -14,7 +17,13 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Display {
     ctx: egui::Context,
-    layers: Arc<Mutex<Vec<Weak<Layer>>>>,
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Default)]
+struct State {
+    scene: Arc<Scene>,
+    layers: Vec<Weak<Layer>>,
 }
 
 struct Caption {
@@ -81,6 +90,14 @@ impl Drop for Output {
 }
 
 impl Display {
+    pub fn install(&self, scene: Scene) {
+        *self.state.lock().unwrap() = State {
+            scene: Arc::new(scene),
+            layers: Vec::new(),
+        };
+        self.ctx.request_repaint();
+    }
+
     pub fn text(
         &self,
         content: Arc<crate::smil_text::Text>,
@@ -107,7 +124,11 @@ impl Display {
             duration: Default::default(),
             frame: Default::default(),
         });
-        self.layers.lock().unwrap().push(Arc::downgrade(&layer));
+        self.state
+            .lock()
+            .unwrap()
+            .layers
+            .push(Arc::downgrade(&layer));
         layer
     }
 
@@ -233,20 +254,51 @@ struct Presentation {
     display: Display,
     textures: Vec<Texture>,
     previous: Vec<(Content, Visual)>,
+    scene: Arc<Scene>,
+    activation: Vec<usize>,
+    plan: Vec<Paint>,
     blank_since: Option<Instant>,
     fullscreen: bool,
     finished: std::sync::mpsc::Receiver<Result<()>>,
 }
 
 impl Presentation {
+    fn present(&mut self, scene: Arc<Scene>, ready: Vec<(Content, Visual)>) {
+        let changed = !Arc::ptr_eq(&self.scene, &scene);
+        if changed {
+            self.activation.clear();
+        }
+        let indices = |(_, visual): &(Content, Visual)| visual.region.index;
+        if changed
+            || self
+                .previous
+                .iter()
+                .map(indices)
+                .ne(ready.iter().map(indices))
+        {
+            self.plan = scene.plan(
+                &ready.iter().map(indices).collect::<Vec<_>>(),
+                &mut self.activation,
+            );
+        }
+        self.scene = scene;
+        self.previous = ready;
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) -> Result<()> {
-        let mut layers: Vec<_> = {
-            let mut layers = self.display.layers.lock().unwrap();
-            layers.retain(|l| l.strong_count() > 0);
-            layers.iter().filter_map(Weak::upgrade).collect()
+        let (scene, layers) = {
+            let mut state = self.display.state.lock().unwrap();
+            state.layers.retain(|l| l.strong_count() > 0);
+            (
+                state.scene.clone(),
+                state
+                    .layers
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>(),
+            )
         };
         let screen = ui.max_rect();
-        layers.sort_by_key(|layer| layer.visual.region.z);
         let mut ready = Vec::with_capacity(layers.len());
         for layer in layers {
             if let Some(text) = &layer.text {
@@ -292,19 +344,23 @@ impl Presentation {
             if elapsed < grace {
                 ui.ctx().request_repaint_after(grace - elapsed);
             } else {
-                self.previous.clear();
+                self.present(scene, ready);
             }
         } else {
             self.blank_since = None;
-            self.previous = ready;
+            self.present(scene, ready);
         }
-        if let Some((_, visual)) = self.previous.first()
-            && let Some(color) = visual.region.backdrop
-        {
-            ui.painter()
-                .rect_filled(visual.region.canvas(screen), 0., color);
-        }
-        for (content, visual) in &self.previous {
+        for op in &self.plan {
+            let (content, visual) = match *op {
+                Paint::Background(index, color) => {
+                    let clip = self.scene.region(index).clip(screen);
+                    if clip.is_positive() {
+                        ui.painter().rect_filled(clip, 0., color);
+                    }
+                    continue;
+                }
+                Paint::Media(index) => &self.previous[index],
+            };
             let region = visual.region;
             let (clip, rect) = match content {
                 Content::Texture(slot) => {
@@ -313,13 +369,13 @@ impl Presentation {
                 }
                 Content::Text(_) => {
                     let (bounds, _) = region.bounds(screen);
-                    (bounds.intersect(region.canvas(screen)), bounds)
+                    (region.clip(screen), bounds)
                 }
             };
-            let painter = ui.painter().with_clip_rect(clip);
-            if let Some(color) = region.background {
-                painter.rect_filled(clip, 0., color);
+            if !clip.is_positive() {
+                continue;
             }
+            let painter = ui.painter().with_clip_rect(clip);
             let draw = visual.sample(clip);
             if let Some(ms) = draw.wake_ms {
                 if ms == 0 {
@@ -421,7 +477,7 @@ pub fn run(
             }
             let display = Display {
                 ctx: cc.egui_ctx.clone(),
-                layers: Default::default(),
+                state: Default::default(),
             };
             let output = display.clone();
             let ctx = display.ctx.clone();
@@ -434,6 +490,9 @@ pub fn run(
                 display,
                 textures: Vec::new(),
                 previous: Vec::new(),
+                scene: Default::default(),
+                activation: Vec::new(),
+                plan: Vec::new(),
                 blank_since: None,
                 fullscreen,
                 finished,

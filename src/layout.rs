@@ -31,8 +31,8 @@ pub struct Region {
     bounds: Option<Rect>,
     pub z: i32,
     pub fit: Fit,
-    pub background: Option<Color32>,
-    pub backdrop: Option<Color32>,
+    pub index: usize,
+    clip: Option<Rect>,
 }
 
 pub fn contain(screen: Rect, size: Vec2) -> Rect {
@@ -61,8 +61,18 @@ impl Region {
         (bounds, scale)
     }
 
-    pub fn rects(self, screen: Rect, size: Vec2) -> (Rect, Rect) {
+    pub fn clip(self, screen: Rect) -> Rect {
         let canvas = self.canvas(screen);
+        let Some(clip) = self.clip else { return canvas };
+        let scale = canvas.width() / self.canvas.unwrap().x;
+        Rect::from_min_max(
+            canvas.min + clip.min.to_vec2() * scale,
+            canvas.min + clip.max.to_vec2() * scale,
+        )
+        .intersect(canvas)
+    }
+
+    pub fn rects(self, screen: Rect, size: Vec2) -> (Rect, Rect) {
         let (bounds, scale) = self.bounds(screen);
         let ratio = bounds.size() / size;
         let content = match self.fit {
@@ -74,14 +84,90 @@ impl Region {
             }
             Fit::Slice => Rect::from_center_size(bounds.center(), size * ratio.x.max(ratio.y)),
         };
-        (bounds.intersect(canvas), content)
+        (self.clip(screen), content)
+    }
+}
+
+#[derive(Default)]
+struct Plane {
+    region: Region,
+    background: Option<Color32>,
+    when_active: bool,
+    children: Vec<usize>,
+}
+
+pub struct Scene(Vec<Plane>);
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self(vec![Plane::default()])
     }
 }
 
 #[derive(Default)]
 pub struct Layout {
-    root: Region,
-    regions: HashMap<String, Region>,
+    pub scene: Scene,
+    regions: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Paint {
+    Background(usize, Color32),
+    Media(usize),
+}
+
+impl Scene {
+    pub fn region(&self, index: usize) -> Region {
+        self.0[index].region
+    }
+
+    // Build only when the active layers change. Keep activation order even
+    // when individual media retire inside a still-active parent group.
+    pub fn plan(&self, layers: &[usize], activation: &mut Vec<usize>) -> Vec<Paint> {
+        let mut media = vec![Vec::new(); self.0.len()];
+        for (slot, index) in layers.iter().enumerate() {
+            media[*index].push(slot);
+        }
+        let mut first = vec![usize::MAX; self.0.len()];
+        for (i, plane) in self.0.iter().enumerate().rev() {
+            first[i] = media[i].first().copied().unwrap_or(usize::MAX);
+            for child in &plane.children {
+                first[i] = first[i].min(first[*child]);
+            }
+        }
+        activation.resize(self.0.len(), 0);
+        let mut next = activation.iter().copied().max().unwrap_or(0);
+        let mut entering = Vec::new();
+        for (i, order) in activation.iter_mut().enumerate() {
+            if first[i] == usize::MAX {
+                *order = 0;
+            } else if *order == 0 {
+                entering.push(i);
+            }
+        }
+        entering.sort_by_key(|i| first[*i]);
+        for i in entering {
+            next += 1;
+            activation[i] = next;
+        }
+        let mut stack = vec![0];
+        let mut result = Vec::new();
+        while let Some(i) = stack.pop() {
+            let plane = &self.0[i];
+            if plane.when_active && activation[i] == 0 {
+                continue;
+            }
+            if let Some(color) = plane.background {
+                result.push(Paint::Background(i, color));
+            }
+            result.extend(media[i].iter().copied().map(Paint::Media));
+            let start = stack.len();
+            stack.extend(plane.children.iter().copied());
+            stack[start..]
+                .sort_by_key(|i| std::cmp::Reverse((self.0[*i].region.z, activation[*i], *i)));
+        }
+        result
+    }
 }
 
 fn color(node: Node) -> Result<Option<Color32>> {
@@ -143,7 +229,7 @@ fn axis(n: Node, size: f32, start: &str, end: &str, extent: &str) -> Result<(f32
     let a = length(start)?;
     let b = length(end)?;
     let width = length(extent)?.unwrap_or(size - a.unwrap_or(0.) - b.unwrap_or(0.));
-    ensure!(width > 0., "nonpositive region {extent}");
+    ensure!(width > 0. && width.is_finite(), "invalid region {extent}");
     Ok((
         a.unwrap_or_else(|| b.map_or(0., |gap| size - gap - width)),
         width,
@@ -162,57 +248,251 @@ impl Layout {
             pixels(root.attribute("height").context("missing canvas height")?)?,
         );
         ensure!(size.x > 0. && size.y > 0., "invalid canvas dimensions");
-        let mut result = Self {
-            root: Region {
+        let mut result = Self::default();
+        result.scene.0[0] = Plane {
+            region: Region {
                 canvas: Some(size),
-                backdrop: color(root)?,
                 ..Default::default()
             },
+            background: color(root)?,
             ..Default::default()
         };
-        for region in node
+        for n in node
             .children()
             .filter(Node::is_element)
             .filter(|n| *n != root)
         {
-            ensure!(
-                region.tag_name().name() == "region" && !region.children().any(|n| n.is_element()),
-                "expected a flat layout region"
-            );
-            let (x, w) = axis(region, size.x, "left", "right", "width")?;
-            let (y, h) = axis(region, size.y, "top", "bottom", "height")?;
-            let placement = Region {
-                bounds: Some(Rect::from_min_size(pos2(x, y), vec2(w, h))),
-                z: region.attribute("z-index").unwrap_or("0").parse()?,
-                fit: fit(region.attribute("fit").unwrap_or("meet"))?,
-                background: color(region)?,
-                ..result.root
-            };
-            let id = region
-                .attribute("id")
-                .or_else(|| region.attribute(("http://www.w3.org/XML/1998/namespace", "id")));
-            let name = region.attribute("regionName");
-            ensure!(id.or(name).is_some(), "missing region identifier");
-            for key in [id, name.filter(|v| Some(*v) != id)].into_iter().flatten() {
-                ensure!(
-                    result.regions.insert(key.into(), placement).is_none(),
-                    "duplicate region {key}"
-                );
-            }
+            result.read_region(n, 0, 1)?;
         }
         Ok(result)
     }
-    pub fn resolve(&self, n: Node) -> Result<Region> {
-        let mut region = match n.attribute("region") {
+
+    fn read_region(&mut self, n: Node, parent: usize, depth: usize) -> Result<()> {
+        ensure!(depth <= 64, "region nesting exceeds 64 levels");
+        ensure!(
+            n.has_tag_name("region")
+                && n.tag_name().namespace() == n.parent_element().unwrap().tag_name().namespace(),
+            "expected layout region"
+        );
+        let index = self.add(n, parent, false)?;
+        let id = n
+            .attribute("id")
+            .or_else(|| n.attribute(("http://www.w3.org/XML/1998/namespace", "id")));
+        let name = n.attribute("regionName");
+        for key in [id, name.filter(|v| Some(*v) != id)].into_iter().flatten() {
+            ensure!(
+                self.regions.insert(key.into(), index).is_none(),
+                "duplicate region {key}"
+            );
+        }
+        for child in n.children().filter(Node::is_element) {
+            self.read_region(child, index, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, n: Node, parent: usize, dynamic: bool) -> Result<usize> {
+        let p = self.scene.region(parent);
+        let canvas = p.canvas.unwrap();
+        let frame = p
+            .bounds
+            .unwrap_or_else(|| Rect::from_min_size(pos2(0., 0.), canvas));
+        let (x, w) = axis(n, frame.width(), "left", "right", "width")?;
+        let (y, h) = axis(n, frame.height(), "top", "bottom", "height")?;
+        let bounds = Rect::from_min_size(frame.min + vec2(x, y), vec2(w, h));
+        ensure!(
+            bounds.is_finite() && bounds.is_positive(),
+            "invalid region geometry"
+        );
+        let index = self.scene.0.len();
+        let region = Region {
+            bounds: Some(bounds),
+            clip: Some(bounds.intersect(p.clip.unwrap_or(frame))),
+            canvas: Some(canvas),
+            index,
+            z: match n.attribute("z-index") {
+                Some("auto") | None => 0,
+                Some(v) => v.parse().context("invalid region z-index")?,
+            },
+            fit: if dynamic {
+                p.fit
+            } else {
+                fit(n.attribute("fit").unwrap_or("meet"))?
+            },
+        };
+        let when_active = match n.attribute("showBackground").unwrap_or("always") {
+            "always" => dynamic,
+            "whenActive" => true,
+            v => bail!("invalid showBackground {v}"),
+        };
+        self.scene.0.push(Plane {
+            region,
+            background: color(n)?,
+            when_active,
+            children: Vec::new(),
+        });
+        self.scene.0[parent].children.push(index);
+        Ok(index)
+    }
+
+    pub fn resolve(&mut self, n: Node) -> Result<Region> {
+        let mut index = match n.attribute("region") {
             Some(name) => *self
                 .regions
                 .get(name)
                 .with_context(|| format!("unknown region {name}"))?,
-            None => self.root,
+            None => 0,
         };
+        if index != 0
+            && [
+                "top",
+                "left",
+                "bottom",
+                "right",
+                "width",
+                "height",
+                "z-index",
+                "backgroundColor",
+            ]
+            .iter()
+            .any(|a| n.has_attribute(*a))
+        {
+            index = self.add(n, index, true)?;
+        }
+        let mut region = self.scene.region(index);
         if let Some(value) = n.attribute("fit") {
             region.fit = fit(value)?;
         }
         Ok(region)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Paint::{Background, Media};
+
+    fn layout(regions: &str) -> Result<Layout> {
+        let xml = format!(r#"<layout><root-layout width="800" height="400"/>{regions}</layout>"#);
+        Layout::parse(roxmltree::Document::parse(&xml)?.root_element())
+    }
+
+    #[test]
+    fn nested_percentages_clip_without_rescaling_the_content() {
+        let layout = layout(
+            r#"<region left="25%" width="50%" height="50%" bottom="10px">
+            <region id="child" width="100%" left="25%" top="50%" height="100%" fit="fill">
+              <region id="outside" left="80%" width="100%"/>
+            </region>
+        </region>"#,
+        )
+        .unwrap();
+        let child = layout.scene.region(layout.regions["child"]);
+        for factor in [0.5, 1., 2.] {
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 800.) * factor);
+            let (clip, picture) = child.rects(screen, vec2(640., 480.));
+            assert_eq!(picture.min, pos2(300., 490.) * factor);
+            assert_eq!(picture.size(), vec2(400., 200.) * factor);
+            assert_eq!(clip.min, picture.min);
+            assert_eq!(clip.size(), vec2(300., 100.) * factor);
+            assert!(
+                !layout
+                    .scene
+                    .region(layout.regions["outside"])
+                    .clip(screen)
+                    .is_positive()
+            );
+        }
+    }
+
+    #[test]
+    fn child_stacks_above_parent_but_cannot_escape_parent_order() {
+        let scene = layout(
+            r#"<region id="whole" z-index="5"/>
+          <region id="right" z-index="4"><region z-index="6"/><region z-index="-1"/></region>"#,
+        )
+        .unwrap()
+        .scene;
+        assert_eq!(
+            scene.plan(&[1, 3, 4, 2], &mut vec![]),
+            [Media(3), Media(2), Media(1), Media(0)]
+        );
+    }
+
+    #[test]
+    fn sibling_priority_tracks_activation_until_the_last_descendant_leaves() {
+        let scene = layout("<region><region/><region/></region><region/>")
+            .unwrap()
+            .scene;
+        let mut active = vec![];
+        assert_eq!(scene.plan(&[2, 4], &mut active), [Media(0), Media(1)]);
+        assert_eq!(
+            scene.plan(&[2, 4, 3], &mut active),
+            [Media(0), Media(2), Media(1)]
+        );
+        assert_eq!(scene.plan(&[4, 3], &mut active), [Media(1), Media(0)]);
+        assert_eq!(scene.plan(&[4], &mut active), [Media(0)]);
+        assert_eq!(scene.plan(&[4, 3], &mut active), [Media(0), Media(1)]);
+    }
+
+    #[test]
+    fn background_is_painted_once_and_respects_inactive_ancestors() {
+        let scene = layout(
+            r#"<region backgroundColor="red" showBackground="whenActive">
+            <region backgroundColor="lime"/></region><region backgroundColor="blue"/>"#,
+        )
+        .unwrap()
+        .scene;
+        let mut active = vec![];
+        assert_eq!(scene.plan(&[], &mut active), [Background(3, Color32::BLUE)]);
+        assert_eq!(
+            scene.plan(&[2, 2], &mut active),
+            [
+                Background(3, Color32::BLUE),
+                Background(1, Color32::RED),
+                Background(2, Color32::GREEN),
+                Media(0),
+                Media(1)
+            ]
+        );
+        assert_eq!(scene.plan(&[], &mut active), [Background(3, Color32::BLUE)]);
+    }
+
+    #[test]
+    fn media_subregion_inherits_fit_and_resolves_relative_to_parent() {
+        let mut layout =
+            layout(r#"<region id="parent" width="50%" right="0" fit="slice"/>"#).unwrap();
+        let doc=roxmltree::Document::parse(r#"<img region="parent" width="50%" right="10" top="25%" bottom="25%" backgroundColor="red"/>"#).unwrap();
+        let region = layout.resolve(doc.root_element()).unwrap();
+        assert_eq!(region.fit, Fit::Slice);
+        assert_eq!(
+            region.bounds.unwrap(),
+            Rect::from_min_size(pos2(590., 100.), vec2(200., 200.))
+        );
+        assert!(layout.scene.plan(&[], &mut vec![]).is_empty());
+        assert_eq!(
+            layout.scene.plan(&[region.index], &mut vec![]),
+            [Background(2, Color32::RED), Media(0)]
+        );
+    }
+
+    #[test]
+    fn malformed_nested_layouts_fail_validation() {
+        for bad in [
+            r#"<region id="a"><region regionName="a"/></region>"#,
+            r#"<region showBackground="never"/>"#,
+            r#"<region><img/></region>"#,
+            r#"<region width="0%"/>"#,
+        ] {
+            assert!(layout(bad).is_err());
+        }
+        assert!(
+            layout(&format!(
+                "{}{}",
+                "<region>".repeat(65),
+                "</region>".repeat(65)
+            ))
+            .is_err()
+        );
     }
 }

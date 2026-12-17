@@ -96,7 +96,11 @@ fn main() -> Result<()> {
     }
     let play = move |display: Option<display::Display>| -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let decoder = media::Engine::new(display, tx.clone(), (!stream).then(|| cache.clone()))?;
+        let decoder = media::Engine::new(
+            display.clone(),
+            tx.clone(),
+            (!stream).then(|| cache.clone()),
+        )?;
         let stopped = Arc::new(AtomicBool::new(false));
         let interrupted = stopped.clone();
         let interrupt_wake = tx.clone();
@@ -130,7 +134,10 @@ fn main() -> Result<()> {
         let mut refreshing = false;
         'document: loop {
             let origin = Instant::now();
-            let playlist = playlist::parse(&document.0, &document.1, Utc::now())?;
+            let (playlist, scene) = playlist::parse_scene(&document.0, &document.1, Utc::now())?;
+            if let Some(view) = &display {
+                view.install(scene);
+            }
             let interval = refresh_override
                 .or(playlist.refresh_seconds)
                 .filter(|s| *s > 0)
