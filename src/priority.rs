@@ -118,6 +118,7 @@ impl<'a> Running<'a> {
             .context("schedule instant overflow")?;
         let mut boundary = limit;
         let mut selected = None;
+        let mut origin = now;
         for (index, class) in schedule.classes.iter().enumerate() {
             if let Some(window) = &class.window {
                 let (start, end) = window.interval(instant)?;
@@ -126,6 +127,9 @@ impl<'a> Running<'a> {
                     continue;
                 }
                 boundary = boundary.min(deadline(end - schedule.epoch));
+                if class.sequence.dur.is_some() {
+                    origin = deadline(start - schedule.epoch);
+                }
             }
             selected = Some(index);
             break;
@@ -138,10 +142,10 @@ impl<'a> Running<'a> {
         self.selected_until = boundary;
         if let Some(index) = selected {
             let child = self.child.get_or_insert_with(|| {
-                self.iteration_start = now;
+                self.iteration_start = origin;
                 Box::new(Active::new(
                     &schedule.classes[index].sequence,
-                    now,
+                    origin,
                     boundary,
                 ))
             });

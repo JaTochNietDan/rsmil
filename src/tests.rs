@@ -451,6 +451,146 @@ fn end_truncates_a_repeated_interval() {
 }
 
 #[test]
+fn old_wallclock_sequence_joins_nested_iteration_in_one_step() {
+    let item=parse(r#"<par><seq begin="wallclock(2000-03-02T13:00:00Z)" repeatCount="indefinite">
+        <img src="first" dur="1s"/>
+        <par><video src="movie" begin="500ms" dur="1s" repeatCount="2"/><img src="background" dur="3s"/></par>
+    </seq></par>"#).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(2750, &d).unwrap(), Step::Wake(3500));
+    assert_eq!(
+        *d.starts.borrow(),
+        [
+            ("file:///demo/movie".into(), 250),
+            ("file:///demo/background".into(), 1750)
+        ]
+    );
+    assert_eq!(a.step(4000, &d).unwrap(), Step::Wake(5000));
+    assert!(d.starts.borrow().last().unwrap().0.ends_with("first"));
+}
+
+#[test]
+fn repeated_group_uses_controlling_child_and_honors_fractional_final_play() {
+    let item = parse(
+        r#"<par endsync="short" repeatCount="2.5">
+        <video id="short" src="movie" dur="2s"/>
+        <img src="background" dur="9s"/>
+    </par><img src="done" dur="1s"/>"#,
+    )
+    .unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(4550, &d).unwrap(), Step::Wake(5000));
+    assert_eq!(d.starts.borrow()[0].1, 550);
+    assert_eq!(a.step(5000, &d).unwrap(), Step::Wake(6000));
+    assert!(d.starts.borrow().last().unwrap().0.ends_with("done"));
+}
+
+#[test]
+fn daily_fixed_playlist_joins_the_same_phase_after_reload_and_after_a_late_wake() {
+    use chrono::{Local, TimeDelta, TimeZone};
+    let xml = r#"<smil><body><excl>
+        <priorityClass><seq begin="wallclock(R/2026-01-01T12:00/P1D)" end="wallclock(R/2026-01-01T13:00/P1D)" repeatCount="indefinite">
+            <img src="first" dur="1s"/><video src="menu" begin="500ms" dur="2.5s" clipBegin="3s"/>
+        </seq></priorityClass>
+        <priorityClass><seq repeatCount="indefinite"><video src="fallback" dur="1s"/></seq></priorityClass>
+    </excl></body></smil>"#;
+    let start = Local
+        .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+        .single()
+        .unwrap()
+        .to_utc();
+    for (epoch_ms, now) in [(-1000, 7750), (6750, 0), (4000, 2750), (3_598_750, 0)] {
+        let item = playlist::parse(
+            xml,
+            &Url::parse("file:///show.smil").unwrap(),
+            start + TimeDelta::milliseconds(epoch_ms),
+        )
+        .unwrap();
+        let d = Fake::default();
+        let mut a = Active::new(&item, 0, Tick::MAX);
+        if epoch_ms < 0 {
+            assert_eq!(a.step(0, &d).unwrap(), Step::Wake(1000));
+        }
+        assert_eq!(a.step(now, &d).unwrap(), Step::Wake(now + 1250));
+        assert_eq!(
+            d.starts.borrow().last().unwrap(),
+            &("file:///menu".into(), 4250)
+        );
+        assert!(
+            !d.starts
+                .borrow()
+                .iter()
+                .any(|(url, _)| url.ends_with("first"))
+        );
+        a.step(now + 1250, &d).unwrap();
+        let next = if epoch_ms == 3_598_750 {
+            "fallback"
+        } else {
+            "first"
+        };
+        assert!(d.starts.borrow().last().unwrap().0.ends_with(next));
+    }
+}
+
+#[test]
+fn daily_known_window_rejoins_after_higher_priority_interrupt_and_rearms_links() {
+    use chrono::{Local, TimeZone};
+    let xml = r##"<smil><body><excl>
+      <priorityClass><seq begin="wallclock(R/2026-01-01T12:00:01/P1D)" end="wallclock(R/2026-01-01T12:00:03/P1D)" repeatCount="indefinite"><brush dur="1s"/></seq></priorityClass>
+      <priorityClass><seq begin="wallclock(R/2026-01-01T12:00/P1D)" end="wallclock(R/2026-01-01T13:00/P1D)" repeatCount="indefinite">
+        <par dur="4s"><video src="menu" dur="4s"><area begin="500ms" dur="100ms" actuate="onLoad" href="#offer"/></video>
+        <img id="offer" begin="indefinite" src="offer" dur="100ms"/></par>
+      </seq></priorityClass>
+    </excl></body></smil>"##;
+    let epoch = Local
+        .with_ymd_and_hms(2026, 12, 10, 12, 0, 0)
+        .single()
+        .unwrap()
+        .to_utc();
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    for t in [0, 500, 600, 1000, 2000, 3000, 4000, 4500] {
+        settle(&mut a, &d, t);
+    }
+    assert_eq!(
+        d.starts
+            .borrow()
+            .iter()
+            .map(|(url, t)| (url.rsplit('/').next().unwrap(), *t))
+            .collect::<Vec<_>>(),
+        [
+            ("menu", 0),
+            ("offer", 0),
+            ("menu", 3000),
+            ("menu", 0),
+            ("offer", 0)
+        ]
+    );
+}
+
+#[test]
+fn daily_unknown_duration_uses_entry_time_instead_of_seeking_past_media() {
+    use chrono::{Local, TimeZone};
+    let xml = r#"<smil><body><excl><priorityClass>
+        <seq begin="wallclock(R/2026-01-01T12:00/P1D)" end="wallclock(R/2026-01-01T13:00/P1D)" repeatCount="indefinite">
+            <video src="live"/><img src="card" dur="1s"/>
+        </seq></priorityClass></excl></body></smil>"#;
+    let epoch = Local
+        .with_ymd_and_hms(2026, 12, 10, 12, 30, 0)
+        .single()
+        .unwrap()
+        .to_utc();
+    let item = playlist::parse(xml, &Url::parse("file:///show.smil").unwrap(), epoch).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&item, 0, Tick::MAX);
+    assert_eq!(a.step(0, &d).unwrap(), Step::Wake(1800000));
+    assert_eq!(*d.starts.borrow(), [("file:///live".into(), 0)]);
+}
+
+#[test]
 fn daily_priority_windows_interrupt_and_release_the_fallback() {
     use chrono::{Local, TimeZone};
     let epoch = Local

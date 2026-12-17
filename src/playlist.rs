@@ -668,13 +668,15 @@ fn priority_schedule(n: Node, context: &mut ParseContext, depth: usize) -> Resul
             children.push(item(child, context, true, depth + 3)?);
         }
         ensure!(!children.is_empty(), "empty looping priority sequence");
-        classes.push(Class {
-            window,
-            sequence: Item {
-                kind: Kind::Seq(children),
-                ..Item::group(seq.id())
-            },
-        });
+        let mut sequence = Item {
+            kind: Kind::Seq(children),
+            ..Item::group(seq.id())
+        };
+        if let Some(period) = sequence.fixed_cycle() {
+            sequence.dur = Some(period);
+            sequence.repetitions = None;
+        }
+        classes.push(Class { window, sequence });
     }
     ensure!(!classes.is_empty(), "empty exclusive schedule");
     Ok(Kind::Priority(Schedule {
@@ -1440,10 +1442,70 @@ fn populate<'a, 'i>(
     timing.end_sync = sync;
     timing.dur = dur;
     timing.kind = kind;
+    if timing.dur.is_none() && timing.repetitions != Some(1.) && !timing.legacy_repeat {
+        timing.dur = timing.fixed_cycle();
+    }
     Ok(())
 }
 
 impl Item {
+    // A deterministic container can join the current iteration directly,
+    // even when wallclock() placed its first iteration years in the past.
+    // Leave uncertain schedules on the normal event/decoder-driven path.
+    fn fixed_cycle(&self) -> Option<Tick> {
+        let duration = match &self.kind {
+            Kind::Seq(items) => items.iter().try_fold(0_i64, |cursor, child| {
+                cursor.checked_add(child.fixed_end()?)
+            })?,
+            Kind::Par(items, _) => match self.end_sync {
+                EndSync::Child(i) => items.get(i)?.fixed_end()?,
+                sync => {
+                    let first = sync == EndSync::First;
+                    items
+                        .iter()
+                        .try_fold(if first { Tick::MAX } else { 0 }, |bound, child| {
+                            let end = child.fixed_end()?;
+                            Some(if first {
+                                bound.min(end)
+                            } else {
+                                bound.max(end)
+                            })
+                        })?
+                }
+            },
+            _ => return None,
+        };
+        (duration > 0 && duration < Tick::MAX).then_some(duration)
+    }
+
+    fn fixed_end(&self) -> Option<Tick> {
+        let Time::Offset(begin) = self.begin else {
+            return None;
+        };
+        if begin < 0
+            || self.guard.is_some()
+            || !self.extra_times.is_empty()
+            || !matches!(self.end, None | Some(Time::Offset(_)))
+        {
+            return None;
+        }
+        if self.dur.is_some() || (self.end.is_some() && self.repetitions == Some(1.)) {
+            return crate::player::Active::scheduled_end(self, 0, Tick::MAX);
+        }
+        if self.repetitions != Some(1.) || self.repeat_dur.is_some() || self.templates.is_some() {
+            return None;
+        }
+        let span = match self.kind {
+            Kind::Inline { .. }
+            | Kind::Media {
+                media_type: MediaType::Image,
+                ..
+            } => 0,
+            _ => self.fixed_cycle()?,
+        };
+        begin.checked_add(span.clamp(self.min, self.max))
+    }
+
     // A known controlling child gives an upper bound for every parallel
     // branch, including negative syncbase offsets before the group ends.
     pub fn parallel_limit(&self, items: &[Self], base: Tick, limit: Tick) -> Tick {
@@ -1539,6 +1601,11 @@ impl Item {
                     .map(|input| (false, Time::Input(input, 0))),
             );
             self.extra_times = times.into_boxed_slice();
+        }
+        if let Kind::Priority(schedule) = &mut self.kind {
+            for class in &mut schedule.classes {
+                class.sequence.bind_links(doc, links, plan, false)?;
+            }
         }
         let concurrent = matches!(self.kind, Kind::Par(..) | Kind::Exclusive(..));
         if let Kind::Par(items, _)
