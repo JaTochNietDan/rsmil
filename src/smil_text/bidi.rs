@@ -1,4 +1,4 @@
-//! Shape only captions that need bidirectional layout. Keep the font database
+//! Shape bidirectional captions and captions that request system typefaces. Keep the font database
 //! shared, but release glyph pixels and GPU storage with the visible caption.
 use super::{Mode, Style, Text};
 use cosmic_text::{
@@ -30,16 +30,120 @@ fn ensure_regular(fonts: &mut FontSystem) {
     }
 }
 
+// Only installed font names are retained. A playlist cannot grow this table.
+pub(super) fn family(list: &str) -> Family<'static> {
+    static NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    for name in list
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        match name {
+            "monospace" => return Family::Monospace,
+            "sansSerif" | "sans-serif" => return Family::SansSerif,
+            "serif" => return Family::Serif,
+            _ => {}
+        }
+        let names = NAMES.get_or_init(|| {
+            fonts()
+                .db()
+                .faces()
+                .flat_map(|face| &face.families)
+                .map(|(name, _)| (name.to_lowercase(), name.clone()))
+                .collect()
+        });
+        if let Some(found) = names.get(&name.trim_matches(['\'', '"']).to_lowercase()) {
+            return Family::Name(found);
+        }
+    }
+    Family::Monospace
+}
+
+fn configure_families(system: &mut FontSystem) {
+    ensure_regular(system);
+    let db = system.db_mut();
+    // The font database's generic defaults are not installed on every OS.
+    let installed = |names: &[&'static str]| {
+        names.iter().copied().find(|name| {
+            db.faces()
+                .any(|f| f.families.iter().any(|(n, _)| n == name))
+        })
+    };
+    let serif = installed(&[
+        "Times New Roman",
+        "Times",
+        "Noto Serif",
+        "Liberation Serif",
+        "DejaVu Serif",
+        "Georgia",
+    ]);
+    let sans = installed(&[
+        "Arial",
+        "Helvetica",
+        "Noto Sans",
+        "Liberation Sans",
+        "DejaVu Sans",
+        "Open Sans",
+        "Ubuntu",
+    ]);
+    let mono = installed(&[
+        "Menlo",
+        "Consolas",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Noto Sans Mono",
+        "Courier New",
+        "Hack",
+    ]);
+    if let Some(name) = serif {
+        db.set_serif_family(name);
+    }
+    if let Some(name) = sans {
+        db.set_sans_serif_family(name);
+    }
+    if let Some(name) = mono {
+        db.set_monospace_family(name);
+    } else if let Some(data) = egui::FontDefinitions::default().font_data.get("Hack") {
+        db.load_font_data(data.font.to_vec());
+        db.set_monospace_family("Hack");
+    }
+}
+
 fn fonts() -> std::sync::MutexGuard<'static, FontSystem> {
     static SYSTEM: OnceLock<Mutex<FontSystem>> = OnceLock::new();
     SYSTEM
         .get_or_init(|| {
             let mut system = FontSystem::new();
-            ensure_regular(&mut system);
+            configure_families(&mut system);
             Mutex::new(system)
         })
         .lock()
         .unwrap()
+}
+
+// Match the closest real face in the selected family. Asking COSMIC for
+// an unavailable exact weight can otherwise select an unrelated family.
+fn font_attrs(fonts: &FontSystem, s: Style) -> Attrs<'static> {
+    use cosmic_text::{Style as Slant, Weight, fontdb::Query};
+    let query = Query {
+        families: &[s.family],
+        weight: if s.bold { Weight::BOLD } else { Weight::NORMAL },
+        style: if s.italic {
+            Slant::Italic
+        } else {
+            Slant::Normal
+        },
+        ..Default::default()
+    };
+    let db = fonts.db();
+    let attrs = Attrs::new().family(s.family);
+    match db.query(&query).and_then(|id| db.face(id)) {
+        Some(face) => attrs
+            .weight(face.weight)
+            .style(face.style)
+            .stretch(face.stretch),
+        None => attrs.weight(query.weight),
+    }
 }
 
 fn metrics(style: Style, scale: f32) -> Metrics {
@@ -65,7 +169,7 @@ fn shape(
     let mut styles = vec![style];
     let mut spans = Vec::new();
     let mut start = true;
-    let mut italic_available = None;
+    let mut faces = HashMap::new();
     for run in text.fragments[first..end].iter().flat_map(|f| &f.runs) {
         let s = run.style;
         let mut value = String::new();
@@ -88,28 +192,12 @@ fn shape(
                 value.push('\n');
             }
         }
-        let attrs = Attrs::new()
+        let attrs = faces
+            .entry((s.family, s.bold, s.italic))
+            .or_insert_with(|| font_attrs(fonts, s))
+            .clone()
             .metadata(styles.len())
-            .metrics(metrics(s, scale))
-            .family(if s.mono {
-                Family::Monospace
-            } else {
-                Family::SansSerif
-            })
-            .style(
-                if s.italic
-                    && *italic_available.get_or_insert_with(|| {
-                        fonts.db().faces().any(|face| {
-                            face.style == cosmic_text::Style::Italic
-                                && face.stretch == cosmic_text::Stretch::Normal
-                        })
-                    })
-                {
-                    cosmic_text::Style::Italic
-                } else {
-                    cosmic_text::Style::Normal
-                },
-            );
+            .metrics(metrics(s, scale));
         styles.push(s);
         spans.push((value, attrs));
     }
@@ -392,12 +480,64 @@ mod tests {
     }
 
     #[test]
+    fn ordered_family_selection_uses_installed_names_then_generic_fallbacks() {
+        let name = fonts().db().family_name(&Family::Monospace).to_owned();
+        let list = format!("No Such RSMIL Font, '{}', serif", name.to_lowercase());
+        assert_eq!(family(&list), Family::Name(&name));
+        assert_eq!(family("serif, monospace"), Family::Serif);
+        assert_eq!(family("Missing RSMIL, sansSerif"), Family::SansSerif);
+        assert_eq!(family("No Such RSMIL Font"), Family::Monospace);
+        let text = parse(&format!(
+            r#"<smilText textFontFamily="{list}">Menu</smilText>"#
+        ));
+        assert!(text.shaped);
+        let mut system = fonts();
+        let (buf, _) = shape(&mut system, &text, 1, 500., 1.);
+        let line = buf.layout_runs().next().unwrap();
+        let glyph = line.glyphs.iter().find(|g| g.w > 0.).unwrap();
+        let face = system.db().face(glyph.font_id).unwrap();
+        assert!(face.families.iter().any(|(n, _)| n == &name));
+    }
+
+    #[test]
+    fn bold_styles_reach_the_selected_face_and_normal_resets_the_weight() {
+        let text = parse(
+            r#"<smilText textFontWeight="bold" textFontSize="large">A<span textFontWeight="normal" textFontSize="smaller">B</span>C</smilText>"#,
+        );
+        assert!(text.shaped);
+        let mut system = fonts();
+        let (buf, _) = shape(&mut system, &text, 1, 500., 1.);
+        let line = buf.layout_runs().next().unwrap();
+        let visible: Vec<_> = line.glyphs.iter().filter(|g| g.w > 0.).collect();
+        assert_eq!(visible.len(), 3);
+        assert_eq!(visible[0].font_size, 24.);
+        assert_eq!(visible[1].font_size, 20.);
+        assert_eq!(visible[0].font_id, visible[2].font_id);
+        let db = system.db();
+        let selected = db.family_name(&Family::SansSerif);
+        if db.faces().any(|f| {
+            f.weight == cosmic_text::Weight::BOLD
+                && f.style == cosmic_text::Style::Normal
+                && f.families.iter().any(|(n, _)| n == selected)
+        }) {
+            assert_eq!(
+                db.face(visible[0].font_id).unwrap().weight,
+                cosmic_text::Weight::BOLD
+            );
+            assert_eq!(
+                db.face(visible[1].font_id).unwrap().weight,
+                cosmic_text::Weight::NORMAL
+            );
+        }
+    }
+
+    #[test]
     fn minimal_device_without_system_fonts_still_lays_out_captions() {
         let mut system = FontSystem::new_with_locale_and_db(
             "en-US".into(),
             cosmic_text::fontdb::Database::new(),
         );
-        ensure_regular(&mut system);
+        configure_families(&mut system);
         let text = parse(r#"<smilText textWritingMode="rl" textFontStyle="italic">ABC</smilText>"#);
         let (buffer, _) = shape(&mut system, &text, 1, 500., 1.);
         assert!(extent(&buffer).x > 0.);

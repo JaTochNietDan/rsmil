@@ -84,7 +84,8 @@ struct Style {
     fg: Color32,
     bg: Color32,
     italic: bool,
-    mono: bool,
+    family: cosmic_text::Family<'static>,
+    bold: bool,
     preserve: bool,
     rtl: bool,
     relative: bool,
@@ -104,7 +105,8 @@ impl Default for Style {
             fg: Color32::WHITE,
             bg: Color32::TRANSPARENT,
             italic: false,
-            mono: false,
+            family: cosmic_text::Family::SansSerif,
+            bold: false,
             preserve: false,
             rtl: false,
             relative: true,
@@ -131,6 +133,42 @@ impl Style {
             self.align
         }
     }
+}
+
+fn font_size(value: &str, inherited: f32) -> Result<f32> {
+    const STEP: f32 = 1.2;
+    let absolute = |i: i32| Style::default().size * STEP.powi(i);
+    let value = value.trim();
+    let size = match value {
+        "xx-small" => absolute(-3),
+        "x-small" => absolute(-2),
+        "small" => absolute(-1),
+        "medium" => absolute(0),
+        "large" => absolute(1),
+        "x-large" => absolute(2),
+        "xx-large" => absolute(3),
+        "larger" => (inherited * STEP).clamp(absolute(-3), absolute(3)),
+        "smaller" => (inherited / STEP).clamp(absolute(-3), absolute(3)),
+        _ => {
+            let units = [
+                ("%", inherited / 100.),
+                ("em", inherited),
+                ("px", 1.),
+                ("pt", 96. / 72.),
+                ("pc", 16.),
+                ("in", 96.),
+                ("cm", 96. / 2.54),
+                ("mm", 96. / 25.4),
+            ];
+            let (number, unit) = units
+                .into_iter()
+                .find_map(|(suffix, factor)| value.strip_suffix(suffix).map(|n| (n, factor)))
+                .unwrap_or((value, 1.));
+            number.parse::<f32>()? * unit
+        }
+    };
+    ensure!(size > 0. && size <= 4096., "invalid text font size");
+    Ok(size)
 }
 
 fn align(s: &str) -> Result<Align> {
@@ -194,19 +232,22 @@ impl<'a, 'input> Styles<'a, 'input> {
             match a.name() {
                 "textColor" => style.fg = parse_color(v)?.unwrap_or(Color32::TRANSPARENT),
                 "textBackgroundColor" => style.bg = parse_color(v)?.unwrap_or(Color32::TRANSPARENT),
-                "textFontSize" => {
-                    style.size = if let Some(percent) = v.strip_suffix('%') {
-                        style.size * percent.parse::<f32>()? / 100.
-                    } else {
-                        v.trim_end_matches("px").parse()?
-                    };
-                    ensure!(
-                        style.size > 0. && style.size <= 4096.,
-                        "invalid text font size"
-                    );
+                "textFontSize" => style.size = font_size(v, style.size)?,
+                "textFontFamily" => style.family = bidi::family(v),
+                "textFontWeight" => {
+                    style.bold = match v {
+                        "bold" => true,
+                        "normal" => false,
+                        _ => bail!("invalid textFontWeight {v}"),
+                    }
                 }
-                "textFontFamily" => style.mono = v == "monospace",
-                "textFontStyle" => style.italic = matches!(v, "italic" | "oblique"),
+                "textFontStyle" => {
+                    style.italic = match v {
+                        "italic" | "oblique" => true,
+                        "normal" | "reverseOblique" => false,
+                        _ => bail!("invalid textFontStyle {v}"),
+                    }
+                }
                 "textAlign" => {
                     style.align = align(v)?;
                     style.relative = matches!(v, "start" | "end");
@@ -605,7 +646,14 @@ impl Text {
         }
         if !text.is_empty() {
             self.at_space = text.ends_with(char::is_whitespace);
-            self.shaped |= style.rtl || style.direction.is_some() || bidi::needed(&text);
+            self.shaped |= style.bold
+                || matches!(
+                    style.family,
+                    cosmic_text::Family::Name(_) | cosmic_text::Family::Serif
+                )
+                || style.rtl
+                || style.direction.is_some()
+                || bidi::needed(&text);
             fragment.runs.push(Run { value: text, style });
         }
     }
@@ -623,7 +671,7 @@ impl Text {
         for run in self.fragments[first..end].iter().flat_map(|f| &f.runs) {
             let style = run.style;
             let size = (style.size * scale).clamp(1., 512.);
-            let font_id = if style.mono {
+            let font_id = if style.family == cosmic_text::Family::Monospace {
                 FontId::monospace(size)
             } else {
                 FontId::proportional(size)
@@ -758,6 +806,35 @@ impl Text {
 mod tests {
     use super::*;
     use roxmltree::Document;
+
+    #[test]
+    fn named_sizes_and_lengths_share_the_same_canvas_scale() {
+        let mut prev = 0.;
+        for word in [
+            "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large",
+        ] {
+            let size = font_size(word, 90.).unwrap();
+            assert!(size > prev);
+            if prev > 0. {
+                assert!((size / prev - 1.2).abs() < 0.001);
+            }
+            prev = size;
+        }
+        assert_eq!(font_size("larger", prev).unwrap(), prev);
+        let min = font_size("xx-small", 20.).unwrap();
+        assert_eq!(font_size("smaller", min).unwrap(), min);
+        for length in [
+            "1in", "2.54cm", "25.4mm", "6pc", "72pt", "96px", "4em", "400%",
+        ] {
+            assert!(
+                (font_size(length, 24.).unwrap() - 96.).abs() < 0.001,
+                "{length}"
+            );
+        }
+        for bad in ["NaN", "0px", "-1mm", "2pxpx", "4097", "xx-largeer"] {
+            assert!(font_size(bad, 20.).is_err());
+        }
+    }
 
     #[test]
     fn timed_fragments_append_replace_and_inherit_styles() {
