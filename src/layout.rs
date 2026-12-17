@@ -4,9 +4,11 @@ mod sound;
 pub use sound::Sound;
 mod animation;
 mod pan_zoom;
+mod placement;
 use alignment::{Alignment, Points};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{Color32, Rect, Vec2, pos2, vec2};
+pub use placement::Placement;
 use roxmltree::Node;
 use std::collections::HashMap;
 
@@ -113,6 +115,9 @@ pub struct Region {
     pub media_opacity: Option<f32>,
     pub brush_base: Option<Color32>,
     crop_base: Option<pan_zoom::Area>,
+    specified: [[bool; 3]; 2],
+    backdrop: Option<Color32>,
+    backdrop_alpha: f32,
     pub media_background_opacity: Option<f32>,
     pub chroma: Chroma,
     pub sensitivity: Sensitivity,
@@ -247,7 +252,8 @@ impl Scene {
         visual: &mut crate::transition::Visual,
     ) -> (Option<Color32>, Option<crate::timing::Tick>) {
         let Some(motion) = self.motions.get(&visual.node) else {
-            return (None, None);
+            let r = &visual.region;
+            return (r.backdrop.map(|c| c.gamma_multiply(r.backdrop_alpha)), None);
         };
         motion.apply(visual.simple_time(), &mut visual.region)
     }
@@ -461,18 +467,6 @@ fn length(value: &str, size: f32) -> Result<f32> {
     }
 }
 
-fn axis(n: Node, size: f32, start: &str, end: &str, extent: &str) -> Result<(f32, f32)> {
-    let length = |key| {
-        n.attribute(key)
-            .filter(|s| *s != "auto")
-            .map(|v| length(v, size))
-            .transpose()
-    };
-    let (offset, width) = resolve_axis(size, length(start)?, length(extent)?, length(end)?);
-    ensure!(width >= 0. && width.is_finite(), "invalid region {extent}");
-    Ok((offset, width))
-}
-
 // SMIL placeholder constraints. A specified start and extent override the
 // opposite edge. An automatic extent fills the space between the edges.
 fn resolve_axis(
@@ -557,22 +551,34 @@ impl Layout {
         let frame = p
             .bounds
             .unwrap_or_else(|| Rect::from_min_size(pos2(0., 0.), canvas));
-        let (x, w) = axis(n, frame.width(), "left", "right", "width")?;
-        let (y, h) = axis(n, frame.height(), "top", "bottom", "height")?;
-        let bounds = Rect::from_min_size(frame.min + vec2(x, y), vec2(w, h));
-        ensure!(
-            bounds.is_finite() && (dynamic || bounds.is_positive()),
-            "invalid region geometry"
-        );
+        let ignore = dynamic && parent == 0;
+        let deferred = dynamic && placement::deferred(n);
+        let (bounds, specified) = if ignore
+            || (deferred
+                && placement::AXES
+                    .into_iter()
+                    .flatten()
+                    .any(|k| n.attribute(k).is_some_and(crate::state::template::dynamic)))
+        {
+            (frame, [[false; 3]; 2])
+        } else {
+            placement::geometry(frame, |key, size| {
+                placement::coordinate(n.attribute(key), size)
+            })?
+        };
+        ensure!(dynamic || bounds.is_positive(), "invalid region geometry");
         let index = self.scene.planes.len();
         let region = Region {
             brush_base: None,
             crop_base: None,
+            specified,
+            backdrop: None,
+            backdrop_alpha: 1.,
             bounds: Some(bounds),
             clip: Some(bounds.intersect(p.clip.unwrap_or(frame))),
             canvas: Some(canvas),
             index,
-            z: match n.attribute("z-index") {
+            z: match n.attribute("z-index").filter(|_| !deferred && !ignore) {
                 Some("auto") | None => 0,
                 Some(v) => v.parse().context("invalid region z-index")?,
             },
@@ -632,7 +638,7 @@ impl Layout {
         self.scene.planes.push(Plane {
             crop,
             region,
-            background: color(n)?,
+            background: if deferred || ignore { None } else { color(n)? },
             when_active,
             children: Vec::new(),
         });
@@ -686,21 +692,7 @@ impl Layout {
                         .is_some_and(animation::Motion::target))
         });
         let parent = self.scene.region(index);
-        if moving
-            || (index != 0
-                && [
-                    "top",
-                    "left",
-                    "bottom",
-                    "right",
-                    "width",
-                    "height",
-                    "z-index",
-                    "backgroundColor",
-                ]
-                .iter()
-                .any(|a| n.has_attribute(*a)))
-        {
+        if moving || (index != 0 && placement::names().any(|key| n.has_attribute(key))) {
             index = self.add(n, index, true)?;
             if moving {
                 ensure!(
@@ -711,7 +703,16 @@ impl Layout {
                     .bounds
                     .unwrap_or_else(|| Rect::from_min_size(pos2(0., 0.), parent.logical_size()));
                 // The dynamic sub-region's background travels with the media.
-                self.scene.planes[index].background = None;
+                let plane = &mut self.scene.planes[index];
+                plane.background = None;
+                if parent.index != 0 && !placement::deferred(n) {
+                    plane.region.backdrop = n
+                        .attribute("backgroundColor")
+                        .map(parse_color)
+                        .transpose()?
+                        .flatten();
+                    plane.region.backdrop_alpha = opacity(n, "backgroundOpacity")?.unwrap_or(1.);
+                }
                 self.scene.motions.insert(
                     n.id(),
                     animation::Motion::parse(

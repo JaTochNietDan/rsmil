@@ -3271,3 +3271,100 @@ fn interpolated_layout_errors_do_not_interrupt_other_media() {
     assert_eq!(d.starts.borrow().len(), 1);
     assert_eq!(d.starts.borrow()[0].0, "file:///demo/safe");
 }
+
+#[test]
+fn state_placement_rebinds_background_clipping_and_hotspots_together() {
+    use eframe::egui::{Color32, Rect, pos2, vec2};
+    let xml = r#"<smil><head>
+      <state><data><x>0</x><shade>red</shade></data></state>
+      <layout><root-layout width="800" height="400"/>
+      <region left="100" top="50" width="400" height="200"><region id="card" width="125%"/></region>
+      </layout></head><body><par dur="4s">
+      <brush region="card" color="white" left="{x}%" width="40%" top="{10}%" bottom="{20}%"
+        z-index="{x - 1}" backgroundColor="{shade}" backgroundOpacity="{50}%" begin="0;2s" dur="1s">
+        <area coords="0,0,50%,100%"/>
+      </brush>
+      <setvalue ref="x" value="60" begin="500ms"/>
+      <setvalue ref="shade" value="'blue'" begin="500ms"/>
+      </par></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///menu.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    let mut a = Active::new(&root, 0, Tick::MAX);
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(1600., 800.));
+    let check = |x: f32, z: i32, color: Color32| {
+        let mut visual = d.last_inline.get().unwrap();
+        assert_eq!(
+            scene.move_media(&mut visual).0,
+            Some(color.gamma_multiply(0.5))
+        );
+        assert_eq!(visual.region.z, z);
+        let (bounds, scale) = visual.region.bounds(screen);
+        assert_eq!(bounds, Rect::from_min_size(pos2(x, 140.), vec2(400., 280.)));
+        assert_eq!(visual.region.clip(screen).right(), (x + 400.).min(1000.));
+        assert_eq!(visual.region.canvas(screen), screen);
+        let area = &scene.areas[&visual.node][0];
+        assert!(area.geometry(bounds, scale, Some(pos2(x + 100., 200.))).1);
+        assert!(!area.geometry(bounds, scale, Some(pos2(x + 205., 200.))).1);
+        if x > 200. {
+            assert!(!area.geometry(bounds, scale, Some(pos2(300., 200.))).1);
+        }
+    };
+    settle(&mut a, &d, 0);
+    settle(&mut a, &d, 500);
+    check(200., -1, Color32::RED);
+    settle(&mut a, &d, 1000);
+    settle(&mut a, &d, 2000);
+    check(800., 59, Color32::BLUE);
+}
+
+#[test]
+fn layout_animation_uses_resolved_auto_edges_color_and_depth() {
+    use eframe::egui::{Color32, Rect, pos2, vec2};
+    let xml = r#"<smil><head><layout><root-layout width="800" height="400"/>
+    <region id="r" left="100" width="400"/></layout></head><body>
+    <img src="a" region="r" left="{'auto'}" width="{25}%" right="{10}%" height="{50}%"
+      bottom="{10}px" backgroundColor="{'blue'}" backgroundOpacity="{0.5}" z-index="{4}" dur="3s">
+      <animate attributeName="width" to="75%" dur="2s"/>
+      <animateColor attributeName="backgroundColor" to="red" dur="2s"/>
+      <animate attributeName="z-index" to="10" dur="2s"/>
+    </img></body></smil>"#;
+    let (root, scene) =
+        playlist::parse_scene(xml, &Url::parse("file:///menu.smil").unwrap(), epoch()).unwrap();
+    let d = Fake::default();
+    settle(&mut Active::new(&root, 0, Tick::MAX), &d, 0);
+    let mut v = d.last_visual.get().unwrap();
+    v.frozen_time = Some(1000);
+    scene.stack_level(&mut v);
+    assert_eq!(v.region.z, 7);
+    let (background, _) = scene.move_media(&mut v);
+    assert_eq!(
+        background,
+        Some(Color32::from_rgb(128, 0, 128).gamma_multiply(0.5))
+    );
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(800., 400.));
+    assert_eq!(
+        v.region.bounds(screen).0,
+        Rect::from_min_size(pos2(260., 190.), vec2(200., 200.))
+    );
+}
+
+#[test]
+fn invalid_dynamic_layout_is_isolated_and_unbound_placement_ignored() {
+    let xml = r#"<smil><head><layout><region id="r"/></layout></head><body><par dur="2s">
+    <img region="r" src="bad" width="{-2}%"/>
+    <img region="r" src="bad" backgroundOpacity="{200}%"/>
+    <img region="r" src="bad" z-index="{'bad'}"/>
+    <img region="r" src="bad" backgroundColor="{'bogus'}"/>
+    <img region="absent" src="safe" width="{-2}%" z-index="{'bad'}"/>
+    </par></body></smil>"#;
+    let root = playlist::parse(xml, &Url::parse("file:///menu.smil").unwrap(), epoch()).unwrap();
+    let d = Fake {
+        signage: true,
+        ..Default::default()
+    };
+    settle(&mut Active::new(&root, 0, Tick::MAX), &d, 0);
+    assert_eq!(d.failures.get(), 4);
+    assert_eq!(d.starts.borrow().len(), 1);
+    assert_eq!(d.starts.borrow()[0].0, "file:///safe");
+}

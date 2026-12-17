@@ -2,7 +2,7 @@
 //! recompute automatic edges from the animated constraints at presentation time.
 use super::{Source, Track};
 use crate::{
-    layout::{Region, pixels},
+    layout::{Region, pixels, placement::AXES},
     timing::Tick,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -243,8 +243,6 @@ impl Route {
     }
 }
 
-const AXES: [[&str; 3]; 2] = [["left", "width", "right"], ["top", "height", "bottom"]];
-
 // Each coordinate participates in its own animation stack. A path contributes
 // to both left and top, but the two stacks share its arc-length tables.
 enum Coordinate {
@@ -262,7 +260,6 @@ impl Coordinate {
 
 #[derive(Default)]
 struct Axis {
-    specified: [bool; 3],
     tracks: [Vec<Coordinate>; 3],
 }
 
@@ -274,9 +271,9 @@ impl Axis {
         size: f32,
         start: f32,
         extent: f32,
+        mut defined: [bool; 3],
     ) -> (f32, f32, Option<Tick>) {
         let mut values = [start, extent, size - start - extent];
-        let mut defined = self.specified;
         let mut wake = None;
         for (i, tracks) in self.tracks.iter().enumerate() {
             if tracks.is_empty() {
@@ -314,8 +311,6 @@ pub(in crate::layout) struct Motion {
     axes: [Axis; 2],
     frame: Rect,
     clip: Rect,
-    background: Option<Color32>,
-    alpha: f32,
     colors: Vec<Track<Color32>>,
     depth: Vec<Track<f32>>,
 }
@@ -332,10 +327,7 @@ impl Motion {
         clip: Rect,
         motion_points: &mut usize,
     ) -> Result<Self> {
-        let mut axes: [Axis; 2] = std::array::from_fn(|i| Axis {
-            specified: AXES[i].map(|key| n.attribute(key).is_some_and(|s| s != "auto")),
-            ..Default::default()
-        });
+        let mut axes: [Axis; 2] = Default::default();
         let mut colors = Vec::new();
         let mut depth = Vec::new();
         for child in n.children().filter(Node::is_element) {
@@ -386,12 +378,6 @@ impl Motion {
             clip,
             colors,
             depth,
-            background: n
-                .attribute("backgroundColor")
-                .map(crate::layout::parse_color)
-                .transpose()?
-                .flatten(),
-            alpha: crate::layout::opacity(n, "backgroundOpacity")?.unwrap_or(1.),
         })
     }
 
@@ -414,7 +400,14 @@ impl Motion {
         let mut size = bounds.size();
         let mut wake = None;
         for (i, axis) in self.axes.iter().enumerate() {
-            let (start, extent, next) = axis.sample(i, time, self.frame.size()[i], pos[i], size[i]);
+            let (start, extent, next) = axis.sample(
+                i,
+                time,
+                self.frame.size()[i],
+                pos[i],
+                size[i],
+                region.specified[i],
+            );
             pos[i] = start;
             size[i] = extent;
             wake = wake.into_iter().chain(next).min();
@@ -422,14 +415,14 @@ impl Motion {
         let bounds = Rect::from_min_size(self.frame.min + pos, size);
         region.bounds = Some(bounds);
         region.clip = Some(self.clip.intersect(bounds));
-        let mut color = self.background;
+        let mut color = region.backdrop;
         if !self.colors.is_empty() {
             let (sample, next) =
                 super::sample_color(&self.colors, time, color.unwrap_or(Color32::TRANSPARENT));
             color = Some(sample);
             wake = wake.into_iter().chain(next).min();
         }
-        (color.map(|c| c.gamma_multiply(self.alpha)), wake)
+        (color.map(|c| c.gamma_multiply(region.backdrop_alpha)), wake)
     }
 }
 #[cfg(test)]

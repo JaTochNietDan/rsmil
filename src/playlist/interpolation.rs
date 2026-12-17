@@ -19,6 +19,7 @@ pub struct Attributes {
     pub source: Option<Template>,
     pub clip: Option<(Option<Template>, Option<Template>)>,
     pub color: Option<Template>,
+    placement: Option<Box<crate::layout::Placement>>,
     level: Option<Template>,
     align: Option<Template>,
     crop: Option<Template>,
@@ -44,6 +45,7 @@ impl Attributes {
         } else {
             None
         };
+        let placement = ctx.layout.placement(n, &ctx.schema)?;
         let level = attr("soundLevel")?;
         let align = attr("soundAlign")?;
         let crop = attr("panZoom")?;
@@ -62,6 +64,7 @@ impl Attributes {
         if source.is_none()
             && clip.is_none()
             && color.is_none()
+            && placement.is_none()
             && level.is_none()
             && align.is_none()
             && crop.is_none()
@@ -77,6 +80,7 @@ impl Attributes {
             source,
             clip,
             color,
+            placement,
             level,
             align,
             crop,
@@ -103,6 +107,9 @@ impl Attributes {
     }
 
     fn region(&self, mut region: Region, model: &Model) -> Result<Region> {
+        if let Some(placement) = &self.placement {
+            placement.apply(model, &mut region)?;
+        }
         if let Some(crop) = &self.crop {
             region.set_pan_zoom(&crop.render(model)?)?;
         }
