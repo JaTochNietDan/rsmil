@@ -644,7 +644,13 @@ impl Presentation {
             let mut caption = None;
             let media_alpha = region.media_opacity.unwrap_or(1.);
             let mut opacity = draw.opacity * media_alpha;
-            for visible in draw.visible_rects(clip) {
+            // Wipes span the displayed media. Letterbox bars are outside
+            // the transition and must not delay its first visible step.
+            let surface = rect.intersect(clip);
+            if !surface.is_positive() {
+                continue;
+            }
+            for visible in draw.visible_rects(surface) {
                 let mut painter = painter.with_clip_rect(visible);
 
                 let bounds = match content {

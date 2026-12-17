@@ -1,5 +1,6 @@
 //! SMIL transition classes and presentation-time sampling. No frame timers run
 //! outside the active effect, including for indefinitely displayed stills.
+mod matrix;
 use crate::{
     layout::Region,
     timing::{Tick, clock},
@@ -17,6 +18,7 @@ enum Effect {
     FourBox { inward: bool },
     Barn { vertical: bool },
     Iris,
+    Matrix(&'static matrix::Matrix),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,7 +73,7 @@ impl Transition {
                 vertical: subtype != "horizontal",
             }),
             ("irisWipe", "" | "rectangle") => Some(Effect::Iris),
-            _ => None,
+            _ => matrix::Matrix::find(kind, subtype).map(Effect::Matrix),
         };
         let duration = clock(n.attribute("dur").unwrap_or("1s"))?;
         let from = n.attribute("startProgress").unwrap_or("0").parse::<f32>()?;
@@ -166,6 +168,7 @@ pub struct Draw {
     clip: Rect,
     grid: [u16; 2],
     four_box: Option<bool>,
+    matrix: Option<u64>,
     outside: bool,
     pub opacity: f32,
     pub color: Option<Color32>,
@@ -178,6 +181,7 @@ impl Default for Draw {
             clip: Rect::from_min_max(eframe::egui::Pos2::ZERO, eframe::egui::pos2(1., 1.)),
             grid: [1, 1],
             four_box: None,
+            matrix: None,
             outside: false,
             opacity: 1.,
             color: None,
@@ -209,6 +213,8 @@ impl Draw {
             )
             .intersect(cell);
             self.pieces(cell, hole)
+                .take(if self.matrix.is_some() { 0 } else { 4 })
+                .chain(matrix::blocks(self.matrix.unwrap_or_default(), cell))
         })
     }
 
@@ -259,8 +265,10 @@ impl Effects {
 
     pub fn at(self, elapsed: Tick, duration: Tick) -> Draw {
         let mut draw = Draw::default();
-        let enter_end = self.enter.map_or(0, |t| t.duration);
-        if let Some(enter) = self.enter
+        // SMIL §11.6.4 discards an effect longer than its media interval.
+        let entrance = self.enter.filter(|t| t.duration <= duration);
+        let enter_end = entrance.map_or(0, |t| t.duration);
+        if let Some(enter) = entrance
             && elapsed < enter.duration
         {
             enter.apply(&mut draw, elapsed, false);
@@ -269,9 +277,10 @@ impl Effects {
         if let Some(exit) = self.exit
             && duration != Tick::MAX
             && exit.duration > 0
+            && exit.duration <= duration
         {
             let start = duration.saturating_sub(exit.duration);
-            if self.enter.is_some() && start < enter_end {
+            if entrance.is_some() && start < enter_end {
                 return draw;
             }
             if elapsed < start {
@@ -291,6 +300,13 @@ impl Transition {
         if elapsed < self.duration {
             draw.wake_ms = Some(if self.from == self.to {
                 self.duration - elapsed
+            } else if let Effect::Matrix(matrix) = self.effect {
+                // Matrix patterns only change when another step is exposed.
+                let steps = f64::from(matrix.steps);
+                let next = (f64::from(p * f32::from(matrix.steps)).round() + 0.5) / steps;
+                let fraction = (next - f64::from(self.from)) / f64::from(self.to - self.from);
+                let at = (fraction * self.duration as f64).ceil() as Tick;
+                (at.min(self.duration) - elapsed).max(1)
             } else {
                 0
             });
@@ -306,6 +322,13 @@ impl Transition {
         draw.outside = self.reverse != out;
         let extent = if self.reverse { 1. - p } else { p };
         match self.effect {
+            Effect::Matrix(matrix) => {
+                let mask = matrix.mask(p, self.reverse, out);
+                if mask == 0 || mask == u64::MAX {
+                    draw.grid = [1, 1];
+                }
+                draw.matrix = Some(mask);
+            }
             Effect::Fade(color) => {
                 draw.outside = false;
                 draw.opacity = if out { 1. - p } else { p };
@@ -474,6 +497,44 @@ mod tests {
         let sample = e.at(500, 2000);
         assert_eq!(sample.opacity, 0.5);
         assert_eq!(sample.grid, [1, 1]);
+    }
+
+    #[test]
+    fn repeated_matrix_tiles_move_in_sync_and_sleep_between_steps() {
+        let e = effects(
+            r#"<img transIn="bad;t" transOut="t">
+        <transition id="bad" type="snakeWipe" subtype="unknown"/>
+        <transition id="t" type="snakeWipe" horzRepeat="2" vertRepeat="2" dur="6400ms"/>
+        </img>"#,
+        );
+        let bounds = Rect::from_min_max(pos2(0., 0.), pos2(160., 160.));
+        let sample = e.at(1000, 20000);
+        assert_eq!(sample.wake_ms, Some(50));
+        let parts = sample.visible_rects(bounds).collect::<Vec<_>>();
+        assert_eq!(parts.len(), 8);
+        assert_eq!(parts[0], Rect::from_min_max(pos2(0., 0.), pos2(80., 10.)));
+        assert_eq!(parts[1], Rect::from_min_max(pos2(60., 10.), pos2(80., 20.)));
+        assert_eq!(parts[7], parts[1].translate(vec2(80., 80.)));
+        let exit = e.at(14600, 20000);
+        assert_eq!(
+            exit.visible_rects(bounds).map(|r| r.area()).sum::<f32>(),
+            21600.
+        );
+        assert_eq!(e.at(0, 20000).visible_rects(bounds).count(), 0);
+        assert_eq!(e.at(20000, 20000).visible_rects(bounds).count(), 0);
+    }
+
+    #[test]
+    fn skip_only_effects_that_outlive_the_media() {
+        let e = effects(
+            r#"<img transIn="long" transOut="short">
+          <transition id="long" type="snakeWipe" dur="4s"/>
+          <transition id="short" type="fade" dur="1s"/>
+        </img>"#,
+        );
+        assert_eq!(e.at(0, 2000).wake_ms, Some(1000));
+        assert_eq!(e.at(1500, 2000).opacity, 0.5);
+        assert_eq!(e.at(0, 500).wake_ms, None);
     }
 
     #[test]

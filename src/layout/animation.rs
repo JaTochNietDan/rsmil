@@ -827,6 +827,21 @@ mod tests {
     }
 
     #[test]
+    fn frozen_inline_matrix_filter_preserves_reversed_exit() {
+        use eframe::egui::{Rect, pos2};
+        let s = styles(
+            r#"<brush><transitionFilter type="snakeWipe" subtype="topLeftVertical"
+        direction="reverse" mode="out" dur="1s" from="0" to="0.25" fill="freeze"/></brush>"#,
+        );
+        let rect = Rect::from_min_max(pos2(0., 0.), pos2(80., 80.));
+        let draw = s.filter(1500).0.unwrap();
+        assert_eq!(
+            draw.visible_rects(rect).collect::<Vec<_>>(),
+            [Rect::from_min_max(pos2(0., 0.), pos2(60., 80.))]
+        );
+    }
+
+    #[test]
     fn inline_wipe_uses_animated_progress_and_repeated_geometry() {
         use eframe::egui::{Rect, pos2};
         let s = styles(
